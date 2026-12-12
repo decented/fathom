@@ -26,7 +26,7 @@
   import type { CommunityHost } from './community/host.svelte';
   import { sessionKeys } from './community/session-keys';
   import { lazyPort } from './community/share-port';
-  import { CALENDAR_VIEWS, calendarHref, calendarRoute, deadlineLink, shiftCalendarDate } from './navigation';
+  import { CALENDAR_VIEWS, calendarDraftHref, calendarHref, calendarRoute, deadlineLink, shiftCalendarDate } from './navigation';
 
   const live = liveSnapshot();
   const ticking = liveClock();
@@ -77,15 +77,6 @@
     );
     return () => { active = false; };
   });
-  function draftHref(draft: DraftSummary): string {
-    const query = new URLSearchParams({ draft: draft.id, from: calendarHref(route.view, route.date) });
-    if (draft.kind === 'calendar-new') return `/calendar/new?${query}`;
-    if (draft.fields.scope === 'occurrence' || draft.fields.scope === 'following') {
-      query.set('scope', draft.fields.scope);
-      query.set('occurrence', String(draft.fields.recurrenceId ?? ''));
-    }
-    return `/calendar/event/${draft.owner}/${encodeURIComponent(String(draft.fields.item))}/edit?${query}`;
-  }
   async function discardDraft(): Promise<void> {
     const session = shell.snap.session;
     if (!discarding || !session) return;
@@ -230,7 +221,7 @@
       <p>{t('calendar.draft.resume')}</p>
       {#if draftTitle(draft)}<p class="draft-title" id={`draft-${draft.id}`}>{draftTitle(draft)}</p>{/if}
       <div class="actions">
-        <a href={draftHref(draft)} aria-describedby={draftTitle(draft) ? `draft-${draft.id}` : undefined}>{t('calendar.draft.continue')}</a>
+        <a href={calendarDraftHref(draft, calendarHref(route.view, route.date))} aria-describedby={draftTitle(draft) ? `draft-${draft.id}` : undefined}>{t('calendar.draft.continue')}</a>
         <button type="button" aria-describedby={draftTitle(draft) ? `draft-${draft.id}` : undefined} onclick={() => (discarding = draft)}>{t('calendar.draft.discard')}</button>
       </div>
     </aside>

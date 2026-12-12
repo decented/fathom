@@ -1,5 +1,5 @@
 import { expect, test } from './base';
-import { firstRun, nav, png } from './helpers';
+import { firstRun, nav, png, writeEntry } from './helpers';
 
 // Plan Task 21 flows: an entry with a photo, a voice note and a video, then edited and deleted (spec 07, 14 §3 Capture); a draft resumed after a reload (07 §7).
 // The browser has a fake camera and microphone (playwright.config.ts launch flags), so MediaRecorder records for real.
@@ -177,4 +177,71 @@ test('listing and discarding a photo draft do not bring attachment bytes into th
   const counts = await reads.jsonValue();
   expect(counts).toMatchObject({ all: 0, media: 0 });
   expect(counts.text).toBeGreaterThan(0);
+});
+
+test('a second edit cannot overwrite unfinished changes to a saved entry', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 });
+  await firstRun(page, { name: 'Mum' });
+  await writeEntry(page, { title: 'First walk', text: 'The original entry.' });
+  await page.getByRole('link', { name: 'Edit entry' }).click();
+  await page.locator('#entry-title').fill('An unfinished story');
+  await page.locator('#entry-text').fill('The story continued on the way home.');
+  await nav(page, '/plan');
+  await nav(page, '/log');
+  await expect(page.getByRole('group').filter({ hasText: 'An unfinished story' })).toBeVisible();
+  await page.getByRole('link', { name: /First walk/ }).click();
+  const edit = page.getByRole('link', { name: 'Edit entry' });
+  await edit.click();
+  const resume = page.getByRole('link', { name: 'Carry on from your draft' });
+  await expect(resume).toBeVisible();
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
+  expect(await resume.evaluate(link => {
+    const box = link.getBoundingClientRect();
+    return link.getClientRects().length === 1 && box.left >= 0 && box.right <= innerWidth && box.height >= 44;
+  })).toBe(true);
+  await page.evaluate(() => { document.documentElement.style.fontSize = ''; });
+  await page.setViewportSize({ width: 360, height: 640 });
+  await expect(page.locator('#entry-text')).toHaveCount(0);
+  await page.getByRole('link', { name: 'Back', exact: true }).click();
+  await expect(page.getByText('The original entry.', { exact: true })).toBeVisible();
+  await edit.click();
+  await resume.click();
+  await expect(page.locator('#entry-title')).toHaveValue('An unfinished story');
+  await expect(page.locator('#entry-text')).toHaveValue('The story continued on the way home.');
+  await page.getByRole('button', { name: 'Done', exact: true }).click();
+  await page.locator('.actions button.primary').click();
+  await expect(page.getByText('The story continued on the way home.', { exact: true })).toBeVisible();
+  await edit.click();
+  await expect(page.locator('#entry-title')).toHaveValue('An unfinished story');
+  await expect(resume).toHaveCount(0);
+});
+
+test('a failed check for an unfinished edit keeps the saved entry and the edit separate', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 });
+  await firstRun(page, { name: 'Mum' });
+  await writeEntry(page, { title: 'Drawing', text: 'A sketch.' });
+  const edit = page.getByRole('link', { name: 'Edit entry' });
+  await edit.click();
+  await page.locator('#entry-text').fill('A sketch with new details.');
+  await nav(page, '/plan');
+  await nav(page, '/log');
+  await page.getByRole('link', { name: /Drawing/ }).click();
+  const restore = await page.evaluateHandle(() => {
+    const prototype = IDBObjectStore.prototype, keys = prototype.getAllKeys;
+    prototype.getAllKeys = function (...args: Parameters<IDBObjectStore['getAllKeys']>) {
+      if (this.name === 'drafts') throw new DOMException('Draft read interrupted', 'UnknownError');
+      return keys.apply(this, args);
+    };
+    return () => { prototype.getAllKeys = keys; };
+  });
+  await edit.click();
+  await expect(page.getByRole('alert')).toHaveText('Couldn’t load unfinished work. Try reopening this page.');
+  await expect(page.locator('#entry-text')).toHaveCount(0);
+  await restore.evaluate((reset) => reset());
+  await page.getByRole('link', { name: 'Back', exact: true }).click();
+  await expect(page.getByText('A sketch.', { exact: true })).toBeVisible();
+  await edit.click();
+  await page.getByRole('link', { name: 'Carry on from your draft' }).click();
+  await expect(page.locator('#entry-text')).toHaveValue('A sketch with new details.');
 });

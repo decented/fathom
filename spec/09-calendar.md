@@ -94,6 +94,7 @@ Field names follow iCalendar so ICS export loses nothing.
 ## 8. Views
 
 - **Month**, **week**, **day** and **agenda** (list) views. Phone default: agenda; desktop default: month (decided here).
+- An event and its individual dates share one edit draft on this device. Starting another edit offers the unfinished one first. Resuming keeps the draft’s original scope and occurrence. A failed draft check leaves the editor closed.
 - Back from an event, a community event or a journal marker returns to the date and view it came from. The same return target follows creation, capture, editing and saving. A direct link with no calendar context returns to the default calendar. Unfinished events show their draft titles when available.
 - On phones the view choices wrap as needed, and wide week and month grids scroll independently of the controls. When there are no followed calendars, the community controls come after the day list.
 - Each family member has a colour (set in the family record, 01). Events draw in their participants' colours, or neutral when they have none.

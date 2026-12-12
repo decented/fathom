@@ -77,8 +77,8 @@ export interface DraftsDeps {
 export interface Drafts {
   /** Loads the drafts key (creating it only in the writer tab). False when there is none and this tab may not make one. */
   open(): Promise<boolean>;
-  /** The drafts waiting, newest first. Unreadable rows are skipped (and removed by the writer). */
-  list(): Promise<DraftSummary[]>;
+  /** The drafts waiting, newest first. With an id, check only that draft. Skip unreadable rows (the writer removes them). */
+  list(id?: string): Promise<DraftSummary[]>;
   /** One draft with its media, or null when it is missing or unreadable. `lost` counts media whose blob could not be read. */
   read(id: string): Promise<{ body: DraftBody; lost: number } | null>;
   /**
@@ -345,13 +345,15 @@ export function createDrafts(deps: DraftsDeps): Drafts {
   return {
     open,
 
-    async list() {
+    async list(id) {
       if (!(await open())) return [];
-      // Navigation can start a list while the previous editor's final flush is queued.
-      await Promise.all(tails.values());
+      // Navigation can start a list or reopen Edit while the previous editor's final flush is queued.
+      if (id === undefined) await Promise.all(tails.values());
+      else await tails.get(id);
       if (closed) return [];
       const out: DraftSummary[] = [];
-      for (const row of await store.drafts(isMainId)) {
+      const wanted = (key: string) => isMainId(key) && (id === undefined || key === id);
+      for (const row of await store.drafts(wanted)) {
         // Locking clears the key. A failed decrypt after that is not evidence of corruption.
         if (closed) return [];
         if (!isMainId(row.id)) continue;

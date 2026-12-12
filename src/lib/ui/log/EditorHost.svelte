@@ -8,6 +8,7 @@
   import { type EntryEditor as Editor, type EditorInit, initFromDraft, newEntryId, startEditor, storedEditInit } from './editor.svelte';
   import { liveSnapshot } from './live.svelte';
   import { shell } from '../shell/shell.svelte';
+  import { focusOnMount } from '../setup/focus';
   import { t } from '../t';
   import { guidanceContext } from '../../views/guidance';
   import { deviceClock } from '../plan/browser';
@@ -25,6 +26,7 @@
 
   let editor = $state<Editor | null>(null);
   let refused = $state(false);
+  let previousEdit = $state<'found' | 'unavailable' | null>(null);
   let lost = $state(0);
   let starting = false;
   let end: (() => void) | null = null;
@@ -55,11 +57,9 @@
     if (draftId !== null) {
       const read = await s.drafts.read(draftId).catch(() => null);
       const candidate = read === null ? null : initFromDraft(draftId, read.body);
-      if (candidate === null) { refused = true; return; }
-      if (candidate !== null && candidate.kind === mode && (mode === 'new' || candidate.id === id)) {
-        init = candidate;
-        missing = read?.lost ?? 0;
-      }
+      if (!candidate || candidate.kind !== mode || (mode === 'edit' && candidate.id !== id)) { refused = true; return; }
+      init = candidate;
+      missing = read?.lost ?? 0;
     }
     if (mode === 'edit') {
       // Spec 07 §6: only the owner edits an entry; a guardian reads a child's entries and never edits them.
@@ -67,6 +67,17 @@
       if (stored === null) {
         refused = true;
         return;
+      }
+      // A fresh editor uses the same draft id as an earlier edit. Its first autosave would replace the unfinished work.
+      if (init === null) {
+        try {
+          const [pending] = await s.drafts.list(id);
+          if (destroyed || s.closed || shell.snap.session !== s) return;
+          if (pending) {
+            previousEdit = pending.kind === 'edit' && pending.owner === viewer ? 'found' : 'unavailable';
+            return;
+          }
+        } catch { previousEdit = 'unavailable'; return; }
       }
       // Spec 07 §7: a resumed draft is judged against the stored entry, never against itself, so undoing the changes made since resuming
       // does not make the draft look like "nothing changed" while it still differs from the entry.
@@ -119,6 +130,15 @@
 
 {#if readOnly}
   <p class="notice" role="status">{shell.finishingRestore ? t('restore.finishing.editor') : t('sync.readOnly')}</p>
+{:else if previousEdit}
+  <h1 tabindex="-1" use:focusOnMount>{t('entry.edit')}</h1>
+  {#if previousEdit === 'found'}
+    <p id="pending-entry">{t('drafts.editEntry', { section: t('log.name') })}</p>
+    <p><a class="button primary resume" aria-describedby="pending-entry" href={withCalendarFrom(`/log/${id}/edit?owner=${owner}&draft=${id}`, calendarBack)}>{t('session.resume')}</a></p>
+  {:else}
+    <p class="notice" role="alert">{t('drafts.loadFailed')}</p>
+  {/if}
+  <a href={withCalendarFrom(`/log/${id}?owner=${owner}`, calendarBack)}>{t('common.back')}</a>
 {:else if refused}
   <p class="notice" role="alert">{t('errors.notFound')}</p>
   <a href="/log">{t('common.back')}</a>
@@ -130,6 +150,14 @@
 {/if}
 
 <style>
+  .resume {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
   .notice {
     padding: 0.75rem 1rem;
     background: var(--warn-bg);

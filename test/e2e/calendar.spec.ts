@@ -488,3 +488,46 @@ test('a failed calendar download is visible beside Export on a small phone and c
   expect(download.suggestedFilename()).toMatch(/^fathom-calendar-.*\.ics$/);
   await expect(alert).toHaveCount(0);
 });
+
+test('a second edit cannot overwrite an unfinished occurrence by editing the series', async ({ page }) => {
+  await firstRun(page, { name: 'Rowan' });
+  await newEvent(page, 'Park trip');
+  await page.locator('#event-repeat').selectOption('DAILY');
+  await page.locator('#event-repeat-end').selectOption('count');
+  await page.locator('#event-count').fill('3');
+  await saveWithNewAudience(page, 'solo');
+  const week = async () => {
+    await openCalendar(page);
+    await page.getByRole('navigation', { name: 'Calendar view' }).getByRole('link', { name: 'Week', exact: true }).click();
+    await expect(page).toHaveURL(/view=week&date=2026-10-20/);
+  };
+  await week();
+  await rowsOn(page, '2026-10-21').getByRole('link', { name: /Park trip/ }).click();
+  await page.getByRole('link', { name: 'This occurrence', exact: true }).click();
+  await page.locator('#event-summary').fill('Park with friends');
+  await week();
+  await rowsOn(page, '2026-10-22').getByRole('link', { name: /Park trip/ }).click();
+  await page.getByRole('link', { name: 'Edit event', exact: true }).click();
+  const resume = page.getByRole('link', { name: 'Continue this event', exact: true });
+  await expect(resume).toBeVisible();
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
+  expect(await resume.evaluate(link => {
+    const box = link.getBoundingClientRect();
+    return link.getClientRects().length === 1 && box.left >= 0 && box.right <= innerWidth && box.height >= 44;
+  })).toBe(true);
+  await page.evaluate(() => { document.documentElement.style.fontSize = ''; });
+  await page.setViewportSize({ width: 360, height: 640 });
+  await expect(page.locator('#event-summary')).toHaveCount(0);
+  await resume.click();
+  await expect(page.locator('#event-summary')).toHaveValue('Park with friends');
+  await expect(page.locator('#event-start-date')).toHaveValue('2026-10-21');
+  const query = new URL(page.url()).searchParams;
+  expect(query.get('scope')).toBe('occurrence');
+  expect(query.get('occurrence')).toBe('2026-10-21');
+  expect(query.get('from')).toBe('/calendar?view=week&date=2026-10-20');
+  await page.getByRole('button', { name: 'Save event', exact: true }).click();
+  await page.getByRole('link', { name: 'Back to calendar', exact: true }).click();
+  await expect(rowsOn(page, '2026-10-21').getByRole('link', { name: /Park with friends/ })).toBeVisible();
+  await expect(rowsOn(page, '2026-10-22').getByRole('link', { name: /Park trip/ })).toBeVisible();
+});

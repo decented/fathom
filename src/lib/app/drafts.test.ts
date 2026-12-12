@@ -501,6 +501,10 @@ it('lists and checks erasures without pulling in media, opens only one draft and
   };
   expect(await d.list()).toHaveLength(2);
   expect(loaded.splice(0)).toEqual([a, b]);
+  expect((await d.list(b)).map((draft) => draft.id)).toEqual([b]);
+  expect(loaded.splice(0)).toEqual([b]);
+  expect(await d.list(b + '.' + hash)).toEqual([]);
+  expect(loaded).toEqual([]);
   await d.erased({ events: [], blobs: [] }, () => true);
   expect(loaded.splice(0)).toEqual([a, b]);
   expect((await d.read(b))?.body.media[0]?.blobs[0]?.bytes).toEqual(bytes);

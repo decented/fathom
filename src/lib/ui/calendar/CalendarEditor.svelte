@@ -24,7 +24,7 @@
   import { calendarOptions, chooseCalendar as chooseNamedCalendar } from './named';
   import { calendarDraftId, readCalendarDraft } from './draft';
   import { rememberSave } from './save-receipt';
-  import { calendarBackTarget, calendarEventHref } from './navigation';
+  import { calendarBackTarget, calendarDraftHref, calendarEventHref } from './navigation';
   import { copyNotShared, shareCapRefusal } from './share-caps';
   import { shareNameWarning } from './share-names';
   import { personNames } from '../person-names';
@@ -37,6 +37,7 @@
   const live = liveSnapshot();
   const viewer = $derived(shell.snap.profile?.person ?? '');
   const owner = $derived(ownerProp ?? viewer);
+  let previousEdit = $state<string | null>(null);
   let form = $state<CalendarForm | null>(null);
   let original = $state.raw<CalendarForm | null>(null);
   let established = new Set<string>();
@@ -117,6 +118,18 @@
     }
     await s.drafts.open();
     if (!alive || s.closed) return;
+    if (eventId && !chosen) {
+      // An edit of any other occurrence (or the series) would overwrite this same draft on its next autosave.
+      try {
+        const [pending] = await s.drafts.list(draftId);
+        if (!alive || s.closed) return;
+        if (pending) {
+          if (pending.kind === 'calendar-edit' && pending.owner === owner && pending.fields.item === eventId) previousEdit = calendarDraftHref(pending, back);
+          else error = 'calendar.draft.failed';
+          return;
+        }
+      } catch { error = 'drafts.loadFailed'; return; }
+    }
     if (chosen) {
       const found = await s.drafts.read(chosen);
       const restored = found && readCalendarDraft(found.body,{owner,item:eventId,scope,recurrenceId,currentChildren:snap.ledger.record.children});
@@ -258,7 +271,10 @@
   <h1 tabindex="-1" use:focusOnMount>{editing ? t('calendar.editEvent') : t('calendar.newEvent')}</h1>
   {#if error}<p role="alert">{t(error)}</p>{/if}
   {#if createsOnlyManager}<p role="note">{t('calendar.audience.managerCreates')}</p>{/if}
-  {#if form && !createsOnlyManager}
+  {#if previousEdit}
+    <p id="pending-event" role="status">{t('drafts.editEvent')}</p>
+    <a class="button primary resume" aria-describedby="pending-event" href={previousEdit}>{t('calendar.draft.continue')}</a>
+  {:else if form && !createsOnlyManager}
     {#if scope !== 'series'}<p>{scope === 'occurrence' ? t('calendar.occurrence') : t('calendar.following')} · {recurrenceId}</p>{/if}
     <form onsubmit={(e) => { e.preventDefault(); void save(); }}>
       <fieldset class="form-fields" disabled={busy || waiting || shell.editsHeld}>
@@ -278,5 +294,13 @@
 {#if nameWarning}<ConfirmDialog message={t('calendar.share.names', { names: personNames(nameWarning.map((name) => ({ name }))) })} cancelLabel={t('calendar.share.edit')} confirmLabel={t('calendar.share.saveAnyway')} onconfirm={() => { nameWarning = null; void commit(true); }} oncancel={() => (nameWarning = null)} />{/if}
 {#if confirmDiscard}<ConfirmDialog message={t('calendar.draft.discard')} confirmLabel={t('calendar.discard')} onconfirm={() => void discard()} oncancel={() => (confirmDiscard = false)} />{/if}
 <style>
+  .resume {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
 section { max-width:46rem; } h1:focus { outline:none; } .form-fields { border:0; margin:0; padding:0; min-width:0; } .actions { display:flex; flex-wrap:wrap; gap:.75rem; margin-block:1rem; } .primary { background:var(--accent); color:var(--on-accent); }
 </style>

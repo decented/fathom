@@ -1,3 +1,4 @@
+import type { DraftSummary } from '../../app/drafts';
 import type { Snapshot } from '../../core';
 import { addDays, daysInMonth, isCalendarDate } from '../../core/calendar';
 import { projectDetail, todoById } from '../../views';
@@ -33,6 +34,18 @@ export function shiftCalendarDate(date: string, view: CalendarMode, direction: -
     const day = Math.min(Number(date.slice(8)), daysInMonth(nextYear, nextMonth));
     return `${String(nextYear).padStart(4, '0')}-${String(nextMonth).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
   } catch { return null; }
+}
+
+/** All edits to a series share a draft id. Resume the saved scope and occurrence, even from a different date. */
+export function calendarDraftHref(draft: DraftSummary, back: string | null): string {
+  const query = new URLSearchParams({ draft: draft.id });
+  if (back) query.set('from', back);
+  if (draft.kind === 'calendar-new') return `/calendar/new?${query}`;
+  if (draft.fields.scope === 'occurrence' || draft.fields.scope === 'following') {
+    query.set('scope', draft.fields.scope);
+    query.set('occurrence', String(draft.fields.recurrenceId ?? ''));
+  }
+  return `/calendar/event/${draft.owner}/${encodeURIComponent(String(draft.fields.item))}/edit?${query}`;
 }
 
 export function calendarEventHref(owner: string, id: string, recurrenceId?: string, back?: string | null): string {
