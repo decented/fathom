@@ -432,7 +432,7 @@ describe('drafts during navigation, erasure and locking', () => {
     let start!: () => void, release!: () => void;
     const started = new Promise<void>((resolve) => { start = resolve; });
     const resume = new Promise<void>((resolve) => { release = resolve; });
-    s.store.drafts = async () => { start(); await resume; return read(); };
+    s.store.drafts = async (include) => { start(); await resume; return read(include); };
     const listing = d.list();
     await started;
     await d.close();
@@ -484,15 +484,42 @@ it('reports a failed explicit discard without misreporting a committed save as f
   expect(s.errors).toHaveLength(2);
 });
 
+it('lists and checks erasures without pulling in media, opens only one draft and discards by key', async () => {
+  const s = await setup(), d = s.make(), a = idOf(61), b = idOf(62);
+  await d.open();
+  const bytes = new Uint8Array([7, 8, 9]), hash = toHex(sha256(bytes));
+  for (const id of [a, b]) {
+    const stop = d.track(id, () => body(id, { media: [blobMedia(hash, bytes)] }));
+    await d.flush(id);
+    stop();
+  }
+  const read = s.store.drafts.bind(s.store), loaded: string[] = [];
+  s.store.drafts = async (include) => {
+    const rows = await read(include);
+    loaded.push(...rows.map((row) => row.id));
+    return rows;
+  };
+  expect(await d.list()).toHaveLength(2);
+  expect(loaded.splice(0)).toEqual([a, b]);
+  await d.erased({ events: [], blobs: [] }, () => true);
+  expect(loaded.splice(0)).toEqual([a, b]);
+  expect((await d.read(b))?.body.media[0]?.blobs[0]?.bytes).toEqual(bytes);
+  expect(loaded.splice(0)).toEqual([b, b + '.' + hash]);
+  await d.remove(a, { explicit: true });
+  expect(loaded).toEqual([]);
+  expect((await read()).map((row) => row.id)).toEqual([b, b + '.' + hash]);
+  await d.close();
+});
+
 it('keeps an unfinished draft if the tab loses the writer lock while finding rows to discard', async () => {
   const s = await setup(), d = s.make(), id = idOf(60);
   await d.open();
   let text = 'still here';
   d.track(id, () => body(text));
   await d.flush(id);
-  const read = s.store.drafts.bind(s.store);
-  s.store.drafts = async () => {
-    s.store.drafts = read;
+  const read = s.store.draftIds.bind(s.store);
+  s.store.draftIds = async () => {
+    s.store.draftIds = read;
     const rows = await read();
     s.setWritable(false);
     return rows;

@@ -142,3 +142,39 @@ test('a failed photo deletion keeps the journal draft and its attachment after r
   await expect(page.locator('#entry-text')).toHaveValue('The path by the lake.');
   await expect(page.locator('ul.attached li')).toHaveCount(1);
 });
+
+test('listing and discarding a photo draft do not bring attachment bytes into the page', async ({ page }) => {
+  await firstRun(page, { name: 'Mum' });
+  await nav(page, '/log');
+  await page.locator('a[href="/log/new"]').first().click();
+  await page.locator('#entry-title').fill('An unfinished walk');
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: 'Add a photo' }).click()]);
+  await chooser.setFiles({ name: 'walk.png', mimeType: 'image/png', buffer: png(64, 48) });
+  await expect(page.locator('ul.attached li')).toHaveCount(1);
+  await nav(page, '/plan');
+
+  const reads = await page.evaluateHandle(() => {
+    const counts = { all: 0, media: 0, text: 0 };
+    const prototype = IDBObjectStore.prototype, get = prototype.get, all = prototype.getAll;
+    prototype.getAll = function (...args: Parameters<IDBObjectStore['getAll']>) {
+      if (this.name === 'drafts') counts.all++;
+      return all.apply(this, args);
+    };
+    prototype.get = function (key) {
+      if (this.name === 'drafts' && typeof key === 'string') {
+        if (key.includes('.')) counts.media++;
+        else counts.text++;
+      }
+      return get.call(this, key);
+    };
+    return counts;
+  });
+  await nav(page, '/log');
+  const draft = page.getByRole('group').filter({ hasText: 'An unfinished walk' });
+  await draft.getByRole('button', { name: 'Throw this away' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Throw this away' }).click();
+  await expect(draft).toHaveCount(0);
+  const counts = await reads.jsonValue();
+  expect(counts).toMatchObject({ all: 0, media: 0 });
+  expect(counts.text).toBeGreaterThan(0);
+});

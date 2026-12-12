@@ -119,7 +119,7 @@ describe('core public API (M2 Task 2)', () => {
     const members: (keyof core.Fathom)[] = ['blob', 'receiveBlobs', 'onErased'];
     expect(members).toHaveLength(3);
     const store = core.memoryStore();
-    for (const name of ['drafts', 'putDraft', 'deleteDraft'] as const) expect(typeof store[name], name).toBe('function');
+    for (const name of ['drafts', 'draftIds', 'putDraft', 'deleteDraft'] as const) expect(typeof store[name], name).toBe('function');
     // `LedgerFact.createdAt` is part of the public ledger type (a display hint, spec 03 §6).
     const hint: Pick<core.LedgerFact, 'createdAt'> = { createdAt: 0 };
     expect(hint.createdAt).toBe(0);

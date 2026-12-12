@@ -1330,7 +1330,7 @@ async function stepCleaning(c: Ctx): Promise<RekeyResult> {
     const oldStore = await ports.openStore(c.p.oldDevice);
     let drafts: number;
     try {
-      drafts = (await oldStore.drafts()).length;
+      drafts = (await oldStore.draftIds()).length;
     } finally {
       await oldStore.close().catch(() => undefined);
     }

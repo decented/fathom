@@ -61,7 +61,7 @@ interface DraftFile {
 }
 
 export interface DraftsDeps {
-  store: Pick<Store, 'drafts' | 'putDraft' | 'deleteDraft'>;
+  store: Pick<Store, 'draftIds' | 'drafts' | 'putDraft' | 'deleteDraft'>;
   keyStore: KeyStore;
   rng: Rng;
   /** Session-owned nonce for sealing a final draft during retirement. This is
@@ -183,9 +183,9 @@ export function createDrafts(deps: DraftsDeps): Drafts {
       await keyStore.put(DRAFTS_KEY_NAME, fresh);
       if (!closed && have !== null) {
         // A stored value of the wrong size is unusable, and so is everything sealed under it.
-        for (const r of await store.drafts()) {
+        for (const id of await store.draftIds()) {
           if (closed || !deps.writable()) return false;
-          await store.deleteDraft(r.id);
+          await store.deleteDraft(id);
         }
       }
       if (closed) return false;
@@ -321,9 +321,9 @@ export function createDrafts(deps: DraftsDeps): Drafts {
   }
 
   async function removeRows(id: string): Promise<void> {
-    const rows = await store.drafts();
-    const related = rows.filter(row => row.id.startsWith(`${id}.`)).map(row => row.id);
-    if (!related.length && !rows.some(row => row.id === id)) return;
+    const keys = await store.draftIds();
+    const related = keys.filter((key) => key.startsWith(`${id}.`));
+    if (!related.length && !keys.includes(id)) return;
     if (!deps.writable()) throw new Error('drafts: writer unavailable');
     // A failed discard must still offer the text and its attachments together after a reload.
     await store.deleteDraft(id, related);
@@ -351,7 +351,7 @@ export function createDrafts(deps: DraftsDeps): Drafts {
       await Promise.all(tails.values());
       if (closed) return [];
       const out: DraftSummary[] = [];
-      for (const row of await store.drafts()) {
+      for (const row of await store.drafts(isMainId)) {
         // Locking clears the key. A failed decrypt after that is not evidence of corruption.
         if (closed) return [];
         if (!isMainId(row.id)) continue;
@@ -371,7 +371,8 @@ export function createDrafts(deps: DraftsDeps): Drafts {
       if (!isMainId(id) || !(await open())) return null;
       await tails.get(id);
       if (closed) return null;
-      const rows = new Map((await store.drafts()).map((r) => [r.id, r] as const));
+      const selected = await store.drafts((key) => key === id || key.startsWith(`${id}.`));
+      const rows = new Map(selected.map((r) => [r.id, r] as const));
       const main = rows.get(id);
       if (main === undefined) return null;
       const file = readFile(main);
@@ -490,7 +491,7 @@ export function createDrafts(deps: DraftsDeps): Drafts {
         if (!(await loadKey(false))) return;
         await Promise.all(tails.values());
         if (closed || !deps.writable()) return;
-        for (const row of await store.drafts()) {
+        for (const row of await store.drafts(isMainId)) {
           if (closed || !deps.writable()) return;
           if (!isMainId(row.id)) continue;
           const file = readFile(row);

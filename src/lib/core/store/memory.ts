@@ -226,8 +226,12 @@ export function memoryStore(hooks: StoreTestHooks = {}): Store & { hooks: StoreT
       }
       return { names, more: false };
     },
-    async drafts() {
-      return sortedValues(drafts, copyDraft);
+    async draftIds() {
+      return [...drafts.keys()].sort();
+    },
+    async drafts(include) {
+      if (!include) return sortedValues(drafts, copyDraft);
+      return [...drafts.keys()].sort().filter((id) => include(id)).map((id) => copyDraft(drafts.get(id)!));
     },
     async putDraft(row) {
       drafts.set(row.id, copyDraft(row));

@@ -466,6 +466,21 @@ export function storeContract(name: string, make: () => Promise<Store & { hooks:
         await s.close();
       });
 
+      it('lists keys and selects draft rows in key order without lending stored bytes', async () => {
+        const s = await make();
+        expect(await s.draftIds()).toEqual([]);
+        for (const id of ['b', 'a.photo', 'a', 'b.video']) await s.putDraft(draft(id));
+        expect(await s.draftIds()).toEqual(['a', 'a.photo', 'b', 'b.video']);
+        const main = await s.drafts((key) => !key.includes('.'));
+        expect(main).toEqual([draft('a'), draft('b')]);
+        main[0]!.data.fill(0);
+        expect(await s.drafts((key) => key === 'a' || key.startsWith('a.'))).toEqual([draft('a'), draft('a.photo')]);
+        expect(await s.drafts(() => false)).toEqual([]);
+        await expect(s.drafts(() => { throw new Error('selection failed'); })).rejects.toThrow('selection failed');
+        expect(await s.drafts((key) => key === 'a')).toEqual([draft('a')]);
+        await s.close();
+      });
+
       it('removes a draft and only the related rows requested, including when the main row is already gone', async () => {
         const s = await make();
         for (const id of ['d1', 'd1.a', 'd1.b', 'd2']) await s.putDraft(draft(id));

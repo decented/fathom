@@ -454,9 +454,28 @@ export async function openIdbStore(args: { factory: IDBFactory; devicePubkey: st
       try { const [page] = await Promise.all([scan, done]); return page; }
       catch (error) { await Promise.allSettled([scan, done]); throw error; }
     },
-    async drafts() {
-      // spec 07 §7: drafts are read only through this method; `readAll` and `commit` never touch the store.
-      return (await readStore<DraftRow>('drafts')).map(exactDraft);
+    async draftIds() {
+      const tx = db.transaction('drafts', 'readonly');
+      return transactionResult(tx, () => req(tx.objectStore('drafts').getAllKeys() as IDBRequest<string[]>));
+    },
+    async drafts(include) {
+      if (!include) return (await readStore<DraftRow>('drafts')).map(exactDraft);
+      // A list may be a few lines of text alongside several videos. Fetch selected rows while the key
+      // request's transaction is still active, so a concurrent save cannot split text from its media.
+      const tx = db.transaction('drafts', 'readonly');
+      const rows = await transactionResult(tx, () => new Promise<DraftRow[]>((resolve, reject) => {
+        const drafts = tx.objectStore('drafts');
+        const keys = drafts.getAllKeys();
+        keys.onerror = () => reject(keys.error ?? new Error('Draft key read failed'));
+        keys.onsuccess = () => {
+          try {
+            const selected = keys.result.filter((id): id is string => typeof id === 'string' && include(id));
+            const reads = selected.map((id) => drafts.get(id) as IDBRequest<DraftRow>);
+            resolve(Promise.all(reads.map((request) => req(request))));
+          } catch (error) { reject(error); }
+        };
+      }));
+      return rows.map(exactDraft);
     },
     async putDraft(row) {
       const tx = db.transaction('drafts', 'readwrite');

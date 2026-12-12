@@ -28,6 +28,32 @@ describe('openIdbStore commit durability', () => {
 });
 
 describe('openIdbStore drafts (spec 07 §7)', () => {
+  it('loads only the selected payloads in the same transaction as the keys', async () => {
+    const store = await openIdbStore({ factory: new IDBFactory(), devicePubkey: DEVICE });
+    for (const id of ['d1', 'd1.photo', 'd2.video', 'd2']) {
+      await store.putDraft({ id, iv: Uint8Array.of(1), data: Uint8Array.of(2), updatedAt: 9 });
+    }
+    const keys = vi.spyOn(IDBObjectStore.prototype, 'getAllKeys');
+    const all = vi.spyOn(IDBObjectStore.prototype, 'getAll');
+    const cursor = vi.spyOn(IDBObjectStore.prototype, 'openCursor');
+    const get = vi.spyOn(IDBObjectStore.prototype, 'get');
+    try {
+      expect((await store.drafts((id) => !id.includes('.'))).map((row) => row.id)).toEqual(['d1', 'd2']);
+      expect(keys).toHaveBeenCalledOnce();
+      expect(get.mock.calls).toEqual([['d1'], ['d2']]);
+      const owner = keys.mock.results[0]!.value.transaction;
+      for (const result of get.mock.results) expect(result.value.transaction).toBe(owner);
+      get.mockClear();
+      expect(await store.draftIds()).toEqual(['d1', 'd1.photo', 'd2', 'd2.video']);
+      expect(get).not.toHaveBeenCalled();
+      expect(all).not.toHaveBeenCalled();
+      expect(cursor).not.toHaveBeenCalled();
+    } finally {
+      keys.mockRestore(); all.mockRestore(); cursor.mockRestore(); get.mockRestore();
+      await store.close();
+    }
+  });
+
   it.each(['throw', 'abort'])('rolls back all draft rows when a later deletion fails (%s)', async (failure) => {
     const store = await openIdbStore({ factory: new IDBFactory(), devicePubkey: DEVICE });
     const ids = ['d1', 'd1.a', 'd1.b'];

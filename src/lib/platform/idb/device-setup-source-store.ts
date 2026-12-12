@@ -66,7 +66,7 @@ export async function withNativeDeviceSetupSourceStore<T>(args: {
     meta: (name: string) => read(() => { if (typeof name !== 'string' || name.length > 256) held('invalid-image'); return metadata().get(name) ?? null; }),
     metaHasPrefix: (prefix: string) => read(() => { if (typeof prefix !== 'string') held('invalid-image'); return [...metadata().keys()].some(name => name.startsWith(prefix)); }),
     metaNames: (prefix: string, limit: number) => read(() => { checkMetaNameRead(prefix, limit); const names = [...metadata().keys()].filter(name => name.startsWith(prefix)); return { names: names.slice(0, limit), more: names.length > limit }; }),
-    drafts: () => read(() => []), putDraft: () => refuse('readonly'), deleteDraft: () => refuse('readonly'),
+    draftIds: () => read(() => []), drafts: () => read(() => []), putDraft: () => refuse('readonly'), deleteDraft: () => refuse('readonly'),
     close: async () => { readable = false; },
   });
   const identity = (snapshot: Image): string => toHex(sha256(utf8(JSON.stringify(snapshot))));

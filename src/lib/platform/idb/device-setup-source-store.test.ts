@@ -72,6 +72,15 @@ it.each(['blob', 'draft'])('a photo or a draft does not stop a device being a so
   expect(await outcome(h.run(async () => { await add('bb'); }))).toMatchObject({ error: { reason: 'changed-image' } });
 });
 
+it('keeps even local draft names out of the setup source', async () => {
+  const h = await fixture();
+  await h.native.putDraft({ id: 'private', iv: new Uint8Array(12), data: new Uint8Array(16), updatedAt: 1 });
+  await h.run(async ({ store }) => {
+    expect(await store.draftIds()).toEqual([]);
+    expect(await store.drafts(() => true)).toEqual([]);
+  });
+});
+
 it('strangers\' wraps count apart from the store\'s other rows: past the 16,384 a source may hold of those, it still reads (02 §3)', async () => {
   const h = await fixture(), wire = '{"kind":1059}';
   const rows = Array.from({ length: 16500 }, (_, i) => ({ id: i.toString(16).padStart(64, '0'), wire, kind: 1059, author: 'ab'.repeat(32), v: null, c: null, authored: false, storedAt: 1 }));

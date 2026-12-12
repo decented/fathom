@@ -178,8 +178,10 @@ export interface Store {
   /** Up to limit (1..8192) sorted names starting with prefix; reads no values. Prefix/name cap256 UTF16 units;
    * an oversized encountered matching name rejects the whole read, including the truncation witness. */
   metaNames(prefix: string, limit: number): Promise<MetaNamePage>;
-  /** Every draft, by id (spec 07 §7). Not part of `readAll`, `Write` or the export (07 §7: drafts are never synced). */
-  drafts(): Promise<DraftRow[]>;
+  /** Sorted local draft row ids, without reading any encrypted text or attachments. */
+  draftIds(): Promise<string[]>;
+  /** Draft rows by id in one snapshot. Test ids before loading payloads. Drafts are outside readAll, Write and export (07 §7). */
+  drafts(include?: (id: string) => boolean): Promise<DraftRow[]>;
   /** Stores a draft, replacing any with the same id; its own transaction, since a draft belongs with no fact (spec 07 §7). */
   putDraft(row: DraftRow): Promise<void>;
   /** Removes the named draft row and any related rows in one transaction. Missing rows are harmless. */
