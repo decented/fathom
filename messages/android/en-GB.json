@@ -19,6 +19,6 @@
   "reminders.android.openAlarms": "Open the system page for alarms and reminders",
   "reminders.android.openNotifications": "Open the system notification settings",
   "reminders.android.blocked": "Notifications are blocked for Fathom. Allow them in the system notification settings to get reminders.",
-  "reminders.android.revoked": "Reminders are on, but this phone is not letting Fathom show notifications. Ask again, or allow them in the system notification settings.",
+  "reminders.android.revoked": "Ask again, or allow notifications in the system notification settings.",
   "reminders.android.askAgain": "Ask again"
 }

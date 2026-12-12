@@ -104,4 +104,114 @@ describe('explicit current-profile reminder consent', () => {
     expect(reminderHost.problem).toBe('reminders.permissionHelp');
     reminderHost.stop(); await session.close();
   });
+
+  it('keeps a failed read separate from a missing choice and retries without asking for permission', async () => {
+    const b = browser(); b.granted(); const { w, g, session } = await opened();
+    const key = notificationPreferencesKey(g.id);
+    const original = JSON.stringify({ v: 1, enabled: true, defaultLeadMinutes: 15 });
+    await w.db.putSetting(key, original);
+    fake.db = { setting: async (k: string) => {
+      if (k === key) throw new Error('transient read failure');
+      return w.db.setting(k);
+    }, putSetting: w.db.putSetting.bind(w.db) };
+    reminderHost.start(session); await until(() => reminderHost.ready);
+    expect(reminderHost.preferenceIssue).toBe('read');
+    expect(reminderHost.preferences.enabled).toBe(false);
+    await reminderHost.defaultLead(5); await reminderHost.disable();
+    expect(await w.db.setting(key)).toBe(original);
+    await reminderHost.retryRead();
+    expect(reminderHost.preferenceIssue).toBe('read');
+    fake.db = w.db;
+    await reminderHost.retryRead();
+    expect(reminderHost.preferenceIssue).toBeNull();
+    expect(reminderHost.preferences).toEqual({ v: 1, enabled: true, defaultLeadMinutes: 15 });
+    expect(b.requested()).toBe(0);
+    reminderHost.stop(); await session.close();
+  });
+
+  it('never applies a late reminder settings retry to the next profile', async () => {
+    browser().granted(); const { w, g, session } = await opened();
+    const key = notificationPreferencesKey(g.id);
+    let finish!: (text: string) => void;
+    const slow = new Promise<string>((resolve) => { finish = resolve; });
+    let retrying = false;
+    fake.db = { setting: async (k: string) => {
+      if (k !== key) return w.db.setting(k);
+      if (retrying) return slow;
+      throw new Error('not ready');
+    } };
+    reminderHost.start(session); await until(() => reminderHost.ready);
+    expect(reminderHost.preferenceIssue).toBe('read');
+    retrying = true;
+    const old = reminderHost.retryRead();
+    reminderHost.stop(); await session.close();
+    const next = await opened();
+    reminderHost.start(next.session); await until(() => reminderHost.ready);
+    finish(JSON.stringify({ v: 1, enabled: true, defaultLeadMinutes: 5 })); await old;
+    expect(reminderHost.preferences).toEqual({ v: 1, enabled: false, defaultLeadMinutes: 60 });
+    expect(reminderHost.preferenceIssue).toBeNull();
+    expect(reminderHost.busy).toBe(false);
+    reminderHost.stop(); await next.session.close();
+  });
+
+  it('warns on damaged preferences without granting consent or replacing the value on read', async () => {
+    const b = browser(); b.granted(); const { w, g, session } = await opened();
+    const key = notificationPreferencesKey(g.id);
+    await w.db.putSetting(key, '{bad');
+    reminderHost.start(session); await until(() => reminderHost.ready);
+    expect(reminderHost.preferenceIssue).toBe('invalid');
+    expect(reminderHost.preferences.enabled).toBe(false);
+    expect(await w.db.setting(key)).toBe('{bad');
+    await reminderHost.defaultLead(15);
+    expect(reminderHost.preferenceIssue).toBeNull();
+    expect(await readReminderPreferences(w.db, g.id)).toEqual({ v: 1, enabled: false, defaultLeadMinutes: 15 });
+    expect(b.requested()).toBe(0);
+    reminderHost.stop(); await session.close();
+  });
+
+  it('can ask for browser permission again only for a visible opted-in profile', async () => {
+    const b = browser(); const { w, g, session } = await opened();
+    reminderHost.start(session); await until(() => reminderHost.ready);
+    await reminderHost.askAgain();
+    expect(b.requested()).toBe(0);
+    reminderHost.stop();
+    const key = notificationPreferencesKey(g.id);
+    const original = JSON.stringify({ v: 1, enabled: true, defaultLeadMinutes: 15 });
+    await w.db.putSetting(key, original);
+    reminderHost.start(session); await until(() => reminderHost.ready);
+    expect(reminderHost.permission).toBe('default');
+    const result = reminderHost.askAgain();
+    expect(b.requested()).toBe(1);
+    b.answer('granted'); await result;
+    expect(reminderHost.permission).toBe('granted');
+    expect(await w.db.setting(key)).toBe(original);
+    await reminderHost.askAgain();
+    expect(b.requested()).toBe(1);
+    reminderHost.stop(); await session.close();
+  });
+
+  it.each(['consent', 'time'])('keeps the saved %s when the tab hides during the write, after any prompt', async (choice) => {
+    const b = browser(); const { w, g, session } = await opened();
+    reminderHost.start(session); await until(() => reminderHost.ready);
+    const key = notificationPreferencesKey(g.id);
+    let writing = false; let finish!: () => void;
+    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    fake.db = {
+      setting: w.db.setting.bind(w.db),
+      putSetting: async (k: string, value: string | null) => {
+        if (k === key) { writing = true; await gate; }
+        await w.db.putSetting(k, value);
+      },
+    };
+    const pending = choice === 'consent' ? reminderHost.enable() : reminderHost.defaultLead(15);
+    if (choice === 'consent') b.answer('granted');
+    await until(() => writing);
+    Object.assign(document, { visibilityState: 'hidden' }); document.dispatchEvent(new Event('visibilitychange'));
+    finish(); await pending;
+    Object.assign(document, { visibilityState: 'visible' }); document.dispatchEvent(new Event('visibilitychange'));
+    const saved = await readReminderPreferences(w.db, g.id);
+    expect(saved).toEqual({ v: 1, enabled: choice === 'consent', defaultLeadMinutes: choice === 'time' ? 15 : 60 });
+    expect(reminderHost.preferences).toEqual(saved);
+    reminderHost.stop(); await session.close();
+  });
 });

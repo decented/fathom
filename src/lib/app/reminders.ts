@@ -30,16 +30,30 @@ export interface ReminderPlan { items: ReminderItem[]; issues: ReminderIssue[] }
 
 type Settings = Pick<DeviceDb, 'setting' | 'putSetting'>;
 const validLead = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 && n <= MAX_REMINDER_LEAD_MINUTES;
-export async function readReminderPreferences(db: Pick<Settings, 'setting'>, profileId: string): Promise<ReminderPreferences> {
+interface ReminderSettings {
+  preferences: ReminderPreferences;
+  issue: 'read' | 'invalid' | null;
+}
+/** A failed read cannot authorise notifications or justify overwriting a saved choice with defaults. */
+export async function loadReminderPreferences(db: Pick<Settings, 'setting'>, profileId: string): Promise<ReminderSettings> {
+  const defaults = { ...DEFAULT_REMINDER_PREFERENCES };
+  let raw: string | null;
+  try { raw = await db.setting(notificationPreferencesKey(profileId)); }
+  catch { return { preferences: defaults, issue: 'read' }; }
+  if (raw === null) return { preferences: defaults, issue: null };
   try {
-    const raw = await db.setting(notificationPreferencesKey(profileId));
-    const value: unknown = raw === null ? null : JSON.parse(raw);
+    const value: unknown = JSON.parse(raw);
     if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
       const o = value as Record<string, unknown>;
-      if (o.v === 1 && typeof o.enabled === 'boolean' && validLead(o.defaultLeadMinutes)) return { v: 1, enabled: o.enabled, defaultLeadMinutes: o.defaultLeadMinutes };
+      if (o.v === 1 && typeof o.enabled === 'boolean' && validLead(o.defaultLeadMinutes)) {
+        return { preferences: { v: 1, enabled: o.enabled, defaultLeadMinutes: o.defaultLeadMinutes }, issue: null };
+      }
     }
-  } catch { /* Unreadable preferences do not authorize notifications. */ }
-  return { ...DEFAULT_REMINDER_PREFERENCES };
+  } catch { /* Damaged settings also default to off. Only an explicit change replaces them. */ }
+  return { preferences: defaults, issue: 'invalid' };
+}
+export async function readReminderPreferences(db: Pick<Settings, 'setting'>, profileId: string): Promise<ReminderPreferences> {
+  return (await loadReminderPreferences(db, profileId)).preferences;
 }
 export async function saveReminderPreferences(db: Pick<Settings, 'putSetting'>, profileId: string, preferences: ReminderPreferences): Promise<void> {
   if (preferences.v !== 1 || typeof preferences.enabled !== 'boolean' || !validLead(preferences.defaultLeadMinutes)) throw new RangeError('Invalid reminder preferences');

@@ -1,5 +1,5 @@
 import { calendarAccess } from '../../app/audience-access';
-import { DEFAULT_REMINDER_PREFERENCES, readReminderPreferences, saveReminderPreferences, type ReminderPreferences } from '../../app/reminders';
+import { DEFAULT_REMINDER_PREFERENCES, loadReminderPreferences, saveReminderPreferences, type ReminderPreferences } from '../../app/reminders';
 import { createNativeReminderSync, type NativeReminderContext, type NativeReminderSync } from '../../app/native-reminder-sync';
 import { isScheduledOpenPath, type GenericReminderText, type ScheduledReminders } from '../../app/scheduled-reminders';
 import { createReminderScheduler, type Notifications, type ReminderContext, type ReminderPermission, type ReminderScheduler } from '../../app/reminders-scheduler';
@@ -31,6 +31,7 @@ class ReminderHost {
   /** Android only: whether the system has an "Alarms & reminders" page for the app (API 31 and 32 only). Null where it does not apply. */
   exactAlarmsSettable = $state<boolean | null>(null);
   problem = $state<MessageId | null>(null);
+  preferenceIssue = $state<'read' | 'invalid' | 'turn-off' | null>(null);
   private consentGeneration = 0;
   private session: ProfileSession | null = null;
   private notifications: Notifications | null = null;
@@ -80,9 +81,11 @@ class ReminderHost {
     // Which followed calendar each copy came from (device-local copy links), so the copies in the plan spend their follow's walk allowance and not their bucket's; the plan is drawn again when they arrive.
     this.stops.push(subscribeCopyFollows(() => this.refresh()));
     void import('../../app/communities').then(({ readCommunities }) => readCommunities(shell, session.profile.id)).catch(() => undefined);
-    void Promise.all([readReminderPreferences(shell, session.profile.id), native ? this.startNative(session) : Promise.resolve()]).then(([preferences]) => {
-      if (this.session !== session || session.closed) return;
-      this.preferences = preferences; this.ready = true; this.refresh(); void this.openTapped(session);
+    const context = this.context;
+    void Promise.all([loadReminderPreferences(shell, session.profile.id), native ? this.startNative(session) : Promise.resolve()]).then(([settings]) => {
+      if (this.context !== context || session.closed) return;
+      this.preferences = settings.preferences; this.preferenceIssue = settings.issue;
+      this.ready = true; this.refresh(); void this.openTapped(session);
     }, () => { if (this.session === session && !session.closed) this.problem = 'reminders.problem'; });
     const tick = (): void => { if (this.session !== session || session.closed) return; this.refresh(); this.cancelTick = shell.after(60_000, tick); };
     this.cancelTick = shell.after(60_000, tick);
@@ -151,7 +154,19 @@ class ReminderHost {
     if (this.native) { try { this.native.sync.handOver(this.permission); } catch { /* the previous list stands */ } this.native.sync.forget(); }
     this.native = null;
     this.scheduler?.stop(); this.scheduler = null; this.context = null; this.notifications = null; this.session = null;
-    this.ready = false; this.issueCount = 0; this.exactAlarms = null; this.exactAlarmsSettable = null; this.preferences = { ...DEFAULT_REMINDER_PREFERENCES };
+    this.ready = false; this.preferenceIssue = null; this.issueCount = 0; this.exactAlarms = null; this.exactAlarmsSettable = null; this.preferences = { ...DEFAULT_REMINDER_PREFERENCES };
+  }
+
+  /** Recover the original settings without prompting, saving defaults or reinitialising the native bridge. */
+  async retryRead(): Promise<void> {
+    const session = this.session; const context = this.context;
+    if (!session || session.closed || !context || this.preferenceIssue !== 'read' || this.busy) return;
+    this.busy = true; this.problem = null;
+    try {
+      const settings = await loadReminderPreferences(shell, session.profile.id);
+      if (this.context !== context || session.closed) return;
+      this.preferences = settings.preferences; this.preferenceIssue = settings.issue; this.refresh();
+    } finally { if (this.context === context) this.busy = false; }
   }
 
   /** Android: the system's own page for notifications or for alarms and reminders. */
@@ -165,7 +180,8 @@ class ReminderHost {
   async enable(): Promise<void> {
     const session = this.session; const notifications = this.notifications;
     if (!session || !notifications || !this.ready || this.busy || !this.active(session)) return;
-    const consentGeneration = this.consentGeneration;
+    if (this.preferenceIssue === 'read' || this.preferenceIssue === 'turn-off') return;
+    const context = this.context; const consentGeneration = this.consentGeneration;
     this.busy = true; this.problem = null;
     try {
       const permission = await notifications.requestPermission();
@@ -174,14 +190,19 @@ class ReminderHost {
       if (permission !== 'granted') { if (!this.native) this.problem = permission === 'unsupported' ? 'reminders.unsupported' : 'reminders.permissionHelp'; return; } // on Android the notes under the title explain how to allow them
       const preferences = { ...this.preferences, enabled: true };
       await saveReminderPreferences(shell, session.profile.id, preferences);
-      if (consentGeneration === this.consentGeneration && this.session === session && this.active(session)) { this.preferences = preferences; this.refresh(); }
-    } catch { if (this.session === session) this.problem = 'reminders.problem'; }
-    finally { if (this.session === session) this.busy = false; }
+      // Hiding before permission resolves still cancels consent. Once the authorised write commits,
+      // keep the same session in sync with storage. The scheduler checks visibility independently.
+      if (this.context === context && !session.closed) {
+        this.preferences = preferences; this.preferenceIssue = null; this.refresh();
+      }
+    } catch { if (this.context === context) this.problem = 'reminders.problem'; }
+    finally { if (this.context === context) this.busy = false; }
   }
-  /** Android: reminders are on but the notification permission was taken back. Asked from the person's own action; the system may refuse, and then only its settings page helps. */
+  /** Ask only from an explicit action when the profile is opted in but permission has been reset. */
   async askAgain(): Promise<void> {
     const session = this.session; const notifications = this.notifications;
-    if (!this.native || !session || !notifications || !this.ready || this.busy || !this.active(session)) return;
+    if (!session || !notifications || !this.ready || this.busy || !this.active(session)) return;
+    if (!this.preferences.enabled || this.permission !== 'default') return;
     this.busy = true; this.problem = null;
     try { await notifications.requestPermission(); if (this.session === session && this.active(session)) this.refresh(); }
     catch { if (this.session === session) this.problem = 'reminders.problem'; }
@@ -190,24 +211,32 @@ class ReminderHost {
   async disable(): Promise<void> {
     const session = this.session;
     if (!session || !this.ready || this.busy || !this.active(session)) return;
+    if (this.preferenceIssue === 'read') return;
     this.problem = null; this.busy = true;
     this.preferences = { ...this.preferences, enabled: false }; this.scheduler?.stop();
     // Android: the native alarms are cancelled before the save is awaited, so a session that goes during the save, or a process that dies, cannot leave consent off on disk with alarms still set.
     this.native?.sync.clear(session.profile.id);
-    try { await saveReminderPreferences(shell, session.profile.id, this.preferences); }
-    catch { if (this.session === session) this.problem = 'reminders.problem'; }
-    finally { if (this.session === session) { this.busy = false; this.refresh(); } }
+    const context = this.context;
+    try {
+      await saveReminderPreferences(shell, session.profile.id, this.preferences);
+      if (this.context === context) this.preferenceIssue = null;
+    } catch {
+      // Keep delivery paused here. The saved choice may still be on when this profile is opened again.
+      if (this.context === context) this.preferenceIssue = 'turn-off';
+    } finally { if (this.context === context) { this.busy = false; this.refresh(); } }
   }
   async defaultLead(minutes: number): Promise<void> {
     const session = this.session;
     if (!session || !this.ready || this.busy || !this.active(session)) return;
+    if (this.preferenceIssue === 'read' || this.preferenceIssue === 'turn-off') return;
+    const context = this.context;
     this.busy = true; this.problem = null;
     try {
       const preferences = { ...this.preferences, defaultLeadMinutes: minutes };
       await saveReminderPreferences(shell, session.profile.id, preferences);
-      if (this.session === session && this.active(session)) { this.preferences = preferences; this.refresh(); }
-    } catch { if (this.session === session) this.problem = 'reminders.problem'; }
-    finally { if (this.session === session) this.busy = false; }
+      if (this.context === context && !session.closed) { this.preferences = preferences; this.preferenceIssue = null; this.refresh(); }
+    } catch { if (this.context === context) this.problem = 'reminders.problem'; }
+    finally { if (this.context === context) this.busy = false; }
   }
 }
 export const reminderHost = new ReminderHost();

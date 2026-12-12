@@ -158,4 +158,25 @@ describe('Android reminder host (native alarms)', () => {
     reminderHost.start(other.session); await until(() => reminderHost.ready);
     expect(reminderHost.permission).toBe('unsupported'); reminderHost.stop(); await other.session.close();
   });
+
+  it('keeps native alarms cleared after a failed opt-out and retries only the saved choice', async () => {
+    vi.stubEnv('VITE_FATHOM_TARGET', 'android');
+    const p = plugin({ notifications: 'granted' }); page(); const { w, g, session } = await opened();
+    await saveReminderPreferences(w.db, g.id, { ...DEFAULT_REMINDER_PREFERENCES, enabled: true });
+    reminderHost.start(session); await until(() => kinds(p).includes('replaceAll'));
+    fake.db = { setting: w.db.setting.bind(w.db), putSetting: async () => { throw new Error('full'); } };
+    await reminderHost.disable(); await until(() => kinds(p).at(-1) === 'clear');
+    expect(reminderHost.preferenceIssue).toBe('turn-off');
+    expect(reminderHost.preferences.enabled).toBe(false);
+    expect((await readReminderPreferences(w.db, g.id)).enabled).toBe(true);
+    fake.db = w.db;
+    await reminderHost.defaultLead(5); await reminderHost.enable();
+    expect(p.requested()).toBe(0);
+    expect((await readReminderPreferences(w.db, g.id)).enabled).toBe(true);
+    await reminderHost.disable();
+    expect(reminderHost.preferenceIssue).toBeNull();
+    expect(await readReminderPreferences(w.db, g.id)).toEqual(DEFAULT_REMINDER_PREFERENCES);
+    reminderHost.stop(); await session.close();
+    expect(kinds(p).at(-1)).toBe('clear');
+  });
 });
