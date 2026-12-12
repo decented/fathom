@@ -69,5 +69,10 @@ it('offers the Android app the adult and child routes, and the desktop app the a
   expect(read('../../../lib/ui/settings/SettingsIndex.svelte')).not.toMatch(/VITE_FATHOM_TARGET !== 'desktop'/);
   const setup = read('../../../routes/setup/+page.svelte');
   expect(setup).toMatch(/VITE_FATHOM_TARGET !== 'desktop'\}<li><a class="button" href="\/setup\/child-device"/);
-  expect(setup).toMatch(/canScanSetupCode\(navigator\.userAgent\)\}<li><a class="button" href="\/setup\/device"/);
+  // The camera link and its explanation belong inside the same capability check, whatever the markup's line breaks and styling.
+  const scan = setup.match(/\{#if canScanSetupCode\(navigator\.userAgent\)\}([\s\S]*?)\{\/if\}/)?.[1] ?? '';
+  expect(scan).toMatch(/<a\b[^>]*\bhref="\/setup\/device"[^>]*>/);
+  expect(scan).toContain('aria-describedby="add-device-help"');
+  expect(scan).toContain('id="add-device-help"');
+  expect(setup.replace(scan, '')).not.toContain('href="/setup/device"');
 });
