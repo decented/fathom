@@ -679,3 +679,129 @@ it('pauses between attachment, text and cleanup writes when this tab stops being
   expect(writes).toHaveLength(2);
   expect(s.errors).toEqual([]);
 });
+
+describe('recovering an interrupted draft write', () => {
+  it('reports a failed write to the active editor and clears the warning only after the retry lands', async () => {
+    const s = await setup(), d = s.make(), id = idOf(101);
+    const updates: boolean[] = [];
+    await d.open();
+    d.track(id, () => body('The whole story'), { onWriteFailure: (failed) => updates.push(failed) });
+    const put = s.store.putDraft.bind(s.store);
+    s.store.putDraft = async () => { throw new Error('storage full'); };
+    d.touch(id);
+    await s.clock.advance(DRAFT_DEBOUNCE_MS);
+    await d.list();
+    expect(updates).toEqual([true]);
+    await d.flush(id);
+    expect(updates.at(-1)).toBe(true);
+    expect(await d.read(id)).toBeNull();
+    s.store.putDraft = put;
+    await d.flush(id);
+    expect(updates.at(-1)).toBe(false);
+    expect((await d.read(id))?.body.fields.text).toBe('The whole story');
+    await d.close();
+  });
+
+  it('keeps a late failed write out of a replacement editor', async () => {
+    const s = await setup(), d = s.make(), id = idOf(102);
+    const updates: boolean[] = [];
+    await d.open();
+    d.track(id, () => body('Early'), { onWriteFailure: (failed) => updates.push(failed) });
+    const put = s.store.putDraft.bind(s.store);
+    s.store.putDraft = async () => { s.store.putDraft = put; throw new Error('storage busy'); };
+    const flushing = d.flush(id);
+    d.track(id, () => body('Later'), { onWriteFailure: (failed) => updates.push(failed) });
+    await flushing;
+    expect(updates).toEqual([]);
+    await d.flush();
+    expect((await d.read(id))?.body.fields.text).toBe('Later');
+    await d.close();
+  });
+
+  it.each(['leave', 'lock'] as const)('retries the sealed work once if the first write is also the last on %s', async (action) => {
+    const s = await setup(), d = s.make(), id = idOf(103);
+    await d.open();
+    const bytes = new Uint8Array([3, 7, 2]), hash = toHex(sha256(bytes));
+    const stop = d.track(id, () => body('With a photo', { media: [blobMedia(hash, bytes)] }));
+    const put = s.store.putDraft.bind(s.store), main: DraftRow[] = [];
+    let writes = 0;
+    s.store.putDraft = async (row) => {
+      if (row.id !== id) writes++;
+      else if (main.push(row) === 1) throw new Error('interrupted');
+      await put(row);
+    };
+    if (action === 'leave') stop();
+    await d.close();
+    expect(main).toHaveLength(2);
+    expect(main[1]).toBe(main[0]);
+    expect(writes).toBe(1);
+    const next = s.make(), read = await next.read(id);
+    expect(read?.body.fields.text).toBe('With a photo');
+    expect(read?.body.media[0]?.blobs[0]?.bytes).toEqual(bytes);
+    await next.close();
+  });
+
+  it('bounds the final retry on a full store and does not retry after losing writer permission', async () => {
+    for (const stopWriting of [false, true]) {
+      const s = await setup(), d = s.make();
+      let writes = 0;
+      await d.open();
+      d.track(idOf(104), () => body('Something'));
+      s.store.putDraft = async () => {
+        writes++;
+        if (stopWriting) s.setWritable(false);
+        throw new Error('storage full');
+      };
+      await d.close();
+      expect(writes).toBe(stopWriting ? 1 : 2);
+      expect(s.errors.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('a failed seal cannot stop a lock clearing its key and finishing other drafts', async () => {
+    const s = await setup(), key = s.rng.bytes(32);
+    const drafts = createDrafts({
+      store: s.store, keyStore: { ...s.keyStore, get: async () => key }, rng: s.rng, clock: s.clock,
+      timers: s.clock, writable: () => true, onError: (error) => s.errors.push(error),
+    });
+    let broken = true;
+    const updates: boolean[] = [];
+    await drafts.open();
+    drafts.track(idOf(105), () => {
+      if (broken) throw new Error('Cannot read editor');
+      return body('Visible');
+    }, { onWriteFailure: (failed) => updates.push(failed) });
+    await drafts.flush();
+    expect(updates).toEqual([true]);
+    broken = false;
+    await drafts.flush();
+    expect(updates.at(-1)).toBe(false);
+    drafts.track(idOf(106), () => body('Other draft'));
+    broken = true;
+    const locking = drafts.close();
+    expect(key.every((byte) => byte === 0)).toBe(true);
+    await locking;
+    expect((await s.store.draftIds())).toEqual([idOf(105), idOf(106)]);
+    expect(s.errors).toHaveLength(2);
+    expect(await drafts.read(idOf(105))).toBeNull();
+  });
+
+  it('does not publish a half-prepared attachment if sealing the text fails', async () => {
+    const s = await setup(), id = idOf(107);
+    let count = 0;
+    const drafts = createDrafts({
+      store: s.store, keyStore: s.keyStore, rng: s.rng, clock: s.clock, timers: s.clock, writable: () => true,
+      nonce: () => { if (++count === 2) throw new Error('randomness unavailable'); return s.rng.bytes(12); },
+      onError: (error) => s.errors.push(error),
+    });
+    await drafts.open();
+    let photo = true;
+    drafts.track(id, () => body('Hello', { media: photo ? [blobMedia(HASH_A, new Uint8Array([2]))] : [] }));
+    await drafts.flush();
+    expect(s.errors).toHaveLength(1);
+    photo = false;
+    await drafts.flush();
+    expect(await s.store.draftIds()).toEqual([id]);
+    await drafts.close();
+  });
+});

@@ -246,3 +246,64 @@ test('a failed check for an unfinished edit keeps the saved entry and the edit s
   await page.getByRole('link', { name: 'Carry on from your draft' }).click();
   await expect(page.locator('#entry-text')).toHaveValue('A sketch with new details.');
 });
+
+for (const kind of ['journal', 'event'] as const) {
+  test('an interrupted autosave warns the writer and retry preserves the ' + kind + ' draft after reload', async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 640 });
+    await firstRun(page, { name: 'Alex' });
+    const event = kind === 'event', route = event ? '/calendar' : '/log';
+    await nav(page, route);
+    await page.locator('a[href^="' + route + '/new"]').first().click();
+    const field = page.locator(event ? '#event-summary' : '#entry-text');
+    await expect(field).toBeVisible();
+    const restore = await page.evaluateHandle(() => {
+      const prototype = IDBObjectStore.prototype, put = prototype.put;
+      prototype.put = function (...args: Parameters<IDBObjectStore['put']>) {
+        if (this.name === 'drafts') throw new DOMException('No space for the draft', 'QuotaExceededError');
+        return put.apply(this, args);
+      };
+      return () => { prototype.put = put; };
+    });
+    const words = 'Make a bird feeder';
+    await field.fill(words);
+    const warning = page.getByRole('alert').filter({ hasText: 'Couldn’t update this draft' });
+    await expect(warning).toBeVisible({ timeout: 12_000 });
+    const retry = page.getByRole('button', { name: 'Try saving this draft again' });
+    await retry.click();
+    await expect(warning).toBeVisible();
+    await expect(field).toHaveValue(words);
+    await restore.evaluate((reset) => reset());
+    await retry.click();
+    await expect(warning).toHaveCount(0);
+    await expect(retry).toHaveCount(0);
+    await nav(page, '/plan');
+    await page.reload();
+    await nav(page, route);
+    await page.getByRole('link', { name: event ? 'Continue this event' : 'Carry on from your draft' }).click();
+    await expect(field).toHaveValue(words);
+  });
+}
+
+test('a draft survives a single storage interruption on immediate navigation', async ({ page }) => {
+  await firstRun(page, { name: 'Alex' });
+  await nav(page, '/log');
+  await page.locator('a[href="/log/new"]').first().click();
+  await page.locator('#entry-text').fill('The very first line');
+  await page.evaluate(() => {
+    const prototype = IDBObjectStore.prototype, put = prototype.put;
+    prototype.put = function (...args: Parameters<IDBObjectStore['put']>) {
+      if (this.name === 'drafts') {
+        prototype.put = put;
+        throw new DOMException('Draft write interrupted', 'UnknownError');
+      }
+      return put.apply(this, args);
+    };
+  });
+  await nav(page, '/plan');
+  await nav(page, '/log');
+  const resume = page.getByRole('link', { name: 'Carry on from your draft' });
+  await expect(resume).toBeVisible();
+  await page.reload();
+  await resume.click();
+  await expect(page.locator('#entry-text')).toHaveValue('The very first line');
+});

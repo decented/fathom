@@ -85,9 +85,10 @@ export interface Drafts {
    * An editor is open for `id`: `body()` is its current state (null: nothing worth keeping). Returns the function that stops tracking, after a final flush.
    * `resumed` is given by the editor that was started from this draft (spec 07 §7): the draft, with the media rows named by `hashes`, is already in the
    * store, so it counts as written and an editor that comes back to the stored entry deletes it. Only the editor that used the draft says so; a draft
-   * that was merely read, or read and not used, is never marked.
+   * that was merely read, or read and not used, is never marked. The current editor can show a warning if autosave
+   * fails, and clear it after a successful write. A replacement editor never receives the earlier one's callbacks.
    */
-  track(id: string, body: () => DraftBody | null, opts?: { resumed?: { hashes: readonly string[] } }): () => void;
+  track(id: string, body: () => DraftBody | null, opts?: { resumed?: { hashes: readonly string[] }; onWriteFailure?(failed: boolean): void }): () => void;
   /** True while an editor is tracked for `id`: the draft is open on this screen right now. */
   tracking(id: string): boolean;
   /** The tracked editor changed: write it in 3 seconds, restarting the wait. */
@@ -218,6 +219,8 @@ export function createDrafts(deps: DraftsDeps): Drafts {
   // ---- tracked editors ---------------------------------------------------------------------------------------------------
   interface Tracked {
     discarding?: boolean;
+    onWriteFailure?: (failed: boolean) => void;
+    revision?: symbol;
     body: () => DraftBody | null;
     cancel: (() => void) | null;
     /** The content planned for the next flush. Only a successful write leaves the pending set. */
@@ -260,15 +263,18 @@ export function createDrafts(deps: DraftsDeps): Drafts {
       const json = JSON.stringify(file);
       const wanted = new Map<string, Uint8Array>();
       for (const m of body.media) for (const b of m.blobs) wanted.set(b.sha256, b.bytes);
+      // Prepare the whole change before updating the retry queue. A seal can fail after a photo but before its text.
+      const changes: [string, DraftRow | null][] = [];
       for (const [hash, bytes] of wanted) {
         if (t.written.has(hash)) continue;
         const blob = mediaRowId(id, hash);
-        pending.set(blob, { row: seal(blob, bytes), done: false });
+        changes.push([blob, seal(blob, bytes)]);
       }
-      if (json !== t.last) pending.set(id, { row: seal(id, utf8(json)), done: false });
+      if (json !== t.last) changes.push([id, seal(id, utf8(json))]);
       for (const hash of t.written) {
-        if (!wanted.has(hash)) pending.set(mediaRowId(id, hash), { row: null, done: false });
+        if (!wanted.has(hash)) changes.push([mediaRowId(id, hash), null]);
       }
+      for (const [rowId, row] of changes) pending.set(rowId, { row, done: false });
       t.last = json;
       t.written = new Set(wanted.keys());
     }
@@ -311,13 +317,41 @@ export function createDrafts(deps: DraftsDeps): Drafts {
     return p;
   }
 
-  function run(id: string, t: Tracked): Promise<void> {
+  function run(id: string, t: Tracked, final = false): Promise<void> {
     t.cancel?.();
     t.cancel = null;
     if (t.discarding) return tails.get(id) ?? Promise.resolve();
-    const step = plan(id, t);
-    if (step === null) return tails.get(id) ?? Promise.resolve();
-    return enqueue(id, step);
+    // Capture only a token, never the editor or its plaintext, while a storage request outlives the session.
+    const revision = Symbol();
+    t.revision = revision;
+    const warn = (failed: boolean) => {
+      const current = tracked.get(id);
+      if (closing || !current || current.revision !== revision || current.discarding) return;
+      if (!failed && (current.pending.size || (current.clear && !current.clear.done))) return;
+      try { current.onWriteFailure?.(failed); } catch (error) { report(error); }
+    };
+    let step: (() => Promise<void>) | null;
+    try { step = plan(id, t); }
+    catch (error) {
+      // An unreadable editor or a failed seal must not stop close from clearing the key or closing other editors.
+      report(error);
+      warn(true);
+      return tails.get(id) ?? Promise.resolve();
+    }
+    if (step === null) {
+      if (deps.writable() && key !== null) warn(false);
+      return tails.get(id) ?? Promise.resolve();
+    }
+    return enqueue(id, async () => {
+      try { await step(); }
+      catch (error) {
+        // A quick navigation or lock can be the first chance to write. Retry the same sealed, unfinished work once.
+        if (!final || !deps.writable()) throw error;
+        report(error);
+        await step();
+      }
+      warn(false);
+    }, () => warn(true));
   }
 
   async function removeRows(id: string): Promise<void> {
@@ -402,7 +436,7 @@ export function createDrafts(deps: DraftsDeps): Drafts {
 
     track(id, body, opts) {
       if (!isMainId(id)) throw new Error('drafts: a draft id is 32 lowercase hex');
-      const t: Tracked = { body, cancel: null, last: null, written: new Set(), pending: new Map() };
+      const t: Tracked = { body, cancel: null, last: null, written: new Set(), pending: new Map(), onWriteFailure: opts?.onWriteFailure };
       // Spec 07 §7: a resumed draft is already in the store. Counted as written (a `last` no JSON equals), an editor that comes
       // back to the stored entry (nothing worth keeping) deletes the stale draft instead of leaving it to be offered again.
       if (opts?.resumed !== undefined) {
@@ -415,7 +449,7 @@ export function createDrafts(deps: DraftsDeps): Drafts {
         if (tracked.get(id) !== t) return;
         tracked.delete(id);
         // The editor is going away (navigated off, switched user): what it holds is written now, not lost.
-        if (!closing) void run(id, t);
+        if (!closing) void run(id, t, true);
         else t.cancel?.();
       };
     },
@@ -512,7 +546,7 @@ export function createDrafts(deps: DraftsDeps): Drafts {
       // Review M1, spec 15 §3 "closing clears memory": every tracked editor is read and sealed now, synchronously, so state a teardown is
       // about to drop is still captured; then the key is zeroed; only then are the writes waited for, so a stalled IndexedDB can hold up
       // the close but never keeps the key in memory.
-      const writes = [...tracked].map(([id, t]) => run(id, t));
+      const writes = [...tracked].map(([id, t]) => run(id, t, true));
       tracked.clear();
       closed = true;
       key?.fill(0);

@@ -3,6 +3,7 @@
   import { deviceClock } from '../plan/browser';
   import JournalModel from './JournalModel.svelte';
   import GuidedSession from './GuidedSession.svelte';
+  import DraftWarning from './DraftWarning.svelte';
   import EditorMedia from './EditorMedia.svelte';
   import { MAX_CONTENT_CHARS } from '../../core';
   import { todayLocal } from './browser';
@@ -136,8 +137,12 @@
   <WritingReaders snap={live.value} owner={viewer} {child} privateEntry={!sharedLinks.length && (!storedTier || storedTier === 'private') && !wasShared(live.value, viewer, editor.id)} />
 {/if}
 {/snippet}
+{#snippet draftWarning()}
+  {#if editor.draftFailed}<DraftWarning disabled={editor.saving} retry={() => editor.retryDraft()} />{/if}
+{/snippet}
 {#if editor.step === 'write' && editor.guide && (editor.prompt || editor.guide.aiQuestion)}
   <GuidedSession {editor} {readership} oncancel={discard} />
+  {@render draftWarning()}
 {:else if editor.step === 'write'}
   <section aria-labelledby="editor-h">
     <h1 id="editor-h" tabindex="-1" bind:this={heading}>{editor.kind === 'new' ? t('session.begin') : t('entry.edit')}</h1>
@@ -176,6 +181,7 @@
       </div>
 
       <EditorMedia {editor} />
+      {@render draftWarning()}
 
       {#if editor.error}<p class="error" role="alert">{editor.error}</p>{/if}
       {#if !editor.hasContent}<p class="muted" id="need-content">{t('editor.needContent')}</p>{/if}
@@ -256,6 +262,7 @@
         <ul>{#each ticked as todo (todo.id)}<li>{todo.title} <button type="button" disabled={editor.ticking || editor.saving} onclick={() => void editor.tickTodo(todo.id, false)}>{t('guidance.untick')}</button></li>{/each}</ul>
       </section>
     {/if}
+    {@render draftWarning()}
     {#if editor.error}<p class="error" role="alert">{editor.error}</p>{/if}
 
     <div class="actions">

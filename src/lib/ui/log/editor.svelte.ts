@@ -120,6 +120,7 @@ export class EntryEditor {
   /** A file is being made ready. */
   busy = $state(false);
   saving = $state(false);
+  draftFailed = $state(false);
   /** A recording in progress, with its seconds so far. */
   recording = $state<{ kind: 'audio' | 'video'; elapsed: number } | null>(null);
   /** A recording is being started (the microphone prompt, the recorder's self-test): a second press does nothing until it is over. */
@@ -182,7 +183,14 @@ export class EntryEditor {
   async start(): Promise<void> {
     await this.session.drafts.open();
     if (this.disposed) return;
-    this.untrack = this.session.drafts.track(this.id, () => this.draftBody(), this.resumedHashes === null ? undefined : { resumed: { hashes: this.resumedHashes } });
+    this.untrack = this.session.drafts.track(this.id, () => this.draftBody(), {
+      resumed: this.resumedHashes === null ? undefined : { hashes: this.resumedHashes },
+      onWriteFailure: (failed) => { this.draftFailed = failed; },
+    });
+  }
+
+  retryDraft(): Promise<void> {
+    return this.session.drafts.flush(this.id);
   }
 
   /** The editor changed: the draft is written three seconds after the last change. Called from an effect that reads the fields. */

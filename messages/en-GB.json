@@ -3765,6 +3765,8 @@
   "calendar.exportHidden": "Export includes events from calendars you’ve hidden. Hiding a calendar only changes what you see here.",
   "drafts.editEntry": "You have unfinished changes. Continue your draft or discard it in {section} before starting again.",
   "drafts.editEvent": "You already have unfinished changes to this event. Continue your draft or discard it in Calendar before starting again.",
+  "drafts.writeFailed": "Couldn’t update this draft. Keep this page open and try again.",
+  "drafts.retryWrite": "Try saving this draft again",
   "drafts.loadFailed": "Couldn’t load unfinished work. Try reopening this page.",
   "drafts.discardFailed": "Couldn’t discard this draft. Try again.",
   "calendar.export": "Export this view",

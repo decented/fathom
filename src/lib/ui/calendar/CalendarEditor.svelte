@@ -15,6 +15,7 @@
   import { liveSnapshot } from '../log/live.svelte';
   import { deviceClock } from '../plan/browser';
   import ConfirmDialog from '../log/ConfirmDialog.svelte';
+  import DraftWarning from '../log/DraftWarning.svelte';
   import { focusOnMount } from '../setup/focus';
   import { t, type MessageId } from '../t';
   import CalendarFormFields from './CalendarFormFields.svelte';
@@ -42,6 +43,7 @@
   let original = $state.raw<CalendarForm | null>(null);
   let established = new Set<string>();
   let resumed = false;
+  let draftFailed = $state(false);
   const changed = $derived(!!form && !!original && JSON.stringify(form) !== JSON.stringify(original));
   let error = $state<MessageId | null>(null);
   let busy = $state(false), waiting = $state(false), confirmDiscard = $state(false);
@@ -139,7 +141,10 @@
     if (!alive || s.closed) return;
     form = initial;
     const initialJson = JSON.stringify(initial);
-    stopTracking = s.drafts.track(draftId, () => completed || !form || (!chosen && JSON.stringify(form) === initialJson) ? null : ({ kind:eventId ? 'calendar-edit' : 'calendar-new', owner, fields:{item:id,form:$state.snapshot(form),base,related,scope,recurrenceId,nextId},media:[] }), chosen ? {resumed:{hashes:[]}} : undefined);
+    stopTracking = s.drafts.track(draftId, () => completed || !form || (!chosen && JSON.stringify(form) === initialJson) ? null : ({ kind:eventId ? 'calendar-edit' : 'calendar-new', owner, fields:{item:id,form:$state.snapshot(form),base,related,scope,recurrenceId,nextId},media:[] }), {
+      resumed: chosen ? { hashes: [] } : undefined,
+      onWriteFailure: (failed) => { draftFailed = failed; },
+    });
   }
   $effect(() => { const s = shell.snap.session, snap = live.value; if (!started && s && snap) { started = true; void initialise(s,snap).catch(() => { if (alive) error = 'calendar.unavailable'; }); } });
   $effect(() => { if (form && !capture) { JSON.stringify(form); session?.drafts.touch(draftId); } });
@@ -251,6 +256,9 @@
     } catch { if (alive) error = 'calendar.saveFailed'; }
     finally { busy = false; }
   }
+  async function retryDraft(): Promise<void> {
+    await session?.drafts.flush(draftId);
+  }
   async function discard(): Promise<void> {
     if (busy || !session) return;
     confirmDiscard = false;
@@ -286,6 +294,9 @@
           <summary.default {form} {original} {editing} {scope} record={live.value.ledger.record} {viewer}
             solo={shell.snap.profile?.role === 'adult'} {audienceOwner} knownChildren={originalChildren} localPeople={shell.snap.profiles.filter(p => !Object.hasOwn(p, 'deviceSetup')).map(p => p.person)} />
         {/await}
+      {/if}
+      {#if draftFailed}
+        <DraftWarning disabled={busy || waiting || shell.editsHeld} retry={retryDraft} />
       {/if}
       <div class="actions"><button type="submit" class="primary" disabled={busy || waiting || shell.editsHeld}>{busy ? t('calendar.saving') : t('calendar.save')}</button><button type="button" disabled={busy} onclick={() => (confirmDiscard = true)}>{t('calendar.discard')}</button></div>
     </form>
