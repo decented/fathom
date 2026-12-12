@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { ModuleKind, ScriptTarget, transpileModule } from 'typescript';
 import { describe, expect, it } from 'vitest';
+import { CLOSURE_URL, NOTICES_URL } from '../package-files';
 import { SYNC_WORKER_CSP } from '../browser/sync-worker-policy';
 import { createShellWorker, FALLBACK, SHELL_PREFIX, SKIP_WAITING, SKIP_WAITING_ASKED } from './shell-worker';
 
@@ -63,6 +64,45 @@ describe('the shell worker (14 §7: one version whole)', () => {
     const { worker, store } = setup('v1', 'one');
     await worker.install();
     expect([...store.get(`${SHELL_PREFIX}v1`)!.keys()].sort()).toEqual(['/', '/_app/immutable/a.js', '/_app/immutable/lazy.js', entry('aaa'), '/manifest.webmanifest'].sort());
+  });
+
+  it('answers package notice requests from the installed shell while offline', async () => {
+    const list = '/third-party-notices.json', notices = '/third-party-notices.txt';
+    const { caches, store } = fakeCaches(() => new Response(page('current')));
+    const requests: string[] = [];
+    let offline = false;
+    const worker = createShellWorker({
+      version: 'notices', build: [entry('aaa')], files: [], packageFiles: [list, notices], caches, origin: ORIGIN,
+      fetch: async request => {
+        if (offline) throw new Error('offline');
+        requests.push(request.url);
+        return new Response(request.url.endsWith('.json') ? '{"components":[]}' : 'Example licence');
+      },
+    });
+    await worker.install();
+    expect(requests.sort()).toEqual([ORIGIN + list, ORIGIN + notices]);
+    offline = true;
+    expect(await text(worker.respond(new Request(ORIGIN + list)))).toBe('{"components":[]}');
+    expect(await text(worker.respond(new Request(ORIGIN + notices)))).toBe('Example licence');
+    expect(worker.respond(new Request('https://elsewhere.test' + notices))).toBeNull();
+    expect(store.get(worker.cacheName)?.has(notices)).toBe(true);
+  });
+
+  it('keeps working offline when a host omits a notice or returns the app shell in its place', async () => {
+    const paths = ['/missing.txt', '/fallback.json', '/failed.txt', '/page.txt'];
+    const { caches, store } = fakeCaches(() => new Response(page('current')));
+    const worker = createShellWorker({
+      version: 'partial', build: [entry('aaa')], files: [], packageFiles: paths, caches, origin: ORIGIN,
+      fetch: async request => {
+        if (request.url.endsWith('/missing.txt')) return new Response('Missing', { status: 404 });
+        if (request.url.endsWith('/fallback.json')) return new Response('<html>Welcome</html>', { headers: { 'content-type': 'text/html' } });
+        if (request.url.endsWith('/page.txt')) return new Response('<!doctype html>');
+        throw new Error('offline');
+      },
+    });
+    await worker.install();
+    expect(await text(worker.respond(nav('/log')))).toBe(page('current'));
+    expect([...store.get(worker.cacheName)!.keys()].sort()).toEqual(['/', entry('aaa')]);
   });
 
   it('answers a navigation from its own cache, never the network, so the HTML matches its chunks', async () => {
@@ -181,6 +221,7 @@ describe('the shell worker (14 §7: one version whole)', () => {
     const source = transpileModule(readFileSync('src/service-worker.ts', 'utf8'), { compilerOptions: { module: ModuleKind.CommonJS, target: ScriptTarget.ES2022 } }).outputText;
     runInNewContext(source, { self: scope, exports: {}, require: (id: string) => {
       if (id === '$service-worker') return { version: 'deferred-test', build: [entry('aaa')], files: [] };
+      if (id === './lib/platform/package-files') return { CLOSURE_URL, NOTICES_URL };
       if (id === './lib/platform/sw/shell-worker') return { createShellWorker, SKIP_WAITING, SKIP_WAITING_ASKED };
       throw new Error(`unexpected worker import: ${id}`);
     } });

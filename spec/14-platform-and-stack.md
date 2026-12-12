@@ -141,7 +141,7 @@ Camera and microphone: the shell turns capture on and asks the person through a 
 
 ## 7. Offline and app updates
 
-- A service worker caches the app shell so the web app opens offline.
+- A service worker caches the app shell so the web app opens offline. It also tries to keep the package list and licence texts from that build for offline use. A missing file, an HTML fallback, a stalled connection or lack of cache space for notices leaves the shell usable.
 - The Android app bundles its web build; updates come through the store or a signed APK.
 - A web update applies on next open; the app never reloads under a person mid-entry.
 - Data format versions are carried in facts (06) and the export file (05); an older app that meets a newer fact version keeps the raw event, shows "update Fathom to see this", and never drops it.

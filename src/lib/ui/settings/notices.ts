@@ -5,8 +5,8 @@
 
 import type { DependencyLicence } from './licences';
 
-export const CLOSURE_URL = '/third-party-notices.json';
-export const NOTICES_URL = '/third-party-notices.txt';
+import { CLOSURE_URL, readPackageFile } from '../../platform/package-files';
+export { CLOSURE_URL, NOTICES_URL, readPackageFile } from '../../platform/package-files';
 
 interface Component { name: string; licence: string | null }
 
@@ -27,18 +27,6 @@ export function shippedLicences(pool: readonly DependencyLicence[], record: unkn
     const found = [...new Set(shipped.filter((c) => c.name === p.name).map((c) => c.licence ?? p.licence))];
     return found.length > 0 ? [{ name: p.name, licence: found.join(', ') }] : [];
   });
-}
-
-/** A file of the package as text, or null when it is not there. A host that answers an unknown address with the app's page (a dev server, a preview) is "not there". */
-export async function readPackageFile(url: string, request: typeof fetch = fetch): Promise<string | null> {
-  try {
-    const response = await request(url, { cache: 'no-cache' });
-    if (!response.ok || /html/i.test(response.headers.get('content-type') ?? '')) return null;
-    const text = await response.text();
-    return /^\s*<(!doctype|html)/i.test(text) ? null : text;
-  } catch {
-    return null;
-  }
 }
 
 /** The packages this build ships, or null when its record cannot be read. */

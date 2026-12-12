@@ -3,6 +3,7 @@
 /// <reference lib="esnext" />
 /// <reference lib="webworker" />
 import { build, files, version } from '$service-worker';
+import { CLOSURE_URL, NOTICES_URL } from './lib/platform/package-files';
 import { createShellWorker, SKIP_WAITING, SKIP_WAITING_ASKED } from './lib/platform/sw/shell-worker';
 
 // The service worker (spec 14 §2 and §7; M2 plan decision 13): precaches the app shell so the web app opens offline, and answers navigations and every
@@ -11,7 +12,7 @@ import { createShellWorker, SKIP_WAITING, SKIP_WAITING_ASKED } from './lib/platf
 // worker waits until every tab of the old version has closed, so an update applies on the next open and never replaces the app under a person mid-entry. (Kit's `version.pollInterval` is 0, so the page never reloads itself either.)
 
 const sw = self as unknown as ServiceWorkerGlobalScope;
-const worker = createShellWorker({ version, build, files, caches: sw.caches, fetch: (r) => fetch(r), origin: sw.location.origin });
+const worker = createShellWorker({ version, build, files, packageFiles: [CLOSURE_URL, NOTICES_URL], caches: sw.caches, fetch: (r) => fetch(r), origin: sw.location.origin });
 
 sw.addEventListener('install', (event) => event.waitUntil(worker.install()));
 sw.addEventListener('activate', (event) => event.waitUntil(worker.activate()));

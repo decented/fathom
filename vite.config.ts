@@ -1,12 +1,15 @@
 import { paraglideVitePlugin } from '@inlang/paraglide-js';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import { buildMarker, joinTraceOn, testSignerOn } from './scripts/build-marker.mjs';
-import { resolveBuildTarget } from './scripts/build-target.mjs';
+import { resolveBuildDir, resolveBuildTarget } from './scripts/build-target.mjs';
 import { resolveSignerRelays } from './scripts/signer-relays.mjs';
 import { fathomMessageRegistry } from './scripts/message-registry.mjs';
+import { CLOSURE_FILE, NOTICES_FILE } from './scripts/notices.mjs';
 import { fathomClosure } from './scripts/notices-collect.mjs';
 import { currentIdentity } from './scripts/build-identity.mjs';
 
@@ -48,6 +51,24 @@ export default defineConfig({
   build: { assetsInlineLimit: (file: string) => (file.endsWith('wav-worklet.js') ? false : undefined), rolldownOptions: { treeshake: { moduleSideEffects: [{ test: /[\\/]src[\\/]lib[\\/]core[\\/]/, sideEffects: false }] } } },
   define: { 'import.meta.env.VITE_FATHOM_TARGET': JSON.stringify(BUILD_TARGET), 'import.meta.env.VITE_FATHOM_TEST_SIGNER': JSON.stringify(TEST_SIGNER), 'import.meta.env.VITE_FATHOM_JOIN_TRACE': JSON.stringify(JOIN_TRACE), 'import.meta.env.FATHOM_SIGNER_RELAYS_PINNED': JSON.stringify(SIGNER_RELAYS), __APP_VERSION__: JSON.stringify(VERSION), __SYNC_BUILD__: JSON.stringify(SYNC_BUILD), __SOURCE_COMMIT__: JSON.stringify(IDENTITY.commit) },
   plugins: [
+    // Kit preview serves its own output. The static adapter adds these two files later, beside the app shell.
+    {
+      name: 'fathom-preview-notices',
+      configurePreviewServer(server) {
+        const files = new Map([['/' + CLOSURE_FILE, CLOSURE_FILE], ['/' + NOTICES_FILE, NOTICES_FILE]]);
+        const dir = join(server.config.root, resolveBuildDir());
+        server.middlewares.use((req, res, next) => {
+          const file = files.get(req.url?.split('?')[0] ?? '');
+          if (!file || (req.method !== 'GET' && req.method !== 'HEAD')) return next();
+          void readFile(join(dir, file)).then(data => {
+            res.setHeader('Content-Type', (file === CLOSURE_FILE ? 'application/json' : 'text/plain') + '; charset=utf-8');
+            res.setHeader('Content-Length', data.length);
+            res.setHeader('Cache-Control', 'no-cache');
+            res.end(req.method === 'HEAD' ? undefined : data);
+          }, (error: NodeJS.ErrnoException) => next(error.code === 'ENOENT' ? undefined : error));
+        });
+      },
+    },
     // Each module registers the messages it names, so a chunk carries only its own (scripts/message-registry.mjs).
     fathomMessageRegistry(),
     fathomClosure({ main: true }),

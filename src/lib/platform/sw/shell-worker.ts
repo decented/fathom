@@ -5,6 +5,8 @@
 // one has closed, because the worker is wired with no `skipWaiting` and no `clients.claim`. So the HTML a tab loads and the chunks it imports later always
 // come from the same build, online or off, and an update never replaces the app under a person mid-entry.
 
+import { readPackageFile } from '../package-files';
+
 /** Only caches carrying this prefix are this worker's own; the activate step never touches any other cache of the origin. */
 export const SHELL_PREFIX = 'fathom-shell-';
 /**
@@ -31,6 +33,8 @@ export interface ShellWorkerConfig {
   /** Kit's `build` (the app's own files) and `files` (static): both are precached. */
   build: readonly string[];
   files: readonly string[];
+  /** Also try to store the notices written by the static adapter after Kit builds its file list. */
+  packageFiles?: readonly string[];
   caches: CacheStorage;
   fetch: (request: Request) => Promise<Response>;
   /** The worker's own origin: other origins are never answered. */
@@ -50,6 +54,7 @@ export function createShellWorker(cfg: ShellWorkerConfig): ShellWorker {
   const cacheName = `${SHELL_PREFIX}${cfg.version}`;
   const precache = [...new Set([...cfg.build, ...cfg.files, FALLBACK])].filter((p) => p !== KILL_SWITCH);
   const precached = new Set(precache);
+  const packageFiles = new Set(cfg.packageFiles);
 
   async function install(): Promise<void> {
     const cache = await cfg.caches.open(cacheName);
@@ -68,6 +73,16 @@ export function createShellWorker(cfg: ShellWorkerConfig): ShellWorker {
       await cfg.caches.delete(cacheName);
       throw new Error(`shell worker: the page served for / is not this build's (${page === undefined ? 'not cached' : entries.length === 0 ? 'the build names no entry files' : `it does not name ${missing.join(', ')}`})`);
     }
+    // A response can be absent, the host's HTML fallback or too large for the remaining quota.
+    // Keep a usable shell in all three cases. Bound the extra network wait on slower connections.
+    await Promise.allSettled([...packageFiles].map(async path => {
+      const text = await readPackageFile(path, () => cfg.fetch(new Request(new URL(path, cfg.origin), {
+        cache: 'reload', redirect: 'error', signal: AbortSignal.timeout(5000),
+      })));
+      if (!text) return;
+      const type = path.endsWith('.json') ? 'application/json' : 'text/plain';
+      await cache.put(path, new Response(text, { headers: { 'content-type': type + '; charset=utf-8' } }));
+    }));
   }
 
   async function activate(): Promise<void> {
@@ -86,6 +101,7 @@ export function createShellWorker(cfg: ShellWorkerConfig): ShellWorker {
     if (url.origin !== cfg.origin) return null;
     // A precached file (a chunk, the manifest, an icon) is answered from the cache, also when opened as a page of its own.
     if (precached.has(url.pathname) && url.pathname !== FALLBACK) return fromShell(url.pathname, request);
+    if (request.mode !== 'navigate' && packageFiles.has(url.pathname)) return fromShell(url.pathname, request);
     // Every other navigation is a route of the client-only app: the shell of this version.
     if (request.mode === 'navigate') return fromShell(FALLBACK, request);
     return null;

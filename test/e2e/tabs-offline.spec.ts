@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { expect, test } from './base';
 import { firstRun, nav, writeEntry } from './helpers';
 
@@ -45,4 +46,21 @@ test('offline reload opens the shell from the service worker', async ({ context,
   await expect(page.getByRole('link', { name: /Kept offline/ })).toBeVisible();
   await writeEntry(page, { title: 'Written offline', text: 'No network.' });
   await context.setOffline(false);
+});
+
+test('the first visit to About while offline shows this build’s third-party notices', async ({ context, page }) => {
+  await firstRun(page, { name: 'Alex' });
+  await page.evaluate(async () => { await navigator.serviceWorker.ready; });
+  await page.reload();
+  await expect.poll(() => page.evaluate(() => navigator.serviceWorker.controller !== null)).toBe(true);
+  await context.setOffline(true);
+  await page.goto('/settings/about/notices');
+  const notices = page.locator('main pre');
+  await expect(notices).toBeVisible();
+  expect(await notices.textContent()).toBe(readFileSync('build/third-party-notices.txt', 'utf8'));
+  const closure = await page.evaluate(async () => {
+    const response = await fetch('/third-party-notices.json', { cache: 'no-cache' });
+    return response.text();
+  });
+  expect(closure).toBe(readFileSync('build/third-party-notices.json', 'utf8'));
 });
