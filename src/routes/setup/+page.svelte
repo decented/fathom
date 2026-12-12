@@ -24,7 +24,12 @@
   <h2 class="visually-hidden">{t('setup.choices.label')}</h2>
   <ul class="choices">
     <li><a class="button primary" href="/setup/sign-in">{t('setup.choice.new')}</a></li>
-    {#if canScanSetupCode(navigator.userAgent)}<li><a class="button" href="/setup/device">{t('setup.device.target.title')}</a></li>{/if}
+    {#if canScanSetupCode(navigator.userAgent)}
+      <li>
+        <a class="button add-device" href="/setup/device" aria-describedby="add-device-help">{t('setup.device.target.title')}</a>
+        <p id="add-device-help" class="help">{t('setup.choice.deviceHelp')}</p>
+      </li>
+    {/if}
     <li><a class="button" href="/setup/restore">{t('setup.choice.restore')}</a></li>
     {#if import.meta.env.VITE_FATHOM_TARGET !== 'desktop'}
       <li><a class="button" href="/setup/invited">{t('setup.choice.invited')}</a></li>
@@ -39,3 +44,13 @@
     {#if import.meta.env.VITE_FATHOM_TARGET !== 'desktop'}<li><a class="button" href="/setup/child-device">{t('setup.choice.child')}</a></li>{/if}
   </ul>
 </main>
+
+<style>
+  /* Keep the short explanation in view when Tab reaches the second choice at large text sizes. */
+  .add-device {
+    scroll-margin-bottom: min(5rem, 45vh);
+  }
+  #add-device-help {
+    text-align: center;
+  }
+</style>

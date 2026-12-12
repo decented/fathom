@@ -147,6 +147,7 @@
   "setup.welcome.line2": "Write a few lines, plan what is next and see how far you have come.",
   "setup.welcome.line3": "It works offline, and it belongs to you.",
   "setup.choice.new": "Set up Fathom",
+  "setup.choice.deviceHelp": "Scan the Fathom code on your other device.",
   "setup.choice.invited": "I've been invited",
   "setup.choice.child": "Set up a child's device",
   "setup.choice.restore": "Restore from a file",

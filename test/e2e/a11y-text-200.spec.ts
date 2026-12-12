@@ -23,6 +23,28 @@ async function setText(page: Page, percent: number): Promise<void> {
   await page.evaluate((value) => { document.documentElement.style.fontSize = `${value}%`; }, percent);
 }
 
+test('the welcome screen explains how to add this device at 200% text on a small phone', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto('/setup');
+  const add = page.getByRole('link', { name: 'Set up this device', exact: true });
+  await expect(add).toBeVisible();
+  await setText(page, 200);
+  const hint = 'Scan the Fathom code on your other device.';
+  await expect(add).toHaveAccessibleDescription(hint);
+  const help = page.getByText(hint, { exact: true });
+  await expect(help).toBeVisible();
+  await page.getByRole('link', { name: 'Set up Fathom', exact: true }).focus();
+  await page.keyboard.press('Tab');
+  await expect(add).toBeFocused();
+  await expect(add).toBeInViewport({ ratio: 1 });
+  await expect(help).toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.keyboard.press('Enter');
+  await expect(page).toHaveURL(/\/setup\/device$/);
+  await expect(page.getByRole('button', { name: 'Scan the other device’s code' })).toBeVisible();
+});
+
 // A long Plan (nine to-dos, four ticked), as the trial had it: "Done (4)" and "New project" sit at the end of the page.
 async function seedPlan(page: Page): Promise<void> {
   await nav(page, '/plan');
