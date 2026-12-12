@@ -39,6 +39,38 @@ describe('the backup runner', () => {
     r.stop();
   });
 
+  it.each(['a', 'b'])('a manual request queued for a closed session never forces the next session (%s)', async (next) => {
+    const r = runner();
+    try {
+      r.open(session('a'));
+      await vi.waitFor(() => expect(profiles()).toEqual(['a']), { timeout: 20_000 });
+      const request = backUpNow();
+      r.open(null);
+      r.open(session(next));
+      calls[0]!.finish('stopped');
+      await vi.waitFor(() => expect(profiles()).toEqual(['a', next]));
+      calls[1]!.finish('not-due');
+      expect({ forced: calls[1]!.force, previous: await request }).toEqual({ forced: false, previous: 'stopped' });
+    } finally { r.stop(); }
+  });
+
+  it('a new profile can still request Back up now while its own check waits for a previous profile', async () => {
+    const r = runner();
+    try {
+      r.open(session('a'));
+      await vi.waitFor(() => expect(profiles()).toEqual(['a']), { timeout: 20_000 });
+      r.open(session('b'));
+      const request = backUpNow();
+      calls[0]!.finish('stopped');
+      await vi.waitFor(() => expect(profiles()).toEqual(['a', 'b']));
+      calls[1]!.finish('not-due');
+      await vi.waitFor(() => expect(profiles()).toEqual(['a', 'b', 'b']));
+      expect(calls.map((c) => c.force)).toEqual([false, false, true]);
+      calls[2]!.finish('done');
+      expect(await request).toBe('done');
+    } finally { r.stop(); }
+  });
+
   it('Back up now during a check runs after it, once; a second press joins it', async () => {
     const r = runner();
     r.open(session('a'));

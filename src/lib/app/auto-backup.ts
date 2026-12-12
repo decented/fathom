@@ -75,8 +75,11 @@ export async function runBackup(host: SessionHost, deps: BackupDeps): Promise<Ba
 
 async function check(host: SessionHost, deps: BackupDeps): Promise<BackupRun> {
   const id = host.profile.id;
+  if (!deps.open()) return 'stopped';
   if ((await exportRefusal(host)) !== null) return 'refused';
+  if (!deps.open()) return 'stopped';
   const grant = await deps.shell.status(id);
+  if (!deps.open()) return 'stopped';
   if (!grant.enabled || grant.folder === null) return 'off';
   const now = deps.clock.nowSeconds();
   // A clock set back never holds a backup up.
@@ -84,12 +87,14 @@ async function check(host: SessionHost, deps: BackupDeps): Promise<BackupRun> {
   const record = host.fathom().snapshot()?.records.at(-1);
   if (!record) return 'refused';
   const fingerprint = await contentsFingerprint({ store: host.store, keyStore: host.keyStore, person: host.profile.person, familyId: record.familyId });
+  if (!deps.open()) return 'stopped';
   if (!deps.force && grant.lastOk !== null && grant.fingerprint === fingerprint && grant.hasFile) return 'unchanged';
 
   let file: BackupShellFile;
   try {
     file = await deps.shell.begin(id);
   } catch {
+    if (!deps.open()) return 'stopped';
     return 'failed'; // the shell noted why (a missing folder, say); nothing was written
   }
   // The shell has ended the ticket under this run because the person changed the folder or turned it off.
@@ -101,6 +106,10 @@ async function check(host: SessionHost, deps: BackupDeps): Promise<BackupRun> {
   const stopped = (): boolean => !deps.open() || ended;
   const abort = (reason: 'failed' | 'unverified' | 'stopped'): Promise<void> => file.abort(reason).catch(() => undefined); // a write that failed has already ended the ticket
   try {
+    if (stopped()) {
+      await abort('stopped');
+      return 'stopped';
+    }
     const made = await makeExportTo(host, deps, () =>
       Promise.resolve({
         sink: {

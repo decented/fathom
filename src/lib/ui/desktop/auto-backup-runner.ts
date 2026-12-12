@@ -27,21 +27,27 @@ export function startAutoBackup(win: Win, deps: { db: Pick<DeviceDb, 'putSetting
   let busy: Promise<string> | null = null;
   let busyForced = false;
   let busyFor: ProfileSession | null = null;
-  const run = async (force: boolean): Promise<string> => {
-    const open = session;
-    if (open === null || open.closed || open.profile.role === 'child' || open.state().finishingRestore) return 'refused';
+  const run = async (open: ProfileSession, force: boolean): Promise<string> => {
+    if (open.profile.role === 'child' || open.state().finishingRestore) return 'refused';
     const [{ runBackup }, { desktopBackup, tauriInvoke }, { cryptoRng, systemClock }] = await Promise.all([import('../../app/auto-backup'), import('../../platform/desktop/files'), import('../../core')]);
+    if (session !== open || open.closed) return 'stopped';
     return open.withHost((host) => runBackup(host, { clock: systemClock, rng: cryptoRng, app: `fathom ${APP_VERSION}`, db: deps.db, shell: desktopBackup(tauriInvoke(win)), open: () => !open.closed && session === open, force }));
   };
   const once = async (force: boolean): Promise<string> => {
-    // Back up now, pressed during a check that may find nothing due, runs after it, once. So does the check of a profile that has just opened, during a run for the one before.
-    if (busy && ((force && !busyForced) || busyFor !== session)) await busy;
-    if (!busy) {
-      busyForced = force;
-      busyFor = session;
+    const requested = session;
+    if (!requested || requested.closed) return 'refused';
+    // A manual request can join another manual run for this session. It cannot join an
+    // automatic check that may do nothing, or transfer its override to the next person.
+    while (busy) {
+      if (busyFor === requested && (!force || busyForced)) return busy;
+      await busy;
+      if (session !== requested || requested.closed) return 'stopped';
     }
-    busy ??= run(force).catch(() => 'failed').finally(() => {
+    busyFor = requested;
+    busyForced = force;
+    busy = run(requested, force).catch(() => 'failed').finally(() => {
       busy = null;
+      busyFor = null;
       for (const l of [...listeners]) l();
     });
     return busy;

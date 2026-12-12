@@ -165,6 +165,24 @@ describe('runBackup (spec 05 §9, 14 §5)', () => {
     await s.close();
   });
 
+  it('a lock during the folder check stops the run before it creates a file', async () => {
+    const w = familyWorld();
+    const { s } = await opened(w);
+    const f = fakeShell();
+    let open = true;
+    const status = f.shell.status;
+    f.shell.status = async (id) => {
+      const result = await status(id);
+      open = false;
+      return result;
+    };
+    try {
+      expect(await s.withHost((h) => runBackup(h, deps(w, f.shell, { open: () => open })))).toBe('stopped');
+      expect(f.log).toEqual([]);
+      expect(f.notes).toEqual([]);
+    } finally { await s.close(); }
+  });
+
   it('a profile that locks while it runs stops it: dropped, and not counted as a failure', async () => {
     const w = familyWorld();
     const { s } = await opened(w);
