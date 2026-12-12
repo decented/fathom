@@ -4759,6 +4759,7 @@
   "calendar.share.refused.notReady": "This device is still reading the shared calendar. Try again in a moment.",
   "calendar.share.refused.state": "That can't be done while the calendar is in its present state.",
   "calendar.share.refused.saveFailed": "That could not be saved. Try again.",
+  "calendar.named.loadFailed": "Couldn’t load your calendar choices. Named calendars are hidden until you try again.",
   "calendar.named.layers": "Calendars",
   "calendar.named.show": "Show {name}",
   "calendar.named.manage": "Manage calendars",

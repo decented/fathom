@@ -1,5 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
+  import { page } from '$app/state';
+  import { calendarBackTarget, withCalendarFrom } from '../calendar/navigation';
   import { goto } from '$app/navigation';
   import { HEX32 } from '../../core';
   import EntryEditor from './EntryEditor.svelte';
@@ -94,7 +96,8 @@
     }
   }
 
-  const back = (): string => (mode === 'edit' ? `/log/${id}` : '/log');
+  const calendarBack = $derived(mode === 'edit' ? calendarBackTarget(page.url.searchParams) : null);
+  const back = (): string => mode === 'edit' ? withCalendarFrom(`/log/${id}`, calendarBack) : '/log';
 
   function saved(): void {
     const entry = editor;
@@ -103,14 +106,14 @@
     editor?.dispose();
     end?.();
     end = null;
-    void goto(`/log/${entry.id}?saved=1`);
+    void goto(withCalendarFrom(`/log/${entry.id}?saved=1`, calendarBack));
   }
 
   function discarded(): void {
     editor?.dispose();
     end?.();
     end = null;
-    void goto(mode === 'edit' ? back() : '/log');
+    void goto(back());
   }
 </script>
 

@@ -63,8 +63,24 @@ test('make a named calendar, add an event to it, hide and show its layer, rename
   const parts: Buffer[] = [];
   for await (const part of stream!) parts.push(Buffer.from(part));
   expect(Buffer.concat(parts).toString('utf8')).toContain('SUMMARY:Swim lesson');
-  // The choice is kept on this device across a reload.
+  // An unavailable preference must not expose the hidden row or enable an export without the warning.
+  await page.addInitScript(() => {
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (key) {
+      if (this.name === 'settings' && typeof key === 'string' && key.startsWith('calendar-layers:')) {
+        IDBObjectStore.prototype.get = get;
+        throw new DOMException('Read unavailable', 'UnknownError');
+      }
+      return get.call(this, key);
+    };
+  });
   await page.reload();
+  await expect(page.getByRole('alert').filter({ hasText: /load your calendar choices/ })).toBeVisible();
+  await expect(rowsOn(page, DATE).getByRole('link', { name: /Swim lesson/ })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Export this view' })).toBeDisabled();
+  await page.getByRole('button', { name: 'Try again', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Export this view' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Export this view' })).toHaveAccessibleDescription(/includes events from calendars/);
   await expect(page.getByRole('checkbox', { name: 'Show Swimming', exact: true })).not.toBeChecked();
   await expect(rowsOn(page, DATE).getByRole('link', { name: /Swim lesson/ })).toHaveCount(0);
   await page.getByRole('checkbox', { name: 'Show Swimming', exact: true }).check();

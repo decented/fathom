@@ -1,14 +1,15 @@
 <script lang="ts">
   import { clockLabel, longDate } from '../../log/format';
+  import { withCalendarFrom } from '../navigation';
   import { t } from '../../t';
   import type { CommunityRow } from './rows';
 
   // A followed community's event on the Calendar screen (spec 09 §13): read-only, labelled with the community's title in words (never by colour alone), and a link to its own page.
-  let { row }: { row: CommunityRow } = $props();
+  let { row, back }: { row: CommunityRow; back: string } = $props();
 </script>
 
 <li class="calendar-row community-row">
-  <a href={`/calendar/community/${row.follow}/${row.event}`}>
+  <a href={withCalendarFrom(`/calendar/community/${row.follow}/${row.event}`, back)}>
     <span class="when">{row.allDay ? t('calendar.allDay') : clockLabel(row.time)}</span>
     <span class="row-title"><bdi>{row.summary}</bdi></span>
     <span class="kind"><bdi>{row.community}</bdi></span>

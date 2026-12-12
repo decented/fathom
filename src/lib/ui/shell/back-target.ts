@@ -1,4 +1,4 @@
-import { calendarBackTarget, calendarEventHref, carryPlanQuery } from '../calendar/navigation';
+import { calendarBackTarget, calendarEventHref, carryItemQuery } from '../calendar/navigation';
 import { isBareRoute } from './nav';
 
 // Hardware Back on Android (docs/android-trial.md, "Hardware Back"). The page decides where Back goes; the phone only follows. The answer is the in-app PARENT of the screen
@@ -50,12 +50,13 @@ export function backTarget(url: URL, shell: BackShell): string | null {
       }
       return calendarBackTarget(q, shell.calendarFrom) ?? '/calendar';
     case 'log':
-      if (depth === 1) return '/';
-      return depth === 3 && b === 'edit' && a !== undefined ? withQuery(`/log/${a}`, ownerOf(q)) : '/log';
+      if (depth === 1) return calendarBackTarget(q) ?? '/';
+      if (depth === 3 && b === 'edit' && a !== undefined) return `/log/${a}${carryItemQuery(q)}`;
+      return depth === 2 && a !== 'new' ? calendarBackTarget(q) ?? '/log' : '/log';
     case 'plan':
       if (depth === 1) return '/';
       // A project's form goes back to the project (with the owner and calendar page it carried); an item opened from the calendar goes back to that calendar page.
-      if (a === 'project' && b !== undefined && b !== 'new' && depth === 4 && path.endsWith('/edit')) return `/plan/project/${b}${carryPlanQuery(q)}`;
+      if (a === 'project' && b !== undefined && b !== 'new' && depth === 4 && path.endsWith('/edit')) return `/plan/project/${b}${carryItemQuery(q)}`;
       return calendarBackTarget(q) ?? '/plan';
     case 'timeline': {
       if (depth > 1) return '/';

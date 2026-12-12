@@ -3,6 +3,7 @@
   import { personNames } from '../person-names';
   import PersonCounter from '../PersonCounter.svelte';
   import { goto } from '$app/navigation';
+  import { calendarBackTarget, withCalendarFrom } from '../calendar/navigation';
   import { page } from '$app/state';
   import { entryDetail, projects } from '$lib/views';
   import type { BlobSource } from './blob';
@@ -26,6 +27,7 @@
   const detail = $derived(live.value ? entryDetail(live.value, owner, id, viewer) : null);
   const titles = $derived(live.value ? new Map(projects(live.value, owner, viewer).map((p) => [p.id, p.title])) : new Map<string, string>());
   const who = $derived(shell.snap.people.find((m) => m.pubkey === owner));
+  const calendarBack = $derived(calendarBackTarget(page.url.searchParams));
   const saved = $derived(page.url.searchParams.has('saved'));
 
   const source: BlobSource = async (sha256) => {
@@ -46,13 +48,14 @@
     failure = await deleteEntry(session, owner, id);
     deleting = false;
     confirming = false;
-    if (failure === null) void goto('/log?deleted=1');
+    if (failure === null) void goto(withCalendarFrom('/log?deleted=1', calendarBack));
   }
 </script>
 
 {#if detail}
   <article class="entry" aria-labelledby="entry-h">
-    <a class="back" href="/log">{t('common.back')}</a>
+    {#if calendarBack}<a href={calendarBack}>{t('calendar.back')}</a>
+    {:else}<a class="back" href="/log">{t('common.back')}</a>{/if}
 
     {#if saved}<p class="saved" role="status">{t('entry.saved')}</p>{/if}
 
@@ -99,7 +102,7 @@
     {#if failure}<p class="error" role="alert">{failure}</p>{/if}
 
     <div class="actions" data-noprint>
-      {#if detail.can.edit && !readOnly}<a class="button primary" href={`/log/${id}/edit?owner=${owner}`}>{t('entry.edit')}</a>{/if}
+      {#if detail.can.edit && !readOnly}<a class="button primary" href={withCalendarFrom(`/log/${id}/edit?owner=${owner}`, calendarBack)}>{t('entry.edit')}</a>{/if}
       {#if detail.can.delete && !readOnly}<button type="button" onclick={() => (confirming = true)}>{t('entry.delete')}</button>{/if}
       <button type="button" onclick={() => window.print()}>{t('common.print')}</button>
     </div>
@@ -110,7 +113,7 @@
   {/if}
 {:else if live.value}
   <p role="status">{t('errors.notFound')}</p>
-  <a href="/log">{t('common.back')}</a>
+  <a href={calendarBack ?? '/log'}>{calendarBack ? t('calendar.back') : t('common.back')}</a>
 {:else}
   <p role="status">{t('common.loading')}</p>
 {/if}

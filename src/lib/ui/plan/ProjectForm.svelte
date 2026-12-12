@@ -3,7 +3,7 @@
   import { goto } from '$app/navigation';
   import { projectDetail } from '$lib/views';
   import { untrack } from 'svelte';
-  import { carryPlanQuery } from '../calendar/navigation';
+  import { carryItemQuery } from '../calendar/navigation';
   import { liveSnapshot } from '../log/live.svelte';
   import { FAMILY_VIEW } from '../shell/controller';
   import { shell } from '../shell/shell.svelte';
@@ -80,7 +80,7 @@
   const soloNote = $derived(!childOwner && !canShare);
   const missingDate = $derived(dateMissing({ kind, date, time }));
   const moving = $derived(mode === 'edit' && shared !== wasShared);
-  const back = $derived(mode === 'edit' ? `/plan/project/${id}${carryPlanQuery(page.url.searchParams)}` : '/plan');
+  const back = $derived(mode === 'edit' ? `/plan/project/${id}${carryItemQuery(page.url.searchParams)}` : '/plan');
 
   async function save(event: SubmitEvent): Promise<void> {
     event.preventDefault();

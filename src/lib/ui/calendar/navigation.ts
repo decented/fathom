@@ -42,10 +42,15 @@ export function calendarEventHref(owner: string, id: string, recurrenceId?: stri
   return `/calendar/event/${encodeURIComponent(owner)}/${encodeURIComponent(id)}${query.size ? `?${query}` : ''}`;
 }
 
+// Only carry the originating view and date. Journal text and event names never enter the address.
+export function withCalendarFrom(href: string, back: string | null | undefined): string {
+  return back ? `${href}${href.includes('?') ? '&' : '?'}from=${encodeURIComponent(back)}` : href;
+}
+
 /** A calendar deadline opens the project or to-do itself (spec 09, 08); `back` is the calendar page it was drawn on, so Back returns there. */
 export function deadlineHref(row: { itemType: 'project' | 'todo'; owner: string; id: string }, back?: string): string {
   const base = `/plan/${row.itemType === 'project' ? 'project' : 'todo'}/${encodeURIComponent(row.id)}?owner=${encodeURIComponent(row.owner)}`;
-  return back ? `${base}&from=${encodeURIComponent(back)}` : base;
+  return withCalendarFrom(base, back);
 }
 
 /**
@@ -68,8 +73,8 @@ export function calendarBackTarget(params: URLSearchParams, saved?: string | nul
   return typeof from === 'string' && CALENDAR_BACK.test(from) && isCalendarDate(from.slice(-10)) ? from : null;
 }
 
-/** The `owner` and `from` of an open plan item, to carry to its edit form and back, so Cancel and Save return to the same item and calendar page. */
-export function carryPlanQuery(params: URLSearchParams): string {
+/** The `owner` and `from` of an open item, to carry to its edit form and back, so Cancel and Save return to the same item and calendar page. */
+export function carryItemQuery(params: URLSearchParams): string {
   const owner = params.get('owner');
   const from = calendarBackTarget(params);
   const parts = [...(owner !== null && /^[0-9a-f]{64}$/.test(owner) ? [`owner=${owner}`] : []), ...(from !== null ? [`from=${encodeURIComponent(from)}`] : [])];

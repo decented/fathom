@@ -2,7 +2,7 @@ import type { TestSignerHandle } from '../fake-signer/browser';
 import type { Page } from '@playwright/test';
 import { expect, test } from './base';
 import { expectNoSeriousViolations } from './axe';
-import { handOver, addChildWithProfile, firstRun, nav, PIN } from './helpers';
+import { handOver, addChildWithProfile, firstRun, nav, PIN, writeEntry } from './helpers';
 
 const DATE = '2026-10-20';
 
@@ -436,4 +436,30 @@ test('a to-do deadline on the calendar opens that to-do, and Back returns to the
   await expect(page.getByRole('checkbox', { name: /Return library books/ })).toBeVisible();
   await page.getByRole('link', { name: 'Back to calendar', exact: true }).click();
   await expect(page).toHaveURL(calendarUrl);
+});
+
+test('single-entry and grouped journal markers return to the chosen calendar view', async ({ page }) => {
+  await firstRun(page, { name: 'Rowan' });
+  for (const number of [1, 2]) {
+    await writeEntry(page, { title: 'Field trip ' + number, text: 'Walked around the lake.' });
+    await nav(page, '/calendar');
+    await page.getByRole('navigation', { name: 'Calendar view' }).getByRole('link', { name: 'Day', exact: true }).click();
+    await expect(page).toHaveURL(/view=day&date=\d{4}-\d{2}-\d{2}$/);
+    const calendarUrl = page.url();
+    await page.getByRole('link', { name: new RegExp('Journal entries: ' + number) }).click();
+    if (number === 2) {
+      await expect(page.locator('.row-link')).toHaveCount(2);
+      await page.locator('.row-link').first().click();
+    }
+    await expect(page.locator('article.entry')).toContainText('Walked around the lake.');
+    if (number === 1) {
+      await page.getByRole('link', { name: 'Edit entry' }).click();
+      await page.locator('#entry-title').fill('Field trip notes');
+      await page.getByRole('button', { name: 'Done', exact: true }).click();
+      await page.locator('.actions button.primary').click();
+      await expect(page.locator('article.entry')).toContainText('Field trip notes');
+    }
+    await page.getByRole('link', { name: 'Back to calendar', exact: true }).click();
+    await expect(page).toHaveURL(calendarUrl);
+  }
 });

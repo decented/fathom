@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import { calendarAccess } from '../../../app/audience-access';
   import { communityAddress } from '../../../app/communities';
@@ -13,7 +14,7 @@
   import { shell } from '../../shell/shell.svelte';
   import { t } from '../../t';
   import { deviceClock } from '../../plan/browser';
-  import { calendarEventHref } from '../navigation';
+  import { calendarBackTarget, calendarEventHref, withCalendarFrom } from '../navigation';
   import { CommunityHost } from './host.svelte';
   import { timeLabel } from './labels';
   import { eventKey, placement } from './rows';
@@ -23,6 +24,7 @@
   // details; nothing is saved until the guardian saves it there. No event text is put in the address.
   let { follow: followId, event: key }: { follow: string; event: string } = $props();
   const live = liveSnapshot();
+  const back = $derived(calendarBackTarget(page.url.searchParams));
   const viewer = $derived(shell.snap.profile?.person ?? '');
   const profileId = $derived(shell.snap.profile?.id), role = $derived(shell.snap.profile?.role);
   let host = $state.raw<CommunityHost | null>(null);
@@ -67,13 +69,13 @@
   const stamp = (time: CalendarTime): string => isWallTime(time) ? `${dayLabel(time.date)} · ${clockLabel(time.time)}` : dayLabel(time.date);
   function copyToFamily(): void {
     if (!follow || !found) return;
-    void goto('/calendar/new?capture=1', { state: { communityCopy: { follow: follow.id, event: key } } });
+    void goto(withCalendarFrom('/calendar/new?capture=1', back), { state: { communityCopy: { follow: follow.id, event: key } } });
   }
 </script>
 
 <svelte:head><title>{found ? lineText(found.title) || t('nav.calendar') : t('nav.calendar')}</title></svelte:head>
 <section>
-  <a href="/calendar">{t('calendar.back')}</a>
+  <a href={back ?? '/calendar'}>{t('calendar.back')}</a>
   {#if found && follow && place}
     <h1 tabindex="-1" use:focusOnMount><bdi>{lineText(found.title)}</bdi></h1>
     <p><bdi>{t(follow.type === 'private' ? 'community.event.private' : 'community.event.public', { community: follow.title })}</bdi></p>
@@ -90,7 +92,7 @@
     {#if blockText(found.description)}<p class="text description">{blockText(found.description)}</p>{/if}
     <p class="meta">{follow.readAt === null ? t('community.neverUpdated') : t('community.updated', { time: timeLabel(follow.readAt) })}</p>
     <div class="actions">
-      {#if copied}<a class="button" href={calendarEventHref(copied.owner, copied.event)}>{t('community.event.copied')}</a>
+      {#if copied}<a class="button" href={calendarEventHref(copied.owner, copied.event, undefined, back)}>{t('community.event.copied')}</a>
       {:else if mayCopy}<button type="button" class="primary" onclick={copyToFamily}>{t(personal('community.event.copy', 'solo.community.event.copy'))}</button>{/if}
     </div>
   {:else}<h1 tabindex="-1" use:focusOnMount>{t('nav.calendar')}</h1><p role="status">{host || role === 'child' ? t('calendar.notFound') : t('common.loading')}</p>{/if}

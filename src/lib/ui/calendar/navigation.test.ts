@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { calendarBackTarget, calendarHref, carryPlanQuery, calendarRoute, deadlineHref, shiftCalendarDate } from './navigation';
+import { calendarBackTarget, calendarHref, carryItemQuery, calendarRoute, deadlineHref, shiftCalendarDate } from './navigation';
 
 describe('calendar navigation', () => {
   it('defaults to agenda on phones and month on desktop, and rejects invalid route values', () => {
@@ -40,11 +40,11 @@ describe('the query a plan item keeps when it opens its edit form and returns', 
   const owner = 'aa'.repeat(32);
   const back = calendarHref('day', '2026-11-24');
   it('keeps the owner and the calendar page, so Back and Cancel return where the person came from', () => {
-    expect(carryPlanQuery(new URLSearchParams(`owner=${owner}&from=${encodeURIComponent(back)}`))).toBe(`?owner=${owner}&from=${encodeURIComponent(back)}`);
-    expect(carryPlanQuery(new URLSearchParams(`owner=${owner}`))).toBe(`?owner=${owner}`);
+    expect(carryItemQuery(new URLSearchParams(`owner=${owner}&from=${encodeURIComponent(back)}`))).toBe(`?owner=${owner}&from=${encodeURIComponent(back)}`);
+    expect(carryItemQuery(new URLSearchParams(`owner=${owner}`))).toBe(`?owner=${owner}`);
   });
   it('keeps nothing else: no stray parameter, no owner that is not a key, no calendar address that is not ours', () => {
-    expect(carryPlanQuery(new URLSearchParams())).toBe('');
-    expect(carryPlanQuery(new URLSearchParams(`x=1&owner=not-a-key&from=${encodeURIComponent('https://example.com/')}`))).toBe('');
+    expect(carryItemQuery(new URLSearchParams())).toBe('');
+    expect(carryItemQuery(new URLSearchParams(`x=1&owner=not-a-key&from=${encodeURIComponent('https://example.com/')}`))).toBe('');
   });
 });

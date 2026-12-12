@@ -129,3 +129,14 @@ describe('where hardware Back goes: the parent of the screen showing', () => {
     }
   });
 });
+
+it('returns from a journal marker or community event to the exact calendar page', () => {
+  const from = '/calendar?view=agenda&date=2026-11-02';
+  const query = 'from=' + encodeURIComponent(from);
+  expect(to('/calendar/community/group/event?' + query)).toBe(from);
+  expect(to('/log?date=2026-11-02&' + query)).toBe(from);
+  expect(to('/log/id?owner=' + owner + '&' + query)).toBe(from);
+  expect(to('/log/id/edit?owner=' + owner + '&' + query)).toBe('/log/id?owner=' + owner + '&' + query);
+  expect(to('/log/id?from=%2Fsetup')).toBe('/log');
+  expect(to('/log/new?' + query)).toBe('/log');
+});

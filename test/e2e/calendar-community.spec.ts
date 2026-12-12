@@ -160,10 +160,13 @@ test('a community event is read-only text, can be copied to the family calendar,
     await expect(page.locator('.description')).toContainText('<b>Towels</b> are provided.');
     await expect(page.locator('main b')).toHaveCount(0);
     expect(page.url()).not.toContain('Swim');
+    const back = page.getByRole('link', { name: 'Back to calendar', exact: true });
+    await expect(back).toHaveAttribute('href', agenda(c.day));
 
     // Copy to the family calendar: the review starts from the event, and nothing is saved until it is.
     await page.getByRole('button', { name: 'Copy to my calendar' }).click();
     await expect(page.locator('#event-summary')).toHaveValue('Swim gala');
+    await expect(back).toHaveAttribute('href', agenda(c.day));
     await expect(page.locator('#event-start-date')).toHaveValue(c.swimStart);
     await expect(page.locator('#event-location')).toHaveValue('Riverside Pool');
     await expect(page.getByLabel('Keep the original', { exact: false })).toHaveCount(0);
@@ -180,6 +183,7 @@ test('a community event is read-only text, can be copied to the family calendar,
     await expect(page.getByRole('button', { name: 'Copy to my calendar' })).toHaveCount(0);
     await page.getByRole('link', { name: 'Already copied' }).click();
     await expect(page).toHaveURL(new RegExp(family));
+    await expect(back).toHaveAttribute('href', agenda(c.day));
 
     // The organiser changes the event; one refresh on the Calendar screen finds it, and the family event says so.
     c.publish('swim', { kind: 31922, created_at: 1_700_000_500, content: 'New pool.', tags: [['d', 'swim'], ['title', 'Swim gala'], ['start', c.swimStart], ['end', addDays(c.swimStart, 1)], ['location', 'The new pool']] });

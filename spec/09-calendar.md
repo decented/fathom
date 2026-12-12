@@ -94,7 +94,7 @@ Field names follow iCalendar so ICS export loses nothing.
 ## 8. Views
 
 - **Month**, **week**, **day** and **agenda** (list) views. Phone default: agenda; desktop default: month (decided here).
-- Back from an event returns to the date and view it came from. The same return target follows creation, capture, editing and saving. A direct link with no calendar context returns to the default calendar. Unfinished events show their draft titles when available.
+- Back from an event, a community event or a journal marker returns to the date and view it came from. The same return target follows creation, capture, editing and saving. A direct link with no calendar context returns to the default calendar. Unfinished events show their draft titles when available.
 - On phones the view choices wrap as needed, and wide week and month grids scroll independently of the controls. When there are no followed calendars, the community controls come after the day list.
 - Each family member has a colour (set in the family record, 01). Events draw in their participants' colours, or neutral when they have none.
 - Filters: by person (show/hide each member's events, deadlines and markers) and by item type (events, deadlines, log markers).
@@ -246,7 +246,7 @@ Besides the family calendar, a guardian or solo adult makes named calendars ("Pa
   - Moving an event between calendars is an edit of the field.
   - An audience change keeps the field.
 - **Limits.** At most 32 named calendars per vault. An event goes only in a calendar of its own vault. When a guardian edits another guardian's event, the Calendar select lists the **event owner's** calendars.
-- Layer changes on the same device and profile are saved in tap order. If the current view contains events from a hidden calendar, a note by Export explains that those events will be included.
+- Layer changes on the same device and profile are saved in tap order. Reopening Calendar waits for queued layer changes. If the choices cannot be loaded, named events stay hidden and Export is unavailable until a retry succeeds. If the current view contains events from a hidden calendar, a note by Export explains that those events will be included.
 - **Layers.** Shown or hidden is device-local per profile, with shown as the default. Hiding is a view only: reminders, export and the duplicate check (§12) still see the events.
 - **Row label.** The row carries the calendar's name, as community rows carry the community's name.
 - **Editor.**

@@ -38,6 +38,7 @@
     background: rgb(0 0 0 / 0.5);
   }
   p {
+    overflow-wrap: anywhere;
     margin: 0 0 1rem;
   }
   .actions {

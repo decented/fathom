@@ -27,7 +27,7 @@ export async function firstRunAnswers(page: Page, opts: { name: string; family?:
 }
 
 /** Opens a main-navigation destination the way a person does, by its link, so the app never reloads. */
-export async function nav(page: Page, href: '/' | '/log' | '/plan' | '/timeline' | '/settings'): Promise<void> {
+export async function nav(page: Page, href: '/' | '/log' | '/plan' | '/timeline' | '/settings' | '/calendar'): Promise<void> {
   const link = page.locator(`nav[aria-label="Main navigation"] a[href="${href}"]`).first();
   // On a phone the bottom bar has no Settings: it is in the person menu.
   if (href === '/settings' && !(await link.isVisible())) {

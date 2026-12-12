@@ -136,15 +136,28 @@
   const calendars = $derived(live.value && shell.snap.session ? namedCalendars(live.value, viewer, access) : []);
   let hidden = $state.raw<ReadonlySet<string>>(new Set());
   let layerFailed = $state(false);
+  let layerLoad = $state<'loading' | 'ready' | 'failed'>('loading');
+  let layerRetry = $state(0);
+  const waitingForLayers = $derived(calendars.length > 0 && layerLoad !== 'ready');
+  // A missing read must not show hidden events or allow an unexplained export.
+  const displayHidden = $derived(waitingForLayers ? new Set(calendars.map((c) => c.id)) : hidden);
   let layerRevision = 0;
   const exportingHidden = $derived(view?.events.some((row) => row.calendar && hidden.has(row.calendar.id)) ?? false);
   $effect(() => {
     const db = shell.db, id = profileId;
+    void layerRetry;
     const revision = ++layerRevision;
+    layerLoad = 'loading';
     hidden = new Set();
     layerFailed = false;
     if (!db || !id) return;
-    void hiddenCalendars(db, id).then((set) => { if (revision === layerRevision) hidden = set; }).catch(() => undefined);
+    void hiddenCalendars(db, id).then((set) => {
+      if (revision !== layerRevision) return;
+      hidden = set;
+      layerLoad = 'ready';
+    }, () => {
+      if (revision === layerRevision) layerLoad = 'failed';
+    });
     return () => { layerRevision++; };
   });
   async function toggleCalendar(calendar: string, shown: boolean): Promise<void> {
@@ -164,7 +177,7 @@
       if (revision === layerRevision) hidden = saved;
     }
   }
-  const shownRows = (day: CalendarDay) => withoutHidden(day.rows, hidden);
+  const shownRows = (day: CalendarDay) => withoutHidden(day.rows, displayHidden);
   const layer = $derived(community && view ? community.layer(view.range, clock.tz) : { rows: [], tooLong: [] });
   const layerRows = $derived(layer.rows);
   const layerOn = (date: string) => layerRows.filter((row) => row.date <= date && row.endDate >= date);
@@ -173,7 +186,7 @@
   const toggleType = (kind: CalendarRowType) => { selectedTypes = selectedTypes.includes(kind) ? selectedTypes.filter((v) => v !== kind) : [...selectedTypes, kind]; };
 
   async function download(): Promise<void> {
-    if (!view) return;
+    if (!view || waitingForLayers) return;
     exportFailed = false;
     exportLeftOut = [];
     try {
@@ -193,7 +206,7 @@
     <h1 tabindex="-1" use:focusOnMount>{t('nav.calendar')}</h1>
     <div class="actions">
       {#if guardian && !shell.editsHeld}{#if mayCreate}<a class="button primary" href={`/calendar/new?date=${route.date}&from=${from}`}>{t('calendar.newEvent')}</a><a class="button" href={`/calendar/new?capture=1&from=${from}`}>{t('capture.action')}</a>{:else}<p role="note">{t('calendar.audience.managerCreates')}</p>{/if}{/if}
-      <button type="button" onclick={download} aria-describedby={exportingHidden ? 'export-hidden' : undefined} disabled={view === null}>{t('calendar.export')}</button>
+      <button type="button" onclick={download} aria-describedby={exportingHidden ? 'export-hidden' : undefined} disabled={view === null || waitingForLayers}>{t('calendar.export')}</button>
     </div>
   </header>
   {#if exportingHidden}<p id="export-hidden" role="note">{t('calendar.exportHidden')}</p>{/if}
@@ -242,7 +255,18 @@
   </details>
 
   {#if layerFailed}<p role="alert">{t('errors.saveFailed')}</p>{/if}
-  {#if calendars.length > 0}{#await import('./CalendarLayers.svelte') then layers}<layers.default {calendars} {hidden} manage={guardian} ontoggle={(id, shown) => void toggleCalendar(id, shown)} />{/await}{/if}
+  {#if waitingForLayers}
+    {#if layerLoad === 'failed'}
+      <p role="alert">{t('calendar.named.loadFailed')}</p>
+      <button type="button" onclick={() => layerRetry++}>{t('common.retry')}</button>
+    {:else}
+      <p role="status">{t('common.loading')}</p>
+    {/if}
+  {:else if calendars.length > 0}
+    {#await import('./CalendarLayers.svelte') then layers}
+      <layers.default {calendars} {hidden} manage={guardian} ontoggle={(id, shown) => void toggleCalendar(id, shown)} />
+    {/await}
+  {/if}
   {#snippet communityControls()}
     {#if community}{@const host = community}{#await import('./community/CommunityLayerControls.svelte') then controls}<controls.default {host} />{/await}{/if}
   {/snippet}
@@ -255,14 +279,14 @@
     {#if view.issues.length > 0}<p role="status">{t('calendar.someUnavailable')}</p>{/if}
     {#each view.cutShort as series (`${series.owner}:${series.id}`)}<p role="note">{t('calendar.lastDatesHidden', { title: series.summary })}</p>{/each}
     {#each layer.tooLong as series (series.key)}<p role="note">{t('calendar.lastDatesHidden', { title: series.summary })}</p>{/each}
-    {#if withoutHidden(view.rows, hidden).length === 0 && layerRows.length === 0}<p class="empty" role="status">{t('calendar.empty')}</p>{/if}
+    {#if !waitingForLayers && withoutHidden(view.rows, hidden).length === 0 && layerRows.length === 0}<p class="empty" role="status">{t('calendar.empty')}</p>{/if}
     <div class:grid-scroll={route.view === 'month' || route.view === 'week'}>
     {#if route.view === 'month' || route.view === 'week'}<div class="weekdays" aria-hidden="true">{#each weekdays as day}<span>{day}</span>{/each}</div>{/if}
     <ol class="days" class:month={route.view === 'month'} class:week={route.view === 'week'} class:agenda={route.view === 'agenda'}>
       {#each days as day (day.date)}
         <li class="day" class:outside={!day.inPeriod} class:today={day.date === today}>
           <h3><a href={calendarHref('day', day.date)} aria-label={dayLabel(day.date)} aria-current={day.date === today ? 'date' : undefined}><time datetime={day.date}>{route.view === 'month' || route.view === 'week' ? dayNumber(day.date) : dayLabel(day.date)}</time></a></h3>
-          <ul class="rows">{#each shownRows(day) as row (row.key)}<CalendarRowItem {row} back={calendarHref(route.view, route.date)} deadlineTo={row.kind === 'deadline' && live.value ? deadlineLink(live.value, viewer, row, clock, shell.weekStart, calendarHref(route.view, route.date)) : undefined} />{/each}{#each layerOn(day.date) as row (row.key)}<CommunityRowItem {row} />{/each}</ul>
+          <ul class="rows">{#each shownRows(day) as row (row.key)}<CalendarRowItem {row} back={calendarHref(route.view, route.date)} deadlineTo={row.kind === 'deadline' && live.value ? deadlineLink(live.value, viewer, row, clock, shell.weekStart, calendarHref(route.view, route.date)) : undefined} />{/each}{#each layerOn(day.date) as row (row.key)}<CommunityRowItem {row} back={calendarHref(route.view, route.date)} />{/each}</ul>
         </li>
       {/each}
     </ol>

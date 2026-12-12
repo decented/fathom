@@ -273,3 +273,24 @@ test('solo screens keep their personal wording through writing, planning, a firs
   await expect(page).toHaveURL(/\/settings\/family\/add$/);
   await expect(page.getByRole('heading', { name: /add a child/i })).toBeVisible();
 });
+
+test('a guardian’s unfinished writing stays in the guardian’s journal when viewing a child', async ({ page }) => {
+  await firstRun(page, { name: 'Alex', family: true });
+  await addChildWithProfile(page, { name: 'Sam', birth: '2016-04' });
+  await nav(page, '/log');
+  await page.locator('a[href="/log/new"]').first().click();
+  await page.locator('#entry-title').fill('Plan a birthday present');
+  await page.locator('#entry-text').fill('Choose a card');
+  await nav(page, '/plan');
+  await nav(page, '/log');
+  const draft = page.getByText('Plan a birthday present', { exact: true });
+  await expect(draft).toBeVisible();
+  await page.getByRole('button', { name: /Choose whose space to show/ }).click();
+  await page.locator('#person-menu').getByRole('button', { name: 'Sam', exact: true }).click();
+  await expect(page.getByText("This is Alex's Fathom, not Sam's.", { exact: true })).toBeVisible();
+  await expect(draft).toHaveCount(0);
+  await screen(page, sensitive, true);
+  await page.getByRole('button', { name: /Choose whose space to show/ }).click();
+  await page.locator('#person-menu').getByRole('button', { name: 'Alex (you)', exact: true }).click();
+  await expect(draft).toBeVisible();
+});

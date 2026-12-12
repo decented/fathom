@@ -14,7 +14,7 @@
   import { createPlanActions } from './actions.svelte';
   import { liveClock } from './clock.svelte';
   import { deadlineText } from './format';
-  import { calendarBackTarget, carryPlanQuery } from '../calendar/navigation';
+  import { calendarBackTarget, carryItemQuery } from '../calendar/navigation';
   import { projectOwner } from './locate';
   import './plan.css';
   import TodoItem from './TodoItem.svelte';
@@ -82,7 +82,7 @@
     {#if !readOnly && (p.can.edit || p.can.delete)}
       <div class="plan-actions" data-noprint>
         {#if p.can.edit}
-          <a class="button primary plan-link-button" href={`/plan/project/${id}/edit${carryPlanQuery(page.url.searchParams)}`}>{t('common.edit')}</a>
+          <a class="button primary plan-link-button" href={`/plan/project/${id}/edit${carryItemQuery(page.url.searchParams)}`}>{t('common.edit')}</a>
           {#if p.status === 'active'}
             <button type="button" disabled={busy} onclick={() => void status('done')}>{t('plan.markDone')}</button>
             <button type="button" disabled={busy} onclick={() => void status('archived')}>{t('plan.archive')}</button>

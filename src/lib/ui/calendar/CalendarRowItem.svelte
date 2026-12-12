@@ -6,7 +6,7 @@
   import { occurrenceChange } from './occurrence-change';
   import { clockLabel, longDate } from '../log/format';
   import { t } from '../t';
-  import { calendarEventHref, deadlineHref } from './navigation';
+  import { calendarEventHref, deadlineHref, withCalendarFrom } from './navigation';
 
   // `back` is the calendar page this row is drawn on; events and deadlines carry it so Back from the item returns there.
   // `deadlineTo` is where it goes, already checked against the local data (deadlineLink); without it the item itself.
@@ -34,7 +34,7 @@
       {#if row.completed}<span class="kind">{t('plan.statusDone')}</span>{/if}
     </a>
   {:else}
-    <a href={row.entryIds.length === 1 ? `/log/${row.entryIds[0]}?owner=${row.owner}` : `/log?date=${row.date}`} onclick={openOwner} data-colour={row.colour ?? undefined}>
+    <a href={withCalendarFrom(row.entryIds.length === 1 ? `/log/${row.entryIds[0]}?owner=${row.owner}` : `/log?date=${row.date}`, back)} onclick={openOwner} data-colour={row.colour ?? undefined}>
       <PersonCounter colour={row.colour ?? undefined} /><span class="row-title">{row.summary}</span>
       <span class="kind">{t('entry.calendarMarker', { count: String(row.count) })}</span>
     </a>

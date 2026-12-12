@@ -4,6 +4,7 @@
   import PersonCounter from '../PersonCounter.svelte';
   import { goto } from '$app/navigation';
   import { isCalendarDate } from '../../core/calendar';
+  import { calendarBackTarget, withCalendarFrom } from '../calendar/navigation';
   import { page } from '$app/state';
   import type { DraftSummary } from '../../app/drafts';
   import { dateIn, type EntryMode, type EntryRow, logStream, projects } from '$lib/views';
@@ -42,6 +43,7 @@
     ...(mode !== '' ? { mode: mode as EntryMode } : {}),
     ...(hasMedia ? { hasMedia: true } : {}),
   });
+  const calendarBack = $derived(calendarBackTarget(page.url.searchParams));
   const dateFilter = $derived.by(() => { const value = page.url.searchParams.get('date'); return value && isCalendarDate(value) ? value : null; });
   const stream = $derived(live.value ? logStream(live.value, family ? 'family' : { person: viewing }, viewer, filters, query) : []);
   const groups = $derived(dateFilter ? stream.filter((g) => g.date === dateFilter) : stream);
@@ -98,10 +100,9 @@
     const s = session;
     draftError = null;
     discarding = null;
-    if (s === null || readOnly) {
-      drafts = [];
-      return;
-    }
+    // A guardian looking at a child's journal must not see their own unfinished writing here.
+    drafts = [];
+    if (s === null || readOnly || !own) return;
     let alive = true;
     s.drafts.list().then(
       (list) => {
@@ -117,11 +118,18 @@
   // Review L1: the draft that is open in the editor right now (beside this list on a wide screen) is not offered for Resume or Discard: Resume
   // would open a second editor on it and Discard would cut the open one loose. A resumed draft is named in the address, an edit's is the entry's id.
   const openDraftId = $derived(page.url.searchParams.get('draft') ?? (page.url.pathname.endsWith('/edit') ? (page.params.entry ?? null) : null));
-  const offered = $derived(drafts.filter((d) => d.id !== openDraftId && session?.drafts.tracking(d.id) !== true));
+  const offered = $derived(own ? drafts.filter((d) => d.owner === viewer && d.id !== openDraftId && session?.drafts.tracking(d.id) !== true) : []);
 
+  const previewId = (draft: DraftSummary): string => `draft-preview-${draft.id}`;
   const previewOf = (d: DraftSummary): string => {
     const title = typeof d.fields.title === 'string' ? d.fields.title.trim() : '';
     const text = typeof d.fields.text === 'string' ? (d.fields.text.split('\n').find((l) => l.trim() !== '') ?? '').trim() : '';
+    // Bound the spoken description and the confirmation, even for a long single line.
+    const chars: string[] = [];
+    for (const char of title || text) {
+      if (chars.length === 120) return chars.join('') + '…';
+      chars.push(char);
+    }
     return title || text;
   };
   const resumeHref = (d: DraftSummary): string => (d.kind === 'edit' ? `/log/${d.id}/edit?draft=${d.id}` : `/log/new?draft=${d.id}`);
@@ -143,6 +151,7 @@
 </script>
 
 <section class="list" aria-labelledby="log-h">
+  {#if calendarBack && page.route.id === '/log'}<a href={calendarBack}>{t('calendar.back')}</a>{/if}
   <h1 id="log-h">{heading}</h1>
   {#if !own && !family && shell.snap.profile?.role === 'guardian'}
     {@const child = shell.snap.people.find(person => person.pubkey === viewing && person.role === 'child')}
@@ -165,15 +174,17 @@
 
   {#if draftError}<p role="alert">{t(draftError)}</p>{/if}
   {#if discarding}
-    <ConfirmDialog message={t('entry.discardConfirm')} confirmLabel={t('session.discard')} onconfirm={() => void dropDraft()} oncancel={() => (discarding = null)} />
+    <ConfirmDialog message={t('entry.discardConfirm')} note={previewOf(discarding)} confirmLabel={t('session.discard')} onconfirm={() => void dropDraft()} oncancel={() => (discarding = null)} />
   {/if}
   {#each offered as d (d.id)}
+    {@const preview = previewOf(d)}
+    {@const description = preview ? previewId(d) : undefined}
     <div class="draft" role="group" aria-label={t('log.draftFound')} data-noprint>
       <p>{t('log.draftFound')}</p>
-      {#if previewOf(d) !== ''}<p class="preview">{previewOf(d)}</p>{/if}
+      {#if preview}<p id={description} class="preview">{preview}</p>{/if}
       <div class="doors">
-        <a class="button primary" href={resumeHref(d)}>{t('session.resume')}</a>
-        <button type="button" onclick={() => (discarding = d)}>{t('session.discard')}</button>
+        <a class="button primary" href={resumeHref(d)} aria-describedby={description}>{t('session.resume')}</a>
+        <button type="button" aria-describedby={description} onclick={() => (discarding = d)}>{t('session.discard')}</button>
       </div>
     </div>
   {/each}
@@ -224,7 +235,7 @@
           {#each g.entries as e (`${e.owner}|${e.id}`)}
             {@const who = nameOf(e.owner)}
             <li>
-              <a class="row-link" href={`/log/${e.id}?owner=${e.owner}`} aria-current={selected === e.id ? 'page' : undefined}>
+              <a class="row-link" href={withCalendarFrom(`/log/${e.id}?owner=${e.owner}`, calendarBack)} aria-current={selected === e.id ? 'page' : undefined}>
                 {#if e.media.length > 0}
                   <span class="thumbs" aria-hidden="true">
                     {#each thumbs(e) as m (m.mediaId)}

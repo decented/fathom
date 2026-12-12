@@ -76,3 +76,22 @@ it('applies later layer choices after a failed write without keeping the failed 
   await expect(failed).rejects.toThrow('write failed');
   expect([...await next]).toEqual([id(2)]);
 });
+
+it('reopening Calendar sees queued layer changes even before the first setting write finishes', async () => {
+  const db = memoryDeviceDb();
+  const first = setCalendarShown(db, 'p1', id(1), false);
+  const second = setCalendarShown(db, 'p1', id(2), false);
+  const reopened = hiddenCalendars(db, 'p1');
+  await Promise.all([first, second]);
+  expect([...await reopened]).toEqual([id(1), id(2)]);
+});
+
+it('a read queued behind a failed layer change returns the last persisted choice', async () => {
+  const db = memoryDeviceDb();
+  await setCalendarShown(db, 'p1', id(3), false);
+  db.putSetting = async () => { throw new Error('write failed'); };
+  const failed = setCalendarShown(db, 'p1', id(4), false);
+  const reopened = hiddenCalendars(db, 'p1');
+  await expect(failed).rejects.toThrow('write failed');
+  expect([...await reopened]).toEqual([id(3)]);
+});

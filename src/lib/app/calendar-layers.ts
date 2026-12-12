@@ -12,6 +12,13 @@ export const HIDDEN_MAX = 64;
 
 /** The calendar item ids this profile has hidden. */
 export async function hiddenCalendars(db: Pick<DeviceDb, 'setting'>, profileId: string): Promise<ReadonlySet<string>> {
+  // Re-entering Calendar while a tap is being saved should see the last queued preference.
+  const pending = writes.get(db)?.get(profileId);
+  if (pending) return pending.catch(() => storedLayers(db, profileId));
+  return storedLayers(db, profileId);
+}
+
+async function storedLayers(db: Pick<DeviceDb, 'setting'>, profileId: string): Promise<ReadonlySet<string>> {
   const raw = await db.setting(calendarLayersKey(profileId));
   if (raw === null) return new Set();
   try {
@@ -23,7 +30,7 @@ export async function hiddenCalendars(db: Pick<DeviceDb, 'setting'>, profileId: 
 }
 
 // Serialise read-modify-write per device and profile, including a quick second tap before the first write settles.
-const writes = new WeakMap<Settings, Map<string, Promise<ReadonlySet<string>>>>();
+const writes = new WeakMap<Pick<DeviceDb, 'setting'>, Map<string, Promise<ReadonlySet<string>>>>();
 
 /** Show or hide one calendar on this profile's Calendar screen. Showing is the absence of a mark, so nothing is stored when every calendar is shown. */
 export async function setCalendarShown(db: Settings, profileId: string, calendar: string, shown: boolean): Promise<ReadonlySet<string>> {
@@ -39,7 +46,7 @@ export async function setCalendarShown(db: Settings, profileId: string, calendar
 }
 
 async function saveLayer(db: Settings, profileId: string, calendar: string, shown: boolean): Promise<ReadonlySet<string>> {
-  const hidden = [...await hiddenCalendars(db, profileId)].filter((id) => id !== calendar);
+  const hidden = [...await storedLayers(db, profileId)].filter((id) => id !== calendar);
   if (!shown) hidden.push(calendar);
   const kept = hidden.slice(-HIDDEN_MAX);
   await db.putSetting(calendarLayersKey(profileId), kept.length === 0 ? null : JSON.stringify({ v: 1, hidden: kept }));
