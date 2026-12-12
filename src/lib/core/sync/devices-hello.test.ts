@@ -18,6 +18,7 @@ import { memoryStore } from '../store/memory';
 import { META, type EventRow } from '../store/store';
 import { helloSuperseded } from './hello-publication';
 import type { HelloProof } from './hello-publication-evidence';
+import type { SessionOutbox } from './outbox-session';
 import { openIdentityWrap } from './identity-wrap';
 
 const NOW = 1_800_000_000, RELAY = 'wss://relay.example', OTHER = 'wss://other.example';
@@ -82,6 +83,24 @@ describe('devices hellos (spec 06 §5 (d), M4 task 11b)', () => {
     expect(self).toMatchObject({ sender: phone, member: dad, add: phone });
     expect(self.selfBinding?.batch.pubkey).toBe(dad);
     expect(self.selfBinding?.deviceFact.id).toBe(h.f.snapshot()!.ledger.devices.get(phone)!.bindingFactId);
+  });
+
+  it('can prove the same hello again if an outbox change interrupts the proof without changing the family record', async () => {
+    const h = await harness(), expectedRecord = h.f.snapshot()!.ledger.record.eventId;
+    await h.f.ensureDevicesHellos({ expectedRecord });
+    const wrapId = (await h.staged())[0]!, port = h.f.wrapPublication();
+    const input = { expectedRecord, wrapId, endpoint: RELAY };
+    const read = h.store.readAll;
+    h.store.readAll = async () => {
+      h.store.readAll = read;
+      const rows = await read.call(h.store);
+      (h.f.outbox() as SessionOutbox).invalidate();
+      return rows;
+    };
+    expect(await port.prepareHelloPublication(input)).toEqual({ kind: 'refused', reason: 'stale-record' });
+    const retry = await port.prepareHelloPublication(input);
+    expect(retry.kind).toBe('ready');
+    if (retry.kind === 'ready') port.releaseHelloPublication(retry.token);
   });
 
   it('retires a hello once the record lists its device, and stores none for a listed device', async () => {

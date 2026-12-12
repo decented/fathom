@@ -12,7 +12,9 @@ const factRow = (ref: string, relays: PlanRow['row']['relays'] = {}): PlanRow =>
 const sent = { state: 'ok' as const, attempts: 1, nextAt: null };
 const flush = async () => { for (let i = 0; i < 60; i++) await Promise.resolve(); };
 
-function harness(options: { managing?: boolean; rows?: PlanRow[]; prepare?: (which: 'record' | 'epoch' | 'reroot', wrapId: string, endpoint: string) => PrepareRecordPublicationResult;
+type TestLane = 'record' | 'epoch' | 'reroot' | 'hello';
+
+function harness(options: { managing?: boolean; rows?: PlanRow[]; prepare?: (which: TestLane, wrapId: string, endpoint: string) => PrepareRecordPublicationResult;
   outcome?: AttemptOutcome; idle?: () => Promise<void>; stage?: () => unknown; deferred?: (revision: string) => { key: { type: 'event'; ref: string }; endpoint: string }[];
   /** Every wrap goes over the identity channel, which answers this per relay. */
   identity?: (endpoint: string) => AttemptOutcome;
@@ -30,13 +32,13 @@ function harness(options: { managing?: boolean; rows?: PlanRow[]; prepare?: (whi
   const records = options.farewell ? [{ storage: { mode: 2 } }, record] : [record];
   const devices = new Map([['d'.repeat(64), { device: 'd'.repeat(64), person: PERSON, bindingFactId: 'f'.repeat(64), cut: null as string | null, cuts: [] as unknown[] }]]);
   const tokens = new Map<RecordPublicationToken, string>();
-  const prepare = (which: 'record' | 'epoch' | 'reroot') => vi.fn(async (input: { wrapId: string; endpoint: string }): Promise<PrepareRecordPublicationResult> => {
+  const prepare = (which: TestLane) => vi.fn(async (input: { wrapId: string; endpoint: string }): Promise<PrepareRecordPublicationResult> => {
     calls.push(`prepare-${which} ${input.wrapId.slice(0, 2)} ${input.endpoint}`);
     const result = options.prepare?.(which, input.wrapId, input.endpoint) ?? (which === 'record' ? { kind: 'ready', token: Object.freeze({}) as RecordPublicationToken } : { kind: 'refused', reason: 'unsupported-purpose' });
     if (result.kind === 'ready') tokens.set(result.token, `${which} ${input.wrapId.slice(0, 2)} ${input.endpoint}`);
     return result;
   });
-  const begin = (which: 'record' | 'epoch' | 'reroot') => vi.fn((token: RecordPublicationToken, relay: RecordPublicationRelay) => {
+  const begin = (which: TestLane) => vi.fn((token: RecordPublicationToken, relay: RecordPublicationRelay) => {
     calls.push(`begin-${which} ${tokens.get(token)}`);
     expect(typeof relay.send).toBe('function'); expect(typeof relay.publishIdentity).toBe('function');
     if (options.identity) {
@@ -49,6 +51,7 @@ function harness(options: { managing?: boolean; rows?: PlanRow[]; prepare?: (whi
   });
   const port = { prepareRecordPublication: prepare('record'), prepareEpochPublication: prepare('epoch'), beginRecordPublication: begin('record'), beginEpochPublication: begin('epoch'),
     prepareRerootPublication: prepare('reroot'), beginRerootPublication: begin('reroot'),
+    ...(options.hellos ? { prepareHelloPublication: prepare('hello'), beginHelloPublication: begin('hello'), releaseHelloPublication: vi.fn() } : {}),
     releaseRecordPublication: vi.fn(), releaseEpochPublication: vi.fn(), releaseRerootPublication: vi.fn(),
     retireSuperseded: vi.fn(async () => { calls.push('retire'); return { kind: 'retired' as const, count: 0 }; }) };
   const staged = { kind: 'unchanged' as const, recordId: record.eventId, created: 0, existing: 0, remaining: 0, waitingForBindings: 0, dispatch: 'blocked' as const };
@@ -452,6 +455,25 @@ describe('gift-wrap publisher (spec 05 §5–6)', () => {
     expect(h.calls.filter(call => call.startsWith('prepare'))).toEqual([`prepare-record 11 ${R1}`, `prepare-epoch 11 ${R1}`, `prepare-reroot 11 ${R1}`]);
     h.calls.length = 0; h.publisher.trigger(); await h.publisher.settled();
     expect(h.calls).toEqual([]);
+    h.publisher.stop();
+  });
+
+  it('rechecks a devices hello after its proof lost the snapshot, even when the record and keys stayed the same', async () => {
+    let stale = true;
+    const h = harness({
+      managing: false, hellos: async () => ({ kind: 'stored', count: 1 }),
+      prepare: which => which !== 'hello' ? { kind: 'refused', reason: 'unsupported-purpose' }
+        : stale ? { kind: 'refused', reason: 'stale-record' } : { kind: 'ready', token: Object.freeze({}) as RecordPublicationToken },
+    });
+    h.publisher.trigger(); await h.publisher.settled();
+    expect(h.calls.filter(call => call.startsWith('prepare-hello'))).toEqual([`prepare-hello 11 ${R1}`]);
+    expect(h.synced).not.toHaveBeenCalled();
+    stale = false;
+    await h.clock.advance(4_999); await h.publisher.settled();
+    expect(h.synced).not.toHaveBeenCalled();
+    await h.clock.advance(1); await h.publisher.settled();
+    expect(h.calls.filter(call => call.startsWith('begin'))).toEqual([`begin-hello hello 11 ${R1}`, `begin-hello hello 11 ${R2}`]);
+    expect(h.core.ensureDevicesHellos).toHaveBeenCalledTimes(1);
     h.publisher.stop();
   });
 

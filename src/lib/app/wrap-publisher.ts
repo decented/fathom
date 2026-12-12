@@ -59,8 +59,9 @@ const STAGE_AGAIN_SEC = 5;
 const MAX_STAGE_ROUNDS = 8;
 /** The lane's opening facts go first: the wrap half's first pass waits this long. */
 export const START_DELAY_MS = 2_000;
-/** Refusals that mean "not now" rather than "not this wrap". */
-const TRANSIENT = new Set<RecordCapabilityRefusal>(['busy', 'closed', 'not-writer', 'aborted', 'attempt-limit', 'attempt-in-flight', 'stale-capability', 'invalid-clock']);
+/** Retry a proof interrupted by a snapshot change. A fact or receipt can invalidate the read without changing the record, keys or vault configs.
+ * Marking that wrap dead could delay the managing guardian's prompt for a joining device by ten minutes. */
+const TRANSIENT = new Set<RecordCapabilityRefusal>(['busy', 'closed', 'not-writer', 'aborted', 'attempt-limit', 'attempt-in-flight', 'stale-record', 'stale-capability', 'invalid-clock']);
 
 /** Maps the pool's attempt outcome onto the capability's closed relay outcome. `authorization-unavailable` is an identity socket's AUTH demand, or a device AUTH failure. */
 function relayOutcome(outcome: AttemptOutcome, identity: boolean): RecordRelayOutcome {
