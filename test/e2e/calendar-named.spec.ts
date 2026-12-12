@@ -56,7 +56,8 @@ test('make a named calendar, add an event to it, hide and show its layer, rename
   await expect(layer).toBeChecked();
   await layer.uncheck();
   await expect(rowsOn(page, DATE).getByRole('link', { name: /Swim lesson/ })).toHaveCount(0);
-  // A view only: the export still carries the event.
+  // Hiding a layer changes only the display. Explain that before the export.
+  await expect(page.getByRole('button', { name: 'Export this view' })).toHaveAccessibleDescription(/includes events from calendars/);
   const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'Export this view', exact: true }).click()]);
   const stream = await download.createReadStream();
   const parts: Buffer[] = [];

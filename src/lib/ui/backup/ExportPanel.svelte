@@ -17,7 +17,7 @@
 
   const WARN_BYTES = 500 * 1024 * 1024;
 
-  type View = { kind: 'idle' } | { kind: 'busy' } | { kind: 'warn'; bytes: number } | { kind: 'saved'; name: string | null; bytes: number; large: boolean; damaged: number } | { kind: 'problem'; why: MessageId };
+  type View = { kind: 'idle' } | { kind: 'busy' } | { kind: 'warn'; bytes: number } | { kind: 'saved'; name: string | null; bytes: number; large: boolean; damaged: number; noted: boolean } | { kind: 'problem'; why: MessageId };
   let view = $state.raw<View>({ kind: 'idle' });
 
   const size = (bytes: number): string => {
@@ -64,8 +64,8 @@
       } finally {
         if (saved === null) await (file as DeviceExport | null)?.abort().catch(() => undefined);
       }
-      await backup.noteExported(shell.db!, systemClock, profile.id);
-      view = { kind: 'saved', name: saved.name, bytes: made.bytes, large: made.large, damaged: made.written.damaged };
+      const noted = shell.db !== null && !session.closed && await backup.noteExported(shell.db, systemClock, profile.id);
+      view = { kind: 'saved', noted, name: saved.name, bytes: made.bytes, large: made.large, damaged: made.written.damaged };
       onsaved?.();
     } catch (e) {
       console.error(e);
@@ -95,6 +95,9 @@
     {#if view.large}<span class="warn">{t('backup.savedLarge')}</span>{/if}
   {/if}
 </p>
+{#if view.kind === 'saved' && !view.noted}
+  <p class="warn" role="status">{t('backup.reminderNotUpdated')}</p>
+{/if}
 {#if view.kind === 'saved' && view.damaged > 0}
   <p class="problem" role="alert">{t('backup.savedDamaged', { count: view.damaged })}</p>
 {/if}

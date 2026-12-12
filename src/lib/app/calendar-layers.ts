@@ -22,9 +22,23 @@ export async function hiddenCalendars(db: Pick<DeviceDb, 'setting'>, profileId: 
   } catch { return new Set(); }
 }
 
+// Serialise read-modify-write per device and profile, including a quick second tap before the first write settles.
+const writes = new WeakMap<Settings, Map<string, Promise<ReadonlySet<string>>>>();
+
 /** Show or hide one calendar on this profile's Calendar screen. Showing is the absence of a mark, so nothing is stored when every calendar is shown. */
 export async function setCalendarShown(db: Settings, profileId: string, calendar: string, shown: boolean): Promise<ReadonlySet<string>> {
   if (!HEX32.test(calendar)) throw new RangeError('A calendar is an item id');
+  let pending = writes.get(db);
+  if (!pending) { pending = new Map(); writes.set(db, pending); }
+  const previous = pending.get(profileId);
+  const save = () => saveLayer(db, profileId, calendar, shown);
+  const next = previous ? previous.then(save, save) : save();
+  pending.set(profileId, next);
+  try { return await next; }
+  finally { if (pending.get(profileId) === next) pending.delete(profileId); }
+}
+
+async function saveLayer(db: Settings, profileId: string, calendar: string, shown: boolean): Promise<ReadonlySet<string>> {
   const hidden = [...await hiddenCalendars(db, profileId)].filter((id) => id !== calendar);
   if (!shown) hidden.push(calendar);
   const kept = hidden.slice(-HIDDEN_MAX);

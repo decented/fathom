@@ -511,7 +511,7 @@ class FamilyHost {
   async discardCalendarDraft(session: ProfileSession, draftId: string): Promise<void> {
     if (this.session() !== session || this.held !== null) throw new Error('Calendar draft unavailable');
     const cleared = await session.withHost((host) => cancelCalendarAudience(host, { draftId }));
-    await session.drafts.remove(draftId);
+    await session.drafts.remove(draftId, { explicit: true });
     if (cleared) session.recheckPending(CALENDAR_AUDIENCE_FLOW);
     await this.refresh();
   }

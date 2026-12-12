@@ -33,8 +33,8 @@
   const clock = $derived(ticking.value);
 
   const owner = $derived(live.value ? projectOwner(live.value, [viewing, viewer, ...shell.snap.people.map((m) => m.pubkey)], viewer, id, page.url.searchParams.get('owner') ?? undefined) : null);
-  const detail = $derived(live.value && owner !== null ? projectDetail(live.value, owner, id, viewer) : null);
-  const ownerProjects = $derived(live.value && owner !== null ? projects(live.value, owner, viewer) : []);
+  const detail = $derived(live.value && owner !== null ? projectDetail(live.value, owner, id, viewer, clock.tz) : null);
+  const ownerProjects = $derived(live.value && owner !== null ? projects(live.value, owner, viewer, clock.tz) : []);
   const who = $derived(shell.snap.people.find((m) => m.pubkey === owner));
 
   // Opened from a calendar deadline: Back returns to that calendar page (spec 09); otherwise to the plan list.
@@ -70,7 +70,7 @@
       <p class="meta">
         <span class="plan-chip">{p.status === 'active' ? t('plan.statusActive') : p.status === 'done' ? t('plan.statusDone') : t('plan.statusArchived')}</span>
         {#if p.shared}<span class="plan-chip">{t(shell.snap.profile?.role === 'adult' ? 'solo.sharedProject' : 'plan.sharedBadge')}</span>{/if}
-        {#if p.deadline.kind !== 'none'}<span>{deadlineText(p.deadline)}</span>{/if}
+        {#if p.deadline.kind !== 'none'}<span>{deadlineText(p.deadline, clock.tz)}</span>{/if}
         {#if p.confirmation === 'not-yet-confirmed'}<span>{t('sync.notConfirmed')}</span>{/if}
       </p>
     </header>

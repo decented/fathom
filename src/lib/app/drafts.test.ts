@@ -420,3 +420,66 @@ it('a cleanup nonce cannot substitute for live randomness when allocating a new 
     nonce: () => { nonces++; return new Uint8Array(12); }, writable: () => true });
   await expect(drafts.open()).rejects.toThrow('fresh key allocation refused'); expect(nonces).toBe(0); expect(await keyStore.get(DRAFTS_KEY_NAME)).toBeNull(); await drafts.close();
 });
+
+describe('drafts during navigation, erasure and locking', () => {
+  it('never prunes valid drafts when a list read returns after locking', async () => {
+    const s = await setup(), d = s.make(), id = idOf(51);
+    await d.open();
+    const stop = d.track(id, () => body('keep this'));
+    await d.flush();
+    stop();
+    const read = s.store.drafts.bind(s.store);
+    let start!: () => void, release!: () => void;
+    const started = new Promise<void>((resolve) => { start = resolve; });
+    const resume = new Promise<void>((resolve) => { release = resolve; });
+    s.store.drafts = async () => { start(); await resume; return read(); };
+    const listing = d.list();
+    await started;
+    await d.close();
+    release();
+    expect(await listing).toEqual([]);
+    expect((await s.make().read(id))?.body.fields.text).toBe('keep this');
+  });
+
+  it('does not mint a key when a first open finishes after lock', async () => {
+    const s = await setup(), d = s.make();
+    const first = d.open();
+    await d.close();
+    expect(await first).toBe(false);
+    expect(await s.keyStore.get(DRAFTS_KEY_NAME)).toBeNull();
+  });
+
+  it('does not revive an erased edit on its first delayed write or at close', async () => {
+    const s = await setup(), d = s.make(), id = idOf(52);
+    await d.open();
+    d.track(id, () => body('deleted elsewhere', { kind: 'edit' }));
+    d.touch(id);
+    await d.erased({ events: [], blobs: [] }, () => false);
+    await s.clock.advance(DRAFT_DEBOUNCE_MS);
+    await d.close();
+    expect(await s.store.drafts()).toEqual([]);
+  });
+
+  it('does not let a replaced editor overwrite the new editor on debounce', async () => {
+    const s = await setup(), d = s.make(), id = idOf(53);
+    await d.open();
+    d.track(id, () => body('old'));
+    d.touch(id);
+    d.track(id, () => body('new'));
+    await d.flush();
+    await s.clock.advance(DRAFT_DEBOUNCE_MS);
+    expect((await d.read(id))?.body.fields.text).toBe('new');
+  });
+});
+
+it('reports a failed explicit discard without misreporting a committed save as failed', async () => {
+  const s = await setup(), d = s.make(), id = idOf(54);
+  await d.open();
+  d.track(id, () => body('still here'));
+  await d.flush();
+  s.store.deleteDraft = async () => { throw new Error('write failed'); };
+  await expect(d.remove(id, { explicit: true })).rejects.toThrow('discard failed');
+  expect((await d.list()).map((draft) => draft.id)).toEqual([id]);
+  await expect(d.remove(id)).resolves.toBeUndefined();
+  expect(s.errors).toHaveLength(2);
+});

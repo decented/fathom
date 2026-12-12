@@ -36,6 +36,7 @@
   let smallScreen = $state(false);
   onMount(() => { smallScreen = window.matchMedia('(max-width: 55.999rem)').matches; });
   const route = $derived(calendarRoute(page.url.searchParams, today, smallScreen));
+  const from = $derived(encodeURIComponent(calendarHref(route.view, route.date)));
   const previous = $derived(shiftCalendarDate(route.date, route.view, -1));
   const next = $derived(shiftCalendarDate(route.date, route.view, 1));
   const people = $derived(shell.snap.people);
@@ -56,16 +57,34 @@
     try { await familyHost.cancelAudience(tier); }
     catch { stopFailed = true; }
   }
+  const draftTitle = (draft: DraftSummary) => {
+    const form = draft.fields.form as { summary?: unknown } | undefined;
+    return typeof form?.summary === 'string' ? form.summary.trim() : '';
+  };
+  let draftLoadFailed = $state(false);
   let discardFailed = $state(false);
   const rowTypes: readonly CalendarRowType[] = ['event','deadline','log'];
   $effect(() => {
     const session = shell.snap.session;
     let active = true;
-    if (!session || shell.editsHeld) { drafts = []; return; }
-    void session.drafts.list().then((rows) => { if (active && !session.closed) drafts = rows.filter((d) => d.kind === 'calendar-new' || d.kind === 'calendar-edit'); });
+    drafts = [];
+    draftLoadFailed = false;
+    if (!session || shell.editsHeld) return;
+    void session.drafts.list().then(
+      (rows) => { if (active && !session.closed) drafts = rows.filter((d) => d.kind === 'calendar-new' || d.kind === 'calendar-edit'); },
+      () => { if (active && !session.closed) draftLoadFailed = true; },
+    );
     return () => { active = false; };
   });
-  const draftHref = (draft:DraftSummary) => draft.kind === 'calendar-new' ? `/calendar/new?draft=${draft.id}` : `/calendar/event/${draft.owner}/${draft.fields.item}/edit?draft=${draft.id}${draft.fields.scope === 'occurrence' || draft.fields.scope === 'following' ? `&scope=${draft.fields.scope}&occurrence=${encodeURIComponent(String(draft.fields.recurrenceId ?? ''))}` : ''}`;
+  function draftHref(draft: DraftSummary): string {
+    const query = new URLSearchParams({ draft: draft.id, from: calendarHref(route.view, route.date) });
+    if (draft.kind === 'calendar-new') return `/calendar/new?${query}`;
+    if (draft.fields.scope === 'occurrence' || draft.fields.scope === 'following') {
+      query.set('scope', draft.fields.scope);
+      query.set('occurrence', String(draft.fields.recurrenceId ?? ''));
+    }
+    return `/calendar/event/${draft.owner}/${encodeURIComponent(String(draft.fields.item))}/edit?${query}`;
+  }
   async function discardDraft(): Promise<void> {
     const session = shell.snap.session;
     if (!discarding || !session) return;
@@ -116,19 +135,34 @@
   // Named calendars (spec 09 §14): a layer each, shown by default. Hiding only drops their rows from what is drawn here; `view` itself, and with it the export and the reminders, still holds every event.
   const calendars = $derived(live.value && shell.snap.session ? namedCalendars(live.value, viewer, access) : []);
   let hidden = $state.raw<ReadonlySet<string>>(new Set());
+  let layerFailed = $state(false);
+  let layerRevision = 0;
+  const exportingHidden = $derived(view?.events.some((row) => row.calendar && hidden.has(row.calendar.id)) ?? false);
   $effect(() => {
     const db = shell.db, id = profileId;
+    const revision = ++layerRevision;
+    hidden = new Set();
+    layerFailed = false;
     if (!db || !id) return;
-    let active = true;
-    void hiddenCalendars(db, id).then((set) => { if (active) hidden = set; }).catch(() => undefined);
-    return () => { active = false; };
+    void hiddenCalendars(db, id).then((set) => { if (revision === layerRevision) hidden = set; }).catch(() => undefined);
+    return () => { layerRevision++; };
   });
   async function toggleCalendar(calendar: string, shown: boolean): Promise<void> {
     const db = shell.db, id = profileId;
     if (!db || !id) return;
+    const revision = ++layerRevision;
     const before = hidden;
+    layerFailed = false;
     hidden = new Set(shown ? [...hidden].filter((c) => c !== calendar) : [...hidden, calendar]);
-    try { hidden = await setCalendarShown(db, id, calendar, shown); } catch { hidden = before; }
+    try {
+      const saved = await setCalendarShown(db, id, calendar, shown);
+      if (revision === layerRevision) hidden = saved;
+    } catch {
+      if (id !== profileId || db !== shell.db) return;
+      layerFailed = true;
+      const saved = await hiddenCalendars(db, id).catch(() => before);
+      if (revision === layerRevision) hidden = saved;
+    }
   }
   const shownRows = (day: CalendarDay) => withoutHidden(day.rows, hidden);
   const layer = $derived(community && view ? community.layer(view.range, clock.tz) : { rows: [], tooLong: [] });
@@ -158,10 +192,11 @@
   <header class="calendar-header">
     <h1 tabindex="-1" use:focusOnMount>{t('nav.calendar')}</h1>
     <div class="actions">
-      {#if guardian && !shell.editsHeld}{#if mayCreate}<a class="button primary" href={`/calendar/new?date=${route.date}`}>{t('calendar.newEvent')}</a><a class="button" href="/calendar/new?capture=1">{t('capture.action')}</a>{:else}<p role="note">{t('calendar.audience.managerCreates')}</p>{/if}{/if}
-      <button type="button" onclick={download} disabled={view === null}>{t('calendar.export')}</button>
+      {#if guardian && !shell.editsHeld}{#if mayCreate}<a class="button primary" href={`/calendar/new?date=${route.date}&from=${from}`}>{t('calendar.newEvent')}</a><a class="button" href={`/calendar/new?capture=1&from=${from}`}>{t('capture.action')}</a>{:else}<p role="note">{t('calendar.audience.managerCreates')}</p>{/if}{/if}
+      <button type="button" onclick={download} aria-describedby={exportingHidden ? 'export-hidden' : undefined} disabled={view === null}>{t('calendar.export')}</button>
     </div>
   </header>
+  {#if exportingHidden}<p id="export-hidden" role="note">{t('calendar.exportHidden')}</p>{/if}
 
   {#if !shell.editsHeld && familyHost.audiencePending?.owner === viewer}
     <aside class="draft">
@@ -170,9 +205,17 @@
       {#if stopFailed}<p role="alert">{t('calendar.audience.stopFailed')}</p>{/if}
     </aside>
   {/if}
-  {#if discardFailed}<p role="alert">{t('calendar.draft.failed')}</p>{/if}
+  {#if draftLoadFailed}<p role="alert">{t('drafts.loadFailed')}</p>{/if}
+  {#if discardFailed}<p role="alert">{t('drafts.discardFailed')}</p>{/if}
   {#each drafts as draft (draft.id)}
-    <aside class="draft"><p>{t('calendar.draft.resume')}</p><div class="actions"><a href={draftHref(draft)}>{t('calendar.draft.continue')}</a><button type="button" onclick={() => (discarding = draft)}>{t('calendar.draft.discard')}</button></div></aside>
+    <aside class="draft">
+      <p>{t('calendar.draft.resume')}</p>
+      {#if draftTitle(draft)}<p class="draft-title" id={`draft-${draft.id}`}>{draftTitle(draft)}</p>{/if}
+      <div class="actions">
+        <a href={draftHref(draft)} aria-describedby={draftTitle(draft) ? `draft-${draft.id}` : undefined}>{t('calendar.draft.continue')}</a>
+        <button type="button" aria-describedby={draftTitle(draft) ? `draft-${draft.id}` : undefined} onclick={() => (discarding = draft)}>{t('calendar.draft.discard')}</button>
+      </div>
+    </aside>
   {/each}
   <nav class="views" aria-label={t('calendar.chooseView')}>
     {#each CALENDAR_VIEWS as mode}<a href={calendarHref(mode, route.date)} aria-current={route.view === mode ? 'page' : undefined}>{t(`calendar.view.${mode}` as MessageId)}</a>{/each}
@@ -198,8 +241,12 @@
     <fieldset><legend>{t('calendar.items')}</legend>{#each rowTypes as kind}<label><input type="checkbox" checked={selectedTypes.includes(kind as CalendarRowType)} onchange={() => toggleType(kind as CalendarRowType)} />{kind === 'event' ? t('calendar.events') : kind === 'deadline' ? t('calendar.deadlines') : t('entry.calendarMarkers')}</label>{/each}</fieldset>
   </details>
 
+  {#if layerFailed}<p role="alert">{t('errors.saveFailed')}</p>{/if}
   {#if calendars.length > 0}{#await import('./CalendarLayers.svelte') then layers}<layers.default {calendars} {hidden} manage={guardian} ontoggle={(id, shown) => void toggleCalendar(id, shown)} />{/await}{/if}
-  {#if community}{@const host = community}{#await import('./community/CommunityLayerControls.svelte') then controls}<controls.default {host} />{/await}{/if}
+  {#snippet communityControls()}
+    {#if community}{@const host = community}{#await import('./community/CommunityLayerControls.svelte') then controls}<controls.default {host} />{/await}{/if}
+  {/snippet}
+  {#if community?.follows.length}{@render communityControls()}{/if}
   {#if exportFailed}<p role="alert">{t('calendar.exportFailed')}</p>{/if}
   {#each exportLeftOut as title, i (i)}<p role="status">{t('calendar.exportLeftOut', { title })}</p>{/each}
   {#if view === null}
@@ -209,6 +256,7 @@
     {#each view.cutShort as series (`${series.owner}:${series.id}`)}<p role="note">{t('calendar.lastDatesHidden', { title: series.summary })}</p>{/each}
     {#each layer.tooLong as series (series.key)}<p role="note">{t('calendar.lastDatesHidden', { title: series.summary })}</p>{/each}
     {#if withoutHidden(view.rows, hidden).length === 0 && layerRows.length === 0}<p class="empty" role="status">{t('calendar.empty')}</p>{/if}
+    <div class:grid-scroll={route.view === 'month' || route.view === 'week'}>
     {#if route.view === 'month' || route.view === 'week'}<div class="weekdays" aria-hidden="true">{#each weekdays as day}<span>{day}</span>{/each}</div>{/if}
     <ol class="days" class:month={route.view === 'month'} class:week={route.view === 'week'} class:agenda={route.view === 'agenda'}>
       {#each days as day (day.date)}
@@ -218,12 +266,15 @@
         </li>
       {/each}
     </ol>
+    </div>
   {/if}
+  {#if !community?.follows.length}{@render communityControls()}{/if}
 </div>
 {#if stopTier}<ConfirmDialog message={t('calendar.audience.confirmStop')} confirmLabel={t('calendar.audience.stop')} onconfirm={() => void stopSharingSetup()} oncancel={() => (stopTier = null)} />{/if}
-{#if discarding}<ConfirmDialog message={t('calendar.draft.discard')} confirmLabel={t('calendar.discard')} onconfirm={() => void discardDraft()} oncancel={() => (discarding = null)} />{/if}
+{#if discarding}<ConfirmDialog message={t('calendar.draft.discard')} note={draftTitle(discarding)} confirmLabel={t('calendar.discard')} onconfirm={() => void discardDraft()} oncancel={() => (discarding = null)} />{/if}
 
 <style>
+  .draft-title { overflow-wrap:anywhere; font-weight:600; }
   .draft { border:1px solid var(--border); padding:.75rem; border-radius:var(--radius); margin-block:1rem; }
   .calendar-screen { max-width:90rem; }
   .calendar-header, .actions, .period, .views { display:flex; align-items:center; flex-wrap:wrap; gap:.6rem; }
@@ -254,5 +305,19 @@
   .empty { padding:1rem; background:var(--surface-2); border-radius:var(--radius); }
   input[type='date'] { color:var(--text); background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:.5rem; }
   h1:focus { outline:none; }
-  @media (max-width:40rem) { .calendar-screen { overflow-x:auto; } .days.month, .days.week, .weekdays { min-width:42rem; } }
+  .grid-scroll { overflow-x:auto; }
+  @media (max-width:40rem) {
+    .calendar-header h1 { margin:0; }
+    .calendar-header .actions, .period, .period .actions { gap:.375rem; }
+    .views, .period, .filters { margin-block:.625rem; }
+    .views { gap:.25rem; }
+    .views a { flex:1 0 auto; padding:.5rem .375rem; min-height:var(--target); text-align:center; align-content:center; }
+    .period h2 { flex-basis:100%; order:-1; font-size:1.125rem; }
+    .period .button { padding-inline:.5rem; }
+    .period input { min-width:0; max-width:100%; min-height:var(--target); }
+    .filters { padding:0 .625rem; }
+    .filters[open] { padding-bottom:.625rem; }
+    .empty { margin-block:.625rem; padding:.75rem; }
+    .days.month, .days.week, .weekdays { min-width:42rem; }
+  }
 </style>

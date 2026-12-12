@@ -12,7 +12,7 @@ A deadline is one of:
 | `soft` | Aim for then | Drawn faintly | The morning of the day |
 | `none` | No date | Not drawn | None |
 
-A dated deadline is `{ kind, date }` with an optional `time` and IANA `tz`. Without a time it means "by the end of that day" in the owner's zone. Overdue items are shown as overdue, never with shaming language or colour alarms.
+A dated deadline is `{ kind, date }` with an optional `time` and IANA `tz`. Without a time it means "by the end of that day" in the owner's zone. For a timed deadline with a known zone, Plan and Today group and display it on the same local day as Calendar. Editing preserves the original wall time and zone. Overdue items are shown as overdue, never with shaming language or colour alarms.
 
 ## 2. Projects
 
@@ -68,6 +68,8 @@ Done state is not a field; it is folded from `tick` and `untick` ops on the to-d
 - Edit and delete: the creator and the owner's guardians. A child may edit and delete to-dos they created, but not ones a guardian added (decided here). Once a guardian has written a `create` for a child's to-do (including re-issuing it), it counts as a guardian's to-do from then on.
 
 **List screen** (decided here): groups Overdue, Today, This week, Later, No deadline; within a group, by deadline then by creation. A quick-add field at the top (title, then optional deadline and project). "This week" is the calendar week starting on Monday, or on the day the device setting names (decided here). Done items stay visible under a collapsed "Done" section for 7 days from the tick's time (its `at` if present, else its signed time), then move to history (still stored, still on the timeline; never purged).
+
+Quick add clears a successful submission and restores the hard deadline default only if the fields still match what was submitted. Changing the person starts a separate form.
 
 An open to-do edit form survives its row moving to another group, and closes on a successful save even when the save itself moves the row (decided 2026-11-10, review round; as built after an independent review in November 2026). Project and to-do edits write only the fields the person changed since the form opened (07 §6).
 

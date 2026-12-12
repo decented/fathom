@@ -85,3 +85,26 @@ test('a draft is resumed after a reload', async ({ page }) => {
   await expect(page.getByText("You have an entry you haven't finished.")).toHaveCount(0);
   await expect(page.getByRole('link', { name: /Draft title/ })).toBeVisible();
 });
+
+test('discarding a journal draft requires confirmation and Escape keeps the draft', async ({ page }) => {
+  await firstRun(page, { name: 'Mum' });
+  await nav(page, '/log');
+  await page.locator('a[href="/log/new"]').first().click();
+  await page.locator('#entry-title').fill('Keep this until confirmed');
+  await page.locator('#entry-text').fill('A draft left before the debounce.');
+  await nav(page, '/plan');
+  await nav(page, '/log');
+  const draft = page.getByRole('group').filter({ hasText: 'Keep this until confirmed' });
+  const discard = draft.getByRole('button', { name: 'Throw this away' });
+  await discard.click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await discard.click();
+  await dialog.getByRole('button', { name: 'Throw this away' }).click();
+  await expect(draft).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'Journal', exact: true })).toBeVisible();
+  await expect(draft).toHaveCount(0);
+});

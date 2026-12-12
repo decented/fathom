@@ -38,7 +38,7 @@
   const readOnly = $derived(shell.editsHeld);
 
   const view = $derived(live.value ? today(live.value, viewing, clock, viewer) : null);
-  const allProjects = $derived(live.value ? projects(live.value, viewing, viewer) : []);
+  const allProjects = $derived(live.value ? projects(live.value, viewing, viewer, clock.tz) : []);
   const panel = $derived(live.value && profile ? syncPanel(live.value, profile.device, clock.nowSec, null) : null);
   const dueRows = $derived(view ? [...view.overdue, ...view.dueToday] : []);
   const calendar = $derived.by(() => {
@@ -183,7 +183,7 @@
               <li>
                 <a class="card" href={`/plan/project/${p.id}`}>
                   <span class="title">{p.title}</span>
-                  {#if p.deadline.kind !== 'none'}<span class="meta">{deadlineText(p.deadline)}</span>{/if}
+                  {#if p.deadline.kind !== 'none'}<span class="meta">{deadlineText(p.deadline, clock.tz)}</span>{/if}
                 </a>
               </li>
             {/each}

@@ -55,3 +55,24 @@ describe('named calendar layers on one profile (spec 09 §14)', () => {
     expect(withoutHidden(rows, new Set())).toEqual(rows);
   });
 });
+
+it('keeps rapid changes to two calendars and applies each in order', async () => {
+  const db = memoryDeviceDb();
+  await Promise.all([setCalendarShown(db, 'p1', id(1), false), setCalendarShown(db, 'p1', id(2), false)]);
+  expect([...await hiddenCalendars(db, 'p1')]).toEqual([id(1), id(2)]);
+  await Promise.all([setCalendarShown(db, 'p1', id(2), true), setCalendarShown(db, 'p1', id(3), false)]);
+  expect([...await hiddenCalendars(db, 'p1')]).toEqual([id(1), id(3)]);
+});
+
+it('applies later layer choices after a failed write without keeping the failed choice', async () => {
+  const db = memoryDeviceDb(), put = db.putSetting.bind(db);
+  let first = true;
+  db.putSetting = async (key, value) => {
+    if (first) { first = false; throw new Error('write failed'); }
+    await put(key, value);
+  };
+  const failed = setCalendarShown(db, 'p1', id(1), false);
+  const next = setCalendarShown(db, 'p1', id(2), false);
+  await expect(failed).rejects.toThrow('write failed');
+  expect([...await next]).toEqual([id(2)]);
+});

@@ -68,3 +68,20 @@ describe('open-profile reminder scheduler', () => {
     expect(other.shown).toEqual([]);
   });
 });
+
+it('still shows a claimed reminder once if a routine refresh overlaps its delivery write', async () => {
+  const w = world(), put = w.db.putSetting.bind(w.db);
+  let start!: () => void, release!: () => void;
+  const started = new Promise<void>((resolve) => { start = resolve; });
+  const resume = new Promise<void>((resolve) => { release = resolve; });
+  w.db.putSetting = async (key, value) => { start(); await resume; await put(key, value); };
+  w.scheduler.update(w.context, w.enabled);
+  w.now(utc(2026, 10, 15, 9));
+  w.callbacks[0]!();
+  await started;
+  w.scheduler.update(w.context, w.enabled);
+  w.callbacks.at(-1)!();
+  release();
+  await w.scheduler.settled();
+  expect(w.shown).toHaveLength(1);
+});

@@ -47,6 +47,7 @@
     <p class="help">{t('reminders.defaultHelp')}</p>
   </div>
   <p class="help">{t('reminders.deadlineHelp')}</p>
+  {#if shell.snap.profile?.role === 'guardian'}<p class="help">{t('reminders.childDeadlines')}</p>{/if}
 </section>
 <!-- The build target is compared alone, so other builds drop the branch and its import (desktop/BackgroundPanel.svelte). A child's profile never gets it: the choice is the device owner's. -->
 {#if import.meta.env.VITE_FATHOM_TARGET === 'desktop'}

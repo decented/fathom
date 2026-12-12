@@ -99,7 +99,7 @@ export const familyMakingKey = (guardianProfileId: string): string => `family-ma
 export const carriedSettingKeys: ReadonlyArray<(profileId: string) => string> = [...exportSettingKeys, ...notificationSettingKeys, holesDoneKey, communitiesKey, calendarLayersKey, timestampsKey];
 export const profileSettingKeys: ReadonlyArray<(profileId: string) => string> = [...carriedSettingKeys, restoreRecoverKey, familyMakingKey, communityCacheKey];
 /** The per-profile settings `removeProfile` deletes with the profile (spec 05 §4: profile ids are never reused, so they would only linger); both adapters loop over this list. */
-export const removedWithProfileKeys: ReadonlyArray<(profileId: string) => string> = [heldJudgedKey, replayKey, restoreRecoverKey, childLockSelfKey, familyMakingKey, holesDoneKey, ...notificationSettingKeys, communitiesKey, communityCacheKey, calendarLayersKey, timestampsKey];
+export const removedWithProfileKeys: ReadonlyArray<(profileId: string) => string> = [heldJudgedKey, replayKey, childLockSelfKey, ...profileSettingKeys];
 
 /** What a row weighs for the byte bounds (spec 05 §4 "chunks bounded by bytes"): a blob's bytes, an event's wire text. */
 export const rowBytes = (r: NewExchangeRow): number => (r.kind === 'blob' ? r.bytes.length : r.wire.length);
@@ -226,7 +226,7 @@ export interface DeviceDb {
   advance(id: string, to: ProfileAdvance): Promise<void>;
   /** The `seq`s held back for the profile (spec 05 §4: a tier its accepted record doesn't list), ascending. Each pins pruning. */
   held(profile: string): Promise<number[]>;
-  /** Removes a profile, its held rows and its settings (`heldJudgedKey`, `replayKey`, `restoreRecoverKey`, `childLockSelfKey`, `familyMakingKey`); its cursor then stops holding rows back (spec 05 §4). Harmless when there is none. */
+  /** Removes a profile, its held rows and all its profile settings; its cursor then stops holding rows back (spec 05 §4). Harmless when there is none. */
   removeProfile(id: string): Promise<void>;
 
   /** Device settings (spec 05 §4), opaque strings by key. */

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { calendarLayersKey, childLockSelfKey, communitiesKey, communityCacheKey, type DeviceDb, holesDoneKey, DeviceSetupProfileConflict, DuplicateProfile, notificationSettingKeys, familyLabelsKey, familyMakingKey, heldJudgedKey, type NewBlobRow, type NewEventRow, replayKey, withinBytes } from './device-db';
+import { exportSettingKeys, calendarLayersKey, childLockSelfKey, communitiesKey, communityCacheKey, type DeviceDb, holesDoneKey, DeviceSetupProfileConflict, DuplicateProfile, notificationSettingKeys, familyLabelsKey, familyMakingKey, heldJudgedKey, type NewBlobRow, type NewEventRow, replayKey, withinBytes } from './device-db';
 import type { ProfileRow } from './profiles';
 
 // Shared tests for every DeviceDb implementation (spec 05 §4 `fathom-device`). Imported by the *.test.ts of each; not a test file itself.
@@ -437,6 +437,7 @@ export function deviceDbContract(name: string, make: () => Promise<DeviceDb>): v
       await db.addProfile(base('a'));
       await db.addProfile(base('b'));
       for (const p of ['a', 'b']) {
+        for (const key of exportSettingKeys) await db.putSetting(key(p), '1');
         await db.putSetting(heldJudgedKey(p), 'x');
         await db.putSetting(replayKey(p), '{}');
         await db.putSetting(childLockSelfKey(p), '1'); // spec 15 §3: a removed child profile leaves no allowance behind
@@ -448,6 +449,10 @@ export function deviceDbContract(name: string, make: () => Promise<DeviceDb>): v
       }
       await db.putSetting('inactivity-minutes', '20');
       await db.removeProfile('a');
+      for (const key of exportSettingKeys) {
+        expect(await db.setting(key('a'))).toBeNull();
+        expect(await db.setting(key('b'))).toBe('1');
+      }
       expect([await db.setting(heldJudgedKey('a')), await db.setting(replayKey('a')), await db.setting(childLockSelfKey('a')), await db.setting(familyMakingKey('a')), await db.setting(holesDoneKey('a')), await db.setting(communitiesKey('a')), await db.setting(communityCacheKey('a')), await db.setting(calendarLayersKey('a'))]).toEqual([null, null, null, null, null, null, null, null]);
       expect([await db.setting(heldJudgedKey('b')), await db.setting(replayKey('b')), await db.setting(childLockSelfKey('b')), await db.setting(familyMakingKey('b')), await db.setting(holesDoneKey('b')), await db.setting(communitiesKey('b')), await db.setting(communityCacheKey('b')), await db.setting(calendarLayersKey('b'))]).toEqual(['x', '{}', '1', '{}', '{}', '{}', '{}', '{}']);
       expect(await db.setting('inactivity-minutes')).toBe('20');

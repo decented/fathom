@@ -22,8 +22,8 @@ export function guidanceContext(snap: Snapshot, person: string, clock: Clock, da
   const band = bandFor(child?.birth ?? null, dateIn(clock.nowSec, clock.tz));
   const list = todos(snap, person, clock, person);
   const due = [...list.overdue, ...list.today].sort((a, b) => {
-    const x = deadlineKey(a.deadline);
-    const y = deadlineKey(b.deadline);
+    const x = deadlineKey(a.deadline, clock.tz);
+    const y = deadlineKey(b.deadline, clock.tz);
     return x < y ? -1 : x > y ? 1 : a.id.localeCompare(b.id);
   });
   const entries = logStream(snap, { person }, person).find((g) => g.date === date)?.entries ?? [];
@@ -55,6 +55,6 @@ export function guidanceContext(snap: Snapshot, person: string, clock: Clock, da
     hasEntriesToday: entries.length > 0,
     events,
     todos: due.filter((t) => t.can.tick).map((t) => ({ id: t.id, title: t.title })),
-    projects: projects(snap, person, person).filter((p) => p.status === 'active').map((p) => ({ id: p.id, title: p.title })),
+    projects: projects(snap, person, person, clock.tz).filter((p) => p.status === 'active').map((p) => ({ id: p.id, title: p.title })),
   };
 }

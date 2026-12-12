@@ -150,7 +150,7 @@ for (const scheme of ['light', 'dark'] as const) {
       }
       await page.locator('nav[aria-label="Main navigation"] a[href="/calendar"]').first().click();
       await expect(page.getByRole('heading', { level: 1, name: 'Calendar', exact: true })).toBeVisible();
-      // The Community calendars region joins the page a moment after the heading (its code loads on its own) and pushes the day list down by its own height. The whole-page scan sizes
+      // The Community calendars region joins the page a moment after the heading (its code loads on its own) and changes the page height. The whole-page scan sizes
       // the window to the page as it is when it starts, so it has to start once the page has all its parts: measured without the region, the window is too short and the bottom bar
       // lands over the day's heading and its first row (target-size).
       await expect(page.getByRole('heading', { level: 2, name: 'Community calendars' })).toBeVisible();

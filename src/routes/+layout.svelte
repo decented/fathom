@@ -75,7 +75,7 @@
   let back: Promise<{ sync(): void } | null> | undefined;
   $effect(() => {
     if (import.meta.env.VITE_FATHOM_TARGET === 'android') {
-      const read = () => ({ url: page.url, shell: { covered: !!(shell.updatedElsewhere || shell.boot || shell.privateSetup || shell.setupMode !== 'ordinary' || handover), session: screen === 'open' && !unfinishedOpen } });
+      const read = () => ({ url: page.url, shell: { calendarFrom: page.state?.calendarFrom, covered: !!(shell.updatedElsewhere || shell.boot || shell.privateSetup || shell.setupMode !== 'ordinary' || handover), session: screen === 'open' && !unfinishedOpen } });
       read();
       back ??= import('$lib/ui/shell/back-android').then((m) => m.startAndroidBack(read)).catch(() => null);
       void back.then((control) => control?.sync());

@@ -1,17 +1,18 @@
 <script lang="ts">
+  import ConfirmDialog from './ConfirmDialog.svelte';
   import WritingReaders from './WritingReaders.svelte';
   import PersonCounter from '../PersonCounter.svelte';
   import { goto } from '$app/navigation';
   import { isCalendarDate } from '../../core/calendar';
   import { page } from '$app/state';
   import type { DraftSummary } from '../../app/drafts';
-  import { type EntryMode, type EntryRow, logStream, projects } from '$lib/views';
+  import { dateIn, type EntryMode, type EntryRow, logStream, projects } from '$lib/views';
   import { FAMILY_VIEW } from '../shell/controller';
   import { shell } from '../shell/shell.svelte';
   import { t } from '../t';
   import type { BlobSource } from './blob';
   import { dayBefore, longDate } from './format';
-  import { todayLocal } from './browser';
+  import { liveClock } from '../plan/clock.svelte';
   import { liveSnapshot } from './live.svelte';
   import MediaImage from './MediaImage.svelte';
 
@@ -26,8 +27,9 @@
   const readOnly = $derived(shell.editsHeld);
   const own = $derived(viewing === viewer);
   const owner = $derived(shell.snap.people.find((m) => m.pubkey === viewing));
-  const today = todayLocal();
-  const yesterday = dayBefore(today);
+  const clock = liveClock();
+  const today = $derived(dateIn(clock.value.nowSec, clock.value.tz));
+  const yesterday = $derived(dayBefore(today));
 
   let queryInput = $state('');
   let query = $state('');
@@ -88,10 +90,14 @@
   }
 
   // ---- unfinished drafts (spec 07 §7): offered, never resumed on their own --------------------------------------------------------
+  let discarding = $state<DraftSummary | null>(null);
+  let draftError = $state<'drafts.loadFailed' | 'drafts.discardFailed' | null>(null);
   let drafts = $state<DraftSummary[]>([]);
   $effect(() => {
     void page.url.pathname;
     const s = session;
+    draftError = null;
+    discarding = null;
     if (s === null || readOnly) {
       drafts = [];
       return;
@@ -101,7 +107,7 @@
       (list) => {
         if (alive) drafts = list.filter((d) => d.owner === viewer && (d.kind === 'new' || d.kind === 'edit'));
       },
-      () => undefined,
+      () => { if (alive) draftError = 'drafts.loadFailed'; },
     );
     return () => {
       alive = false;
@@ -120,9 +126,17 @@
   };
   const resumeHref = (d: DraftSummary): string => (d.kind === 'edit' ? `/log/${d.id}/edit?draft=${d.id}` : `/log/new?draft=${d.id}`);
 
-  async function dropDraft(d: DraftSummary): Promise<void> {
-    await session?.drafts.remove(d.id);
-    drafts = drafts.filter((x) => x.id !== d.id);
+  async function dropDraft(): Promise<void> {
+    const s = session, draft = discarding;
+    discarding = null;
+    if (!s || readOnly || !draft || !offered.some((d) => d.id === draft.id)) return;
+    draftError = null;
+    try {
+      await s.drafts.remove(draft.id, { explicit: true });
+      if (session === s) drafts = drafts.filter((x) => x.id !== draft.id);
+    } catch {
+      if (session === s) draftError = 'drafts.discardFailed';
+    }
   }
 
   const thumbs = (e: EntryRow) => e.media.slice(0, 3);
@@ -149,13 +163,17 @@
     <button type="button" onclick={() => window.print()}>{t('common.print')}</button>
   </div>
 
+  {#if draftError}<p role="alert">{t(draftError)}</p>{/if}
+  {#if discarding}
+    <ConfirmDialog message={t('entry.discardConfirm')} confirmLabel={t('session.discard')} onconfirm={() => void dropDraft()} oncancel={() => (discarding = null)} />
+  {/if}
   {#each offered as d (d.id)}
     <div class="draft" role="group" aria-label={t('log.draftFound')} data-noprint>
       <p>{t('log.draftFound')}</p>
       {#if previewOf(d) !== ''}<p class="preview">{previewOf(d)}</p>{/if}
       <div class="doors">
         <a class="button primary" href={resumeHref(d)}>{t('session.resume')}</a>
-        <button type="button" onclick={() => void dropDraft(d)}>{t('session.discard')}</button>
+        <button type="button" onclick={() => (discarding = d)}>{t('session.discard')}</button>
       </div>
     </div>
   {/each}

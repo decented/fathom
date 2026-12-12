@@ -71,6 +71,16 @@ describe('todos (spec 08 §3)', () => {
     expect(l.overdue[0]!.group).toBe('overdue');
   });
 
+  it('orders timed tasks by when they are due, including tasks without a stored zone', () => {
+    const { s, add } = build();
+    add(1, '16:00 UTC', { ...deadline('2026-10-15', '09:00'), tz: 'America/Los_Angeles' });
+    add(2, '13:00 UTC', deadline('2026-10-15', '14:00')); // viewer in London
+    add(3, '13:30 UTC', { ...deadline('2026-10-15', '13:30'), tz: 'UTC' });
+    const mum = s.fx.people.mum.pubkey;
+    const result = todos(snapshotOf(s), mum, { ...clock, tz: 'Europe/London' }, mum);
+    expect(result.today.map(row => row.title)).toEqual(['13:00 UTC', '13:30 UTC', '16:00 UTC']);
+  });
+
   it('keeps done to-dos for 7 days from the tick, newest tick first, then moves them to history', () => {
     const { s, add } = build();
     const mum = s.fx.people.mum.pubkey;
@@ -202,4 +212,17 @@ describe('todoById (the calendar deadline link opens one to-do)', () => {
     expect(calendarView(snap, sam, { view: 'month', date: '2026-10-20', tz: 'UTC' }).deadlines).toEqual([]); // the calendar already hides it from sam
     expect(todoById(snap, mum, itemId(1), clock, sam)).toBeNull();
   });
+});
+
+it('groups timed deadlines on the same viewer day as Calendar when midnight separates the zones', () => {
+  const here = { nowSec: utc(2026, 10, 18, 12), tz: 'UTC' };
+  // Auckland Monday morning is still Sunday in UTC. Los Angeles Sunday evening is already Monday.
+  expect(todoGroup({ kind: 'hard', date: '2026-10-19', time: '09:00', tz: 'Pacific/Auckland' }, here)).toBe('today');
+  expect(todoGroup({ kind: 'hard', date: '2026-10-18', time: '22:00', tz: 'America/Los_Angeles' }, here)).toBe('later');
+});
+
+it('orders local deadlines on early Gregorian dates without mapping them to the 1900s', () => {
+  const here = { nowSec: Date.parse('0099-01-01T12:00:00Z') / 1000, tz: 'UTC' };
+  expect(todoGroup({ kind: 'hard', date: '0099-01-01' }, here)).toBe('today');
+  expect(todoGroup({ kind: 'hard', date: '0099-01-10' }, here)).toBe('later');
 });

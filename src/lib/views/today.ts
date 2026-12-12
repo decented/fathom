@@ -42,7 +42,7 @@ const build = perSnapshotArgs(function today(snap: Snapshot, person: string, now
     latestEntry: latest ? { id: latest.id, line, createdAt: latest.createdAt } : null,
     overdue: list.overdue,
     dueToday: list.today,
-    activeProjects: projects(snap, person, viewer).filter((p) => p.status === 'active'),
+    activeProjects: projects(snap, person, viewer, tz).filter((p) => p.status === 'active'),
     loggedToday: entries,
     firstEntryAt: created.length === 0 ? null : Math.min(...created),
   };

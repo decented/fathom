@@ -39,6 +39,7 @@ export interface ReminderScheduler {
 /** Schedules only the current unlocked writer profile. Every timer re-plans from fresh accepted data and rechecks permission/session after each await. */
 export function createReminderScheduler(ports: ReminderSchedulerPorts): ReminderScheduler {
   let generation = 0;
+  let session = 0;
   let context: ReminderContext | null = null;
   let preferences: ReminderPreferences | null = null;
   let timers: (() => void)[] = [];
@@ -59,24 +60,30 @@ export function createReminderScheduler(ports: ReminderSchedulerPorts): Reminder
       let item = plan().items.find((i) => i.id === id);
       if (!item || item.at > context.clock().nowSec) return;
       const own = context;
-      const eligible = (): boolean => active(expected) && context === own && plan().items.some((i) => i.id === id);
+      // A routine re-plan replaces timers, but a claim already being persisted still owns delivery.
+      // A stop, loss of consent or change of session invalidates it even if we later resume.
+      const started = session;
+      const eligible = (): boolean => started === session && active(generation) && context === own
+        && plan().items.some((i) => i.id === id && i.at <= own.clock().nowSec);
       if (!(await claimReminder(ports.settings, own.profileId, item, own.clock().nowSec, eligible)) || !eligible()) return;
       item = plan().items.find((i) => i.id === id);
-      if (!item || !active(expected)) return;
+      if (!item) return;
+      const displayed = generation;
       const text = ports.text(item);
-      shown.push(ports.notifications.show({ id, ...text, onclick: () => { if (active(expected)) ports.navigate(item!.href); } }));
+      shown.push(ports.notifications.show({ id, ...text, onclick: () => { if (active(displayed)) ports.navigate(item!.href); } }));
     });
     writes = run.catch((error) => { try { ports.onError?.(error); } catch { /* Reporting must not reopen a delivery lane or repeat a claim. */ } });
   };
   return {
     update(next, prefs) {
+      if (next !== context) session++;
       generation++; clear(); context = next; preferences = { ...prefs };
-      if (!active(generation)) return { items: [], issues: [] };
+      if (!active(generation)) { session++; return { items: [], issues: [] }; }
       const result = plan(); const expected = generation;
       for (const item of result.items) timers.push(ports.timers.schedule(Math.max(0, (item.at - next.clock().nowSec) * 1000), () => fire(item.id, expected)));
       return result;
     },
-    stop() { generation++; clear(); context = null; preferences = null; },
+    stop() { session++; generation++; clear(); context = null; preferences = null; },
     settled: () => writes,
   };
 }

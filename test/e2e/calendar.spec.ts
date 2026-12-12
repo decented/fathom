@@ -64,6 +64,7 @@ test('create, edit, browse all calendar views, export, and confirm cancellation 
   await expect(page).toHaveURL(detailUrl);
   await expect(page.getByRole('heading', { level: 1, name: 'Dental check-up', exact: true })).toBeVisible();
   await expect(page.getByText('New Street practice', { exact: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Back to calendar', exact: true })).toHaveAttribute('href', `/calendar?view=month&date=${DATE}`);
   await page.reload();
   await expect(page.getByRole('heading', { level: 1, name: 'Dental check-up', exact: true })).toBeVisible();
 
@@ -74,6 +75,10 @@ test('create, edit, browse all calendar views, export, and confirm cancellation 
     await expect(views.getByRole('link', { name: mode, exact: true })).toHaveAttribute('aria-current', 'page');
     await expect(rowsOn(page, DATE).getByRole('link', { name: /Dental check-up/ })).toBeVisible();
   }
+  const agendaUrl = page.url();
+  await rowsOn(page, DATE).getByRole('link', { name: /Dental check-up/ }).click();
+  await page.getByRole('link', { name: 'Back to calendar', exact: true }).click();
+  await expect(page).toHaveURL(agendaUrl);
   await page.getByText('Filters', { exact: true }).click();
   await expect(page.getByRole('group', { name: 'People', exact: true })).toHaveCount(0);
   await page.getByRole('checkbox', { name: 'Events', exact: true }).uncheck();
@@ -124,14 +129,17 @@ test('new and edit drafts survive reload, resume explicitly, and discard without
   await page.waitForTimeout(3500);
   await page.reload();
   await openCalendar(page);
-  await page.getByRole('link', { name: 'Continue this event', exact: true }).click();
+  const calendarUrl = page.url();
+  const resume = page.getByRole('link', { name: 'Continue this event', exact: true });
+  await expect(resume).toHaveAccessibleDescription('Discarded edit title');
+  await resume.click();
   await expect(page.locator('#event-summary')).toHaveValue('Discarded edit title');
   await page.getByRole('button', { name: 'Discard these event changes?', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(page.locator('#event-summary')).toHaveValue('Discarded edit title');
   await page.getByRole('button', { name: 'Discard these event changes?', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Discard these event changes?', exact: true }).click();
-  await expect(page).toHaveURL(/\/calendar$/);
+  await expect(page).toHaveURL(calendarUrl);
   await expect(page.getByText('An unfinished event is saved on this device.', { exact: true })).toHaveCount(0);
   await page.goto(detailUrl);
   await expect(page.getByRole('heading', { level: 1, name: 'Unfinished trip', exact: true })).toBeVisible();

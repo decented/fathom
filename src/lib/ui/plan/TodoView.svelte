@@ -27,7 +27,7 @@
 
   const owner = $derived(page.url.searchParams.get('owner') ?? viewing);
   const row = $derived(live.value ? todoById(live.value, owner, id, clock, viewer, shell.weekStart) : null);
-  const ownerProjects = $derived(live.value ? projects(live.value, owner, viewer) : []);
+  const ownerProjects = $derived(live.value ? projects(live.value, owner, viewer, clock.tz) : []);
   const who = $derived(shell.snap.people.find((m) => m.pubkey === owner));
   const calendarBack = $derived(calendarBackTarget(page.url.searchParams));
 </script>

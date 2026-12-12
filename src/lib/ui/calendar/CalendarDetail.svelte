@@ -17,7 +17,7 @@
   import { calendarSave } from './save-receipt';
   import { occurrenceChange } from './occurrence-change';
   import SavedStatus from './SavedStatus.svelte';
-  import { calendarEventHref } from './navigation';
+  import { calendarBackTarget, calendarEventHref } from './navigation';
   let { owner, eventId }: { owner:string; eventId:string } = $props();
   const live = liveSnapshot();
   const viewer = $derived(shell.snap.profile?.person ?? '');
@@ -36,7 +36,16 @@
   const viewerStart = $derived(shown && isWallTime(shown.start) && 'startInstant' in shown && typeof shown.startInstant === 'number' ? instantToWall(shown.startInstant,viewerZone) : shown?.start);
   const viewerEnd = $derived(shown?.end && isWallTime(shown.end) && 'endInstant' in shown && typeof shown.endInstant === 'number' ? instantToWall(shown.endInstant,viewerZone) : shown?.end);
 
-  const editHref = $derived(`${calendarEventHref(owner,eventId)}/edit`);
+  const back = $derived(calendarBackTarget(page.url.searchParams, page.state?.calendarFrom));
+  function editHref(scope?: 'occurrence' | 'following'): string {
+    const query = new URLSearchParams();
+    if (back) query.set('from', back);
+    if (scope && occurrence) {
+      query.set('scope', scope);
+      query.set('occurrence', occurrence.recurrenceId);
+    }
+    return `${calendarEventHref(owner,eventId)}/edit${query.size ? `?${query}` : ''}`;
+  }
   const canEdit = $derived(detail?.canEdit && !shell.editsHeld);
   let error = $state<MessageId | null>(null), busy = $state(false);
   let confirming = $state<'series'|'occurrence'|null>(null);
@@ -74,7 +83,7 @@
 </script>
 <svelte:head><title>{detail ? detail.event.summary : t('nav.calendar')}</title></svelte:head>
 <section>
-  <a href="/calendar">{t('calendar.back')}</a>
+  <a href={back ?? '/calendar'}>{t('calendar.back')}</a>
   {#if detail && shown}
     <h1 tabindex="-1" use:focusOnMount>{shown.summary}</h1>
     {#if marker}<p class="change-sticker">{marker}</p>{/if}
@@ -86,7 +95,7 @@
     {#if isWallTime(shown.start) && shown.start.tz !== viewerZone}<p>{t('calendar.originalZone',{zone:shown.start.tz})}: {format(shown.start)}{#if shown.end} — {format(shown.end)}{/if}</p>{/if}
     {#if rule}<dl><dt>{t('calendar.repeat')}</dt><dd>{t(`calendar.repeat.${rule.freq.toLowerCase()}` as MessageId)} · {t('calendar.repeatDetails',{interval:String(rule.interval)})}{#if rule.byday?.length}{' · '}{rule.byday.map((day) => new Intl.DateTimeFormat(getLocale(),{weekday:'short',timeZone:'UTC'}).format(Date.UTC(2026,9,19 + WEEKDAYS.indexOf(day)))).join(', ')}{/if}{#if rule.until}{' · '}{t('calendar.untilDate',{date:longDate(rule.until)})}{/if}{#if rule.count}{' · '}{t('calendar.repeatCount',{count:String(rule.count)})}{/if}</dd></dl>{/if}
     <dl><dt>{t('calendar.reminders')}</dt><dd>{shown.reminders?.length === 0 ? t('calendar.reminder.none') : shown.reminders ? shown.reminders.map((minutes) => { const key = reminderKey(minutes); return key ? t(key) : t('calendar.reminderOffset',{minutes:String(minutes)}); }).join(', ') : t('calendar.defaultReminder')}</dd></dl>
-    {#if occurrence}<p>{t('calendar.originalDate',{date:longDate(occurrence.recurrenceId)})} · <a href={calendarEventHref(owner,eventId)}>{t('calendar.series')}</a></p>{/if}
+    {#if occurrence}<p>{t('calendar.originalDate',{date:longDate(occurrence.recurrenceId)})} · <a href={calendarEventHref(owner,eventId,undefined,back)}>{t('calendar.series')}</a></p>{/if}
     {#if shown.description}<p class="description">{shown.description}</p>{/if}
     {#if shell.snap.profile?.role !== 'child'}
       {#await import('./community/CommunityChange.svelte') then change}<change.default {owner} {eventId} reviewable={!!canEdit && !detail.event.rrule} />{/await}
@@ -101,8 +110,8 @@
     {#if detail.creator}<p>{shell.snap.profile?.role === 'child' ? t('calendar.setBy', { name: detail.creator.name }) : t('calendar.createdBy',{name:detail.creator.name})}</p>{/if}
     {#if detail.lastChangedBy}<p>{t('calendar.lastChangedBy',{name:detail.lastChangedBy.name})}</p>{/if}
     {#if canEdit}<div class="actions">
-      <a class="button" href={editHref}>{t('calendar.editEvent')}</a>
-      {#if occurrence}<a class="button" href={`${editHref}?scope=occurrence&occurrence=${occurrence.recurrenceId}`}>{t('calendar.occurrence')}</a>{#if owner === viewer}<a class="button" href={`${editHref}?scope=following&occurrence=${occurrence.recurrenceId}`}>{t('calendar.following')}</a>{/if}{/if}
+      <a class="button" href={editHref()}>{t('calendar.editEvent')}</a>
+      {#if occurrence}<a class="button" href={editHref('occurrence')}>{t('calendar.occurrence')}</a>{#if owner === viewer}<a class="button" href={editHref('following')}>{t('calendar.following')}</a>{/if}{/if}
       {#if shown.status === 'cancelled'}<button type="button" disabled={busy} onclick={() => void changeStatus(detail.event.status === 'cancelled' ? 'series' : occurrence ? 'occurrence' : 'series',true)}>{t('calendar.restore')}</button>{:else}<button type="button" disabled={busy} onclick={() => ask(occurrence ? 'occurrence' : 'series')}>{occurrence ? t('calendar.cancelOccurrence') : t('calendar.cancelEvent')}</button>{/if}
     </div>{/if}
   {:else}<h1 tabindex="-1" use:focusOnMount>{t('nav.calendar')}</h1><p role="status">{live.value ? t('calendar.notFound') : t('common.loading')}</p>{/if}

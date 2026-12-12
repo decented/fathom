@@ -1,6 +1,6 @@
 import type { Snapshot } from '../core';
 import { type Can, canOf } from './authority';
-import { type Clock, dayNumber, endOfWeek, localParts } from './time';
+import { type Clock, dayNumber, deadlineIn, endOfWeek, localParts } from './time';
 import { byL, byLDesc, type Confirmation, confirmationOf, type Deadline, deadlineKey, deadlineOf, liveItems, optStr, peopleOf, projectDeleted, str } from './shared';
 
 // To-dos (spec 08 §3). Pure; the clock is a parameter.
@@ -100,8 +100,9 @@ export function todoGroup(deadline: Deadline, clock: Clock, weekStartsOn = 1, no
   // Overdue is judged in the deadline's own zone when it names one: "by the end of that day" without a time (spec 08 §1).
   const there = deadline.tz ? now.in(deadline.tz) : now.here;
   if (deadline.date < there.date || (deadline.date === there.date && deadline.time !== undefined && deadline.time < there.time)) return 'overdue';
-  if (deadline.date === now.here.date) return 'today';
-  return dayNumber(deadline.date) <= now.weekEnd ? 'week' : 'later';
+  const { date } = deadlineIn(deadline, clock.tz);
+  if (date === now.here.date) return 'today';
+  return dayNumber(date) <= now.weekEnd ? 'week' : 'later';
 }
 
 /** What "now" means for grouping, worked out once per call: today's date and time here, the week's last day, and other zones on demand. */
@@ -125,9 +126,9 @@ export function nowContext(clock: Clock, weekStartsOn = 1): NowContext {
   };
 }
 
-const byDeadlineThenCreation = (a: TodoRow, b: TodoRow): number => {
-  const ka = deadlineKey(a.deadline);
-  const kb = deadlineKey(b.deadline);
+const byDeadlineThenCreation = (tz: string) => (a: TodoRow, b: TodoRow): number => {
+  const ka = deadlineKey(a.deadline, tz);
+  const kb = deadlineKey(b.deadline, tz);
   return ka === kb ? byL({ l: a.l, id: a.factId }, { l: b.l, id: b.factId }) : ka < kb ? -1 : 1;
 };
 
@@ -147,16 +148,16 @@ export function todos(snap: Snapshot, owner: string, clock: Clock, viewer: strin
       out[group].push({ ...strip(r), group });
     }
   }
-  for (const g of ['overdue', 'today', 'week', 'later', 'none'] as const) out[g].sort(byDeadlineThenCreation);
+  for (const g of ['overdue', 'today', 'week', 'later', 'none'] as const) out[g].sort(byDeadlineThenCreation(clock.tz));
   doneRows.sort((a, b) => byLDesc({ l: a.doneL!, id: a.doneFactId! }, { l: b.doneL!, id: b.doneFactId! }));
   for (const r of doneRows) (clock.nowSec - r.doneAt! < DONE_VISIBLE_SEC ? out.done : out.history).push({ ...strip(r), group: null });
   return out;
 }
 
 /** The open to-dos linked to a project, nearest deadline first (spec 08 §2 project detail). */
-export function openTodosOfProject(snap: Snapshot, owner: string, projectId: string, viewer: string): TodoRow[] {
+export function openTodosOfProject(snap: Snapshot, owner: string, projectId: string, viewer: string, tz = 'UTC'): TodoRow[] {
   return baseRows(snap, viewer)
     .filter((r) => r.owner === owner && r.projectId === projectId && !r.done)
     .map((r): TodoRow => ({ ...strip(r), group: null }))
-    .sort(byDeadlineThenCreation);
+    .sort(byDeadlineThenCreation(tz));
 }

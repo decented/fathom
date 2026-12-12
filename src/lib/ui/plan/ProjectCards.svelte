@@ -31,7 +31,7 @@
                 {:else if p.shared}
                   <span class="plan-chip">{t(solo ? 'solo.sharedProject' : 'plan.sharedBadge')}</span>
                 {/if}
-                {#if p.deadline.kind !== 'none'}<span>{deadlineText(p.deadline)}</span>{/if}
+                {#if p.deadline.kind !== 'none'}<span>{deadlineText(p.deadline, clock.tz)}</span>{/if}
                 <span>{t('entry.linkedCount', { count: p.linkedEntries })}</span>
                 <span>{t('plan.openTodosCount', { count: p.openTodos })}</span>
                 <span>{t('plan.lastActivity', { date: longDate(dateIn(p.lastActivityAt, clock.tz)) })}</span>

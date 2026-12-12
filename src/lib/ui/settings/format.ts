@@ -5,7 +5,7 @@ import { getLocale } from '../../paraglide/runtime.js';
 /** "April 2016" for a `YYYY-MM` birth month (spec 01 §3); the text itself when it is not one. */
 export function monthLabel(month: string): string {
   const m = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(month);
-  return m ? new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, 1)).toLocaleDateString(getLocale(), { month: 'long', year: 'numeric', timeZone: 'UTC' }) : month;
+  return m ? new Date(`${month}-01T00:00:00Z`).toLocaleDateString(getLocale(), { month: 'long', year: 'numeric', timeZone: 'UTC' }) : month;
 }
 
 /** A byte count as kilobytes, megabytes or gigabytes, whichever reads best ("1.2 MB"). */

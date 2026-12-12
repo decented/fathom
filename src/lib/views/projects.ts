@@ -101,13 +101,13 @@ function rowOf(snap: Snapshot, viewer: string, owner: string, id: string): Proje
 }
 
 /** The 08 §2 order, shared by every project list: active first (nearest deadline, then most recent activity), then done, then archived. */
-function inListOrder(rows: ProjectRow[]): ProjectRow[] {
+function inListOrder(rows: ProjectRow[], tz: string): ProjectRow[] {
   const recent = (a: ProjectRow, b: ProjectRow) => byL({ l: b.lastActivityL, id: b.lastActivityFactId }, { l: a.lastActivityL, id: a.lastActivityFactId });
   return rows.sort((a, b) => {
     if (a.status !== b.status) return STATUS_RANK[a.status] - STATUS_RANK[b.status];
     if (a.status === 'active') {
-      const ka = deadlineKey(a.deadline);
-      const kb = deadlineKey(b.deadline);
+      const ka = deadlineKey(a.deadline, tz);
+      const kb = deadlineKey(b.deadline, tz);
       if (ka !== kb) return ka < kb ? -1 : 1;
     }
     return recent(a, b);
@@ -118,33 +118,33 @@ function inListOrder(rows: ProjectRow[]): ProjectRow[] {
  * One person's project list in the 08 §2 order: active first (nearest deadline first, then most recent activity), then done,
  * then archived (each by most recent activity). Recency is the activity's `l`, never a time.
  */
-export function projects(snap: Snapshot, owner: string, viewer: string): ProjectRow[] {
+export function projects(snap: Snapshot, owner: string, viewer: string, tz = 'UTC'): ProjectRow[] {
   const rows: ProjectRow[] = [];
   for (const live of liveItems(snap).get('project') ?? []) {
     if (live.owner !== owner) continue;
     const r = rowOf(snap, viewer, owner, live.id);
     if (r) rows.push(r);
   }
-  return inListOrder(rows);
+  return inListOrder(rows, tz);
 }
 
 /**
  * The "Shared with you" list on Plan (spec 08 §4, 15 §1): the projects other people hold with `shared: true` that this snapshot can read,
  * none of the viewer's own, in the same order as `projects`. Status is not a filter: done and archived rows are listed after the active ones.
  */
-export function sharedWithYou(snap: Snapshot, viewer: string): ProjectRow[] {
+export function sharedWithYou(snap: Snapshot, viewer: string, tz = 'UTC'): ProjectRow[] {
   const rows: ProjectRow[] = [];
   for (const live of liveItems(snap).get('project') ?? []) {
     if (live.owner === viewer || live.fields.shared !== true) continue;
     const r = rowOf(snap, viewer, live.owner, live.id);
     if (r) rows.push(r);
   }
-  return inListOrder(rows);
+  return inListOrder(rows, tz);
 }
 
 /** The project screen (spec 08 §2): the project, its open to-dos and its linked entries, or null if unknown or deleted. */
-export function projectDetail(snap: Snapshot, owner: string, id: string, viewer: string): ProjectDetail | null {
+export function projectDetail(snap: Snapshot, owner: string, id: string, viewer: string, tz = 'UTC'): ProjectDetail | null {
   const project = rowOf(snap, viewer, owner, id);
   if (!project) return null;
-  return { project, openTodos: openTodosOfProject(snap, owner, id, viewer), entries: linkedEntries(snap, owner, id, viewer) };
+  return { project, openTodos: openTodosOfProject(snap, owner, id, viewer, tz), entries: linkedEntries(snap, owner, id, viewer) };
 }

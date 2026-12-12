@@ -9,6 +9,7 @@
   import { shell } from '../../shell/shell.svelte';
   import { t, type MessageId } from '../../t';
   import { focusOnMount } from '../../setup/focus';
+  import { calendarBackTarget } from '../navigation';
   import CalendarEditor from '../CalendarEditor.svelte';
   import type { CalendarForm } from '../form';
   import { findLink, MAX_POST, readPost, type CaptureFields } from './post';
@@ -299,10 +300,10 @@
 {:else}
   {#if error}<p role="alert">{t(error)}</p>{/if}
   {#if !review && page.state?.communityCopy && !error}
-    <a href="/calendar">{t('calendar.back')}</a>
+    <a href={calendarBackTarget(page.url.searchParams) ?? '/calendar'}>{t('calendar.back')}</a>
     <p role="status">{t('common.loading')}</p>
   {:else if !review}
-    <a href="/calendar">{t('calendar.back')}</a>
+    <a href={calendarBackTarget(page.url.searchParams) ?? '/calendar'}>{t('calendar.back')}</a>
     <h1 tabindex="-1" use:focusOnMount>{t('capture.action')}</h1>
     <label for="capture-post">{t('capture.post')}</label>
     <textarea id="capture-post" rows="7" maxlength={MAX_POST} bind:value={text} disabled={busy} oninput={()=>{choices=[];photo=null;origin=null;}}></textarea>

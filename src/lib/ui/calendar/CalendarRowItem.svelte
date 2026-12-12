@@ -8,7 +8,7 @@
   import { t } from '../t';
   import { calendarEventHref, deadlineHref } from './navigation';
 
-  // `back` is the calendar page this row is drawn on; a deadline carries it so Back from the item returns there.
+  // `back` is the calendar page this row is drawn on; events and deadlines carry it so Back from the item returns there.
   // `deadlineTo` is where it goes, already checked against the local data (deadlineLink); without it the item itself.
   let { row, back, deadlineTo }: { row: CalendarRow; back?: string; deadlineTo?: string } = $props();
   const marker = $derived(row.kind === 'event' && isWallTime(row.start) ? occurrenceChange(row.source.event, row.occurrence, row.start.tz) : null);
@@ -17,7 +17,7 @@
 
 <li class="calendar-row" class:soft={row.kind === 'deadline' && row.hardness === 'soft'} class:completed={row.kind === 'deadline' && row.completed}>
   {#if row.kind === 'event'}
-    <a href={calendarEventHref(row.owner, row.id, row.recurrenceId)}>
+    <a href={calendarEventHref(row.owner, row.id, row.recurrenceId, back)}>
       <span class="when">{row.allDay ? t('calendar.allDay') : isWallTime(row.start) ? clockLabel(row.start.time) : ''}</span>
       <span class="row-title">{row.summary}</span>
       {#if row.participants.length > 0}<span class="people">{#each row.participants as person (person.pubkey)}<span data-colour={person.colour}><PersonCounter colour={person.colour} /><span class="visually-hidden">{person.name}</span></span>{/each}</span>{/if}

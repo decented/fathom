@@ -40,6 +40,18 @@ describe('where hardware Back goes: the parent of the screen showing', () => {
     expect(to(`/calendar/event/${owner}/e1/edit?draft=d&scope=occurrence&occurrence=2026-12-02`)).toBe(`/calendar/event/${owner}/e1?occurrence=2026-12-02`);
   });
 
+  it('keeps the calendar day through event creation, edits and saves, ignoring invalid targets', () => {
+    const from = '/calendar?view=day&date=2026-10-20';
+    const query = `from=${encodeURIComponent(from)}`;
+    const event = `/calendar/event/${owner}/e1`;
+    expect(to(`/calendar/new?${query}`)).toBe(from);
+    expect(to(`${event}/edit?${query}&occurrence=2026-10-20`)).toBe(`${event}?${query}&occurrence=2026-10-20`);
+    expect(to(`${event}?${query}`)).toBe(from);
+    expect(to(event, { ...OPEN, calendarFrom: from })).toBe(from);
+    expect(to(event, { ...OPEN, calendarFrom: '/calendar?view=day&date=2026-02-30' })).toBe('/calendar');
+    expect(to(event, { ...OPEN, calendarFrom: 'https://example.org' })).toBe('/calendar');
+  });
+
   it('the log: a new entry and an entry go to the log; the editor goes to the entry, keeping the owner', () => {
     expect(to('/log/new')).toBe('/log');
     expect(to('/log/new?guided=1')).toBe('/log');

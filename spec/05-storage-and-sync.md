@@ -36,6 +36,8 @@ The device clock is never trusted.
 
 ## 4. Local store
 
+Removing a profile clears its last export time, reminder preference and dismissal time along with its other per-profile settings. Re-keying carries the export settings to the replacement profile before removing the old one.
+
 - **IndexedDB**, one database per signed-in person per device (`fathom-<first 16 hex of device pubkey>`).
 - **Device-level stores** (decided here), outside any person's database, because a database's name comes from a device key and `KeyStore` can't list names:
   - `fathom-device`: the **profile registry** (one row per person on this device: profile id, person, device pubkey, role, the name and colour copied from the family record for the profile picker, lock setting, first-run progress, exchange cursor, and for a profile still being set up by camera its `deviceSetup` reservation, or `rm1:` and the reservation while its removal is pending; 02 §3), device settings (inactivity timeout, `lock-timeout-minutes`, week start; `restore-recover:<profile id>` while a restored profile's recovery is still to run, carried over by a re-key and cleared once recovery completes; per guardian profile, `family-making:<profile id>` for an add-a-child or child-profile flow under way; per child profile, `child-lock-self:<profile id>` when a guardian lets that child change their own lock; per profile, the last export time and the export reminder's state: `last-export-at:<profile id>`, `export-reminder-dismissed-at:<profile id>`, `export-reminder-off:<profile id>`; per profile, `retired-holes-done:<profile id>` (JSON `{ <retired device key>: <count> }`, the counts dismissed with Done in Settings, Devices; carried over by a re-key and removed with the profile); per profile, `timestamps:<profile id>` (an adult profile's timestamp opt-in and its local queue of pending proofs, 03 §5: one JSON value, absent when off; never synced or exported; carried by a re-key and deleted with the profile, including when an unused device setup is removed); per-profile `notification-preferences:<profile id>` (versioned opt-in/default lead) and `notification-delivered:<profile id>` (opaque delivered hashes/times only, no titles), carried on same-device rekey and removed with the profile), and the **exchange** below: its rows, with blob bytes kept apart from row metadata so a chunk is chosen without reading them, each profile's held-back rows, and a marker per replay target (running with its progress, or done).
@@ -212,6 +214,8 @@ HTTP 400/401/402/403/404/405/409/411/413/415 yields only fixed `Upload refused (
 Saving, reading, searching and batching carry on locally. Things that need other devices wait and say so plainly: a new device waiting for its keys, a removal waiting to reach the family's other devices, deciding that a person has no vault yet (04 §3: "can't check" never counts as "none").
 
 ## 9. Export file
+
+After the verified file is saved, the app records the export time for reminders. If only that setting fails, the manual export screen reports the saved file and explains that the reminder could not be updated. The desktop automatic backup still counts as complete.
 
 The export file is the family's safety net, and in mode 1 the only backup.
 

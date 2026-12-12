@@ -110,8 +110,7 @@
 
   async function finishDiscard(): Promise<void> {
     confirmDiscard = false;
-    await editor.discard();
-    ondiscarded();
+    if (await editor.discard()) ondiscarded();
   }
 
   async function save(): Promise<void> {

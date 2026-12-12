@@ -145,7 +145,7 @@
     </div>
     <p class="meta">
       {#if overdue}<span class="overdue">{t('plan.overdue')}</span>{/if}
-      {#if row.deadline.kind !== 'none'}<span>{deadlineText(row.deadline)}</span>{/if}
+      {#if row.deadline.kind !== 'none'}<span>{deadlineText(row.deadline, clock.tz)}</span>{/if}
       {#if projectTitle}<span class="plan-chip">{projectTitle}</span>{/if}
       {#if row.addedBy}<span>{row.can.tick && !readOnly && !row.done
         ? t('plan.addedCanTick', { name: row.addedBy.name })

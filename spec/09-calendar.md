@@ -88,12 +88,14 @@ Field names follow iCalendar so ICS export loses nothing.
 
 - Reminders are local notifications (14). Each device schedules reminders for the events and deadlines its person can see, using the event's default offsets.
 - A child's device reminds the child; a guardian's device reminds the guardian. Personal reminder overrides are Later.
-- Deadline reminders (08): hard deadlines remind one day before and on the morning of the day (09:00 local, decided here); soft deadlines on the morning of the day only.
+- Deadline reminders (08): hard deadlines remind one day before and on the morning of the day (09:00 local, decided here); soft deadlines on the morning of the day only. A child's soft deadlines are visible to guardians without sending them reminders (08 §6).
 - Reminders are rescheduled after every sync that changes an event, and on app start. On Android the same plan, looked at 14 days ahead rather than 7, is handed to the native alarms (14 §4), so they can fire while the app is closed; the notification shows generic words only and the person finds the event in the calendar after unlock. The desktop app takes the same 14-day plan to its shell, which shows the reminders while the app is open and, with the owner's opt-in on, while it is closed (14 §5), as one notification for all of a profile's reminders due together. Locking or hiding the app does not cancel them; turning reminders off, withdrawing the notification permission or forgetting the profile does.
 
 ## 8. Views
 
 - **Month**, **week**, **day** and **agenda** (list) views. Phone default: agenda; desktop default: month (decided here).
+- Back from an event returns to the date and view it came from. The same return target follows creation, capture, editing and saving. A direct link with no calendar context returns to the default calendar. Unfinished events show their draft titles when available.
+- On phones the view choices wrap as needed, and wide week and month grids scroll independently of the controls. When there are no followed calendars, the community controls come after the day list.
 - Each family member has a colour (set in the family record, 01). Events draw in their participants' colours, or neutral when they have none.
 - Filters: by person (show/hide each member's events, deadlines and markers) and by item type (events, deadlines, log markers).
 - Event detail: all fields, the audience in plain words ("Guardians and Sam"), who created it and who last changed it.
@@ -244,6 +246,7 @@ Besides the family calendar, a guardian or solo adult makes named calendars ("Pa
   - Moving an event between calendars is an edit of the field.
   - An audience change keeps the field.
 - **Limits.** At most 32 named calendars per vault. An event goes only in a calendar of its own vault. When a guardian edits another guardian's event, the Calendar select lists the **event owner's** calendars.
+- Layer changes on the same device and profile are saved in tap order. If the current view contains events from a hidden calendar, a note by Export explains that those events will be included.
 - **Layers.** Shown or hidden is device-local per profile, with shown as the default. Hiding is a view only: reminders, export and the duplicate check (§12) still see the events.
 - **Row label.** The row carries the calendar's name, as community rows carry the community's name.
 - **Editor.**

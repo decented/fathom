@@ -224,8 +224,14 @@ export async function makeExport(host: SessionHost, deps: ExportDeps): Promise<E
 }
 
 /** Records that the profile has exported now (spec 05 §4 `last-export-at:<profile id>`, read by Today's reminder and the Backup screen). */
-export function noteExported(db: Pick<DeviceDb, 'putSetting'>, clock: Clock, profileId: string): Promise<void> {
-  return db.putSetting(lastExportKey(profileId), String(Math.max(0, Math.floor(clock.nowSeconds()))));
+export async function noteExported(db: Pick<DeviceDb, 'putSetting'>, clock: Clock, profileId: string): Promise<boolean> {
+  try {
+    await db.putSetting(lastExportKey(profileId), String(Math.max(0, Math.floor(clock.nowSeconds()))));
+    return true;
+  } catch {
+    // The verified file has already been committed. Only the local reminder may be out of date.
+    return false;
+  }
 }
 
 // ---- restore: progress on the row ------------------------------------------------------------------------------------------------------

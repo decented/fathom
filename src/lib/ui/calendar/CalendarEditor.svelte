@@ -24,7 +24,7 @@
   import { calendarOptions, chooseCalendar as chooseNamedCalendar } from './named';
   import { calendarDraftId, readCalendarDraft } from './draft';
   import { rememberSave } from './save-receipt';
-  import { calendarEventHref } from './navigation';
+  import { calendarBackTarget, calendarEventHref } from './navigation';
   import { copyNotShared, shareCapRefusal } from './share-caps';
   import { shareNameWarning } from './share-names';
   import { personNames } from '../person-names';
@@ -33,6 +33,7 @@
   import type { CaptureReview } from './capture/review';
 
   let { owner: ownerProp, eventId, capture, scope = 'series', recurrenceId }: { capture?: CaptureReview; owner?:string; eventId?:string; scope?:'series'|'occurrence'|'following'; recurrenceId?:string } = $props();
+  const back = $derived(calendarBackTarget(page.url.searchParams));
   const live = liveSnapshot();
   const viewer = $derived(shell.snap.profile?.person ?? '');
   const owner = $derived(ownerProp ?? viewer);
@@ -225,14 +226,14 @@
       if (capture?.saved) { try { await capture.saved(owner, scope === 'following' && previous ? nextId : id); } catch { /* a convenience: the event is saved */ } }
       if (alive && !s.closed) {
         const event = scope === 'following' && previous ? nextId : id;
-        if (!facts.length) { await goto(calendarEventHref(owner, event)); return; }
+        if (!facts.length) { await goto(calendarEventHref(owner, event), { state: { calendarFrom: back } }); return; }
         const token = newId(cryptoRng);
         const sameAudience = eventId ? tier === originalTier : !resumed;
         const children = owner === viewer && established.has(tier) && sameAudience
           ? readyCalendarAudiences(snap, owner).find(a => a.tierId === tier)?.children ?? [] : [];
         rememberSave(s, { token, owner, event, facts, children: [...children], recurrenceId: scope === 'occurrence' ? recurrenceId : undefined,
           guardians: snap.ledger.record.guardians.filter(g => g.pubkey !== viewer).map(g => g.pubkey) });
-        await goto(calendarEventHref(owner, event), { state: { calendarSave: token } });
+        await goto(calendarEventHref(owner, event), { state: { calendarSave: token, calendarFrom: back } });
       }
     } catch { if (alive) error = 'calendar.saveFailed'; }
     finally { busy = false; }
@@ -246,14 +247,14 @@
       if (!capture) await familyHost.discardCalendarDraft(session, draftId);
       completed = true;
       stopTracking();
-      if (alive) await goto('/calendar');
-    } catch { error = 'calendar.saveFailed'; }
+      if (alive) await goto(back ?? '/calendar');
+    } catch { error = 'drafts.discardFailed'; }
     finally { busy = false; }
   }
 </script>
 <svelte:head><title>{editing ? t('calendar.editEvent') : t('calendar.newEvent')}</title></svelte:head>
 <section class="calendar-editor">
-  <a href="/calendar">{t('calendar.back')}</a>
+  <a href={back ?? '/calendar'}>{t('calendar.back')}</a>
   <h1 tabindex="-1" use:focusOnMount>{editing ? t('calendar.editEvent') : t('calendar.newEvent')}</h1>
   {#if error}<p role="alert">{t(error)}</p>{/if}
   {#if createsOnlyManager}<p role="note">{t('calendar.audience.managerCreates')}</p>{/if}

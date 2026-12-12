@@ -17,7 +17,7 @@
   let saving = $state(false);
   let input = $state<HTMLInputElement>();
 
-  holdEditingWhile(() => title !== '');
+  holdEditingWhile(() => title !== '' || date !== '' || projectId !== '');
 
   const active = $derived(projects.filter((p) => p.status === 'active'));
 
@@ -25,13 +25,20 @@
     event.preventDefault();
     if (saving || title.trim() === '') return;
     saving = true;
-    const ok = await actions.addTodo(owner, { title, notes: '', projectId, deadline: deadlineFrom({ kind, date, time }) });
-    saving = false;
-    if (ok) {
-      title = '';
-      date = '';
-      projectId = '';
-      input?.focus();
+    const submitted = { owner, title, projectId, kind, date, time };
+    try {
+      const ok = await actions.addTodo(owner, { title, notes: '', projectId, deadline: deadlineFrom(submitted) });
+      // An offline write may take long enough for the person to have started the next task.
+      if (ok && owner === submitted.owner && title === submitted.title && projectId === submitted.projectId
+        && kind === submitted.kind && date === submitted.date && time === submitted.time) {
+        title = '';
+        date = '';
+        kind = 'hard';
+        projectId = '';
+        input?.focus();
+      }
+    } finally {
+      saving = false;
     }
   }
 </script>

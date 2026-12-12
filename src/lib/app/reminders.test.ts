@@ -137,3 +137,17 @@ describe('device-local reminder consent and opaque delivery state', () => {
     expect(await db.setting(notificationDeliveredKey('c'))).toBeNull();
   });
 });
+
+it('only reminds guardians of a child’s hard deadlines, while the child still gets both kinds (08 §6)', () => {
+  const s = scenario();
+  s.standardFamily();
+  const sam = s.fx.people.sam.pubkey, guardian = s.fx.people.mum.pubkey;
+  for (const [index, kind] of ['hard', 'soft'].entries()) {
+    s.fact('samPhone', 'sam', 'own', { type: 'todo', item: itemId(index + 1), op: 'create',
+      set: { title: kind, owner: sam, deadline: { kind, date: '2026-10-16' } } });
+  }
+  const snap = snapshotOf(s);
+  const titles = (viewer: string) => reminderPlan(snap, viewer, clock, enabled, undefined, { idKey }).items.map((item) => item.summary).sort();
+  expect(titles(guardian)).toEqual(['hard', 'hard']);
+  expect(titles(sam)).toEqual(['hard', 'hard', 'soft']);
+});

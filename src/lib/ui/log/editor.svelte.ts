@@ -631,9 +631,19 @@ export class EntryEditor {
   }
 
   /** Throws the entry away, and its draft. */
-  async discard(): Promise<void> {
-    this.rec?.cancel();
-    await this.session.drafts.remove(this.id);
+  async discard(): Promise<boolean> {
+    if (this.saving || this.ticking || this.disposed) return false;
+    this.saving = true;
+    try {
+      this.rec?.cancel();
+      await this.session.drafts.remove(this.id, { explicit: true });
+      return true;
+    } catch {
+      this.error = t('drafts.discardFailed');
+      return false;
+    } finally {
+      this.saving = false;
+    }
   }
 }
 

@@ -3,6 +3,7 @@ declare global {
   namespace App {
     interface PageState {
       calendarSave?: string;
+      calendarFrom?: string | null;
       calendarShare?: string;
       /** A community event to copy into the family calendar (spec 09 §13): the follow and the event's key (a hash of its address). With `owner` and `item`, the family event copied from it, to review a change. No event text. */
       communityCopy?: { follow: string; event: string; owner?: string; item?: string };

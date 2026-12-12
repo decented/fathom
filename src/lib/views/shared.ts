@@ -1,3 +1,4 @@
+import { deadlineIn } from './time';
 import { compareFacts, type FactType, itemKey, type LedgerFact, type ModelItem, type Snapshot } from '../core';
 
 // Shared plumbing for the views: a per-snapshot index of the live items, and small defensive field readers.
@@ -140,6 +141,8 @@ export function deadlineOf(x: unknown): Deadline {
 }
 
 /** Sort key for nearest-deadline-first: date, then time (no time means the end of the day, spec 08 §1); no deadline sorts last. */
-export function deadlineKey(d: Deadline): string {
-  return d.kind === 'none' ? '9999-99-99' : `${d.date} ${d.time ?? '24:00'}`;
+export function deadlineKey(d: Deadline, tz: string): string {
+  if (d.kind === 'none') return '9999-99-99';
+  const local = deadlineIn(d, tz);
+  return `${local.date} ${local.time ?? '24:00'}`;
 }

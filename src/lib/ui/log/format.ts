@@ -4,8 +4,9 @@ import { getLocale } from '../../paraglide/runtime.js';
 // formatted in UTC and no time zone shifts it.
 
 function dateOf(date: string): Date | null {
-  const [y, m, d] = date.split('-').map(Number);
-  return y && m && d ? new Date(Date.UTC(y, m - 1, d)) : null;
+  // Date.UTC treats years 1 to 99 as 1901 to 1999. Parse the ISO date without remapping its year.
+  const value = new Date(`${date}T00:00:00Z`);
+  return Number.isFinite(value.getTime()) && value.toISOString().slice(0, 10) === date ? value : null;
 }
 
 /** "Tuesday 14 October 2026". Falls back to the text itself when it is not a date. */

@@ -1,3 +1,6 @@
+import { instantToWall, wallToInstant } from '../core/calendar/wall-time';
+import type { Deadline } from './shared';
+
 // Pure calendar helpers for the views. "Now" and the time zone are always parameters (M2 plan decision 1, spec 14 §2):
 // nothing here reads the clock or the default zone.
 
@@ -27,16 +30,26 @@ export function localParts(sec: number, tz: string, fallbackTz = 'UTC'): { date:
   const f = formatterFor(tz) ?? formatterFor(fallbackTz) ?? formatterFor('UTC')!;
   const get: Record<string, string> = {};
   for (const p of f.formatToParts(new Date(sec * 1000))) get[p.type] = p.value;
-  return { date: `${get.year}-${get.month}-${get.day}`, time: `${get.hour}:${get.minute}` };
+  return { date: `${get.year!.padStart(4, '0')}-${get.month}-${get.day}`, time: `${get.hour}:${get.minute}` };
 }
 
 /** The wall date of an instant in `tz`. */
 export const dateIn = (sec: number, tz: string): string => localParts(sec, tz).date;
 
+/** Timed deadlines use the viewer's calendar day for grouping and labels. Keep the stored values for editing,
+ * date-only deadlines and times the local zone database cannot resolve. */
+export function deadlineIn(deadline: Exclude<Deadline, { kind: 'none' }>, tz: string): { date: string; time?: string } {
+  if (!deadline.tz || !deadline.time || deadline.tz === tz) return deadline;
+  try {
+    const instant = wallToInstant({ date: deadline.date, time: deadline.time, tz: deadline.tz });
+    if (instant !== null) return instantToWall(instant, tz);
+  } catch { /* An unavailable zone must not prevent Plan from opening. */ }
+  return deadline;
+}
+
 /** Days since 1970-01-01 of a `YYYY-MM-DD` date (UTC arithmetic on a plain calendar date; no zone involved). */
 export function dayNumber(date: string): number {
-  const [y, m, d] = date.split('-').map(Number);
-  return Math.floor(Date.UTC(y!, m! - 1, d!) / 86_400_000);
+  return Math.floor(Date.parse(`${date}T00:00:00Z`) / 86_400_000);
 }
 
 /**

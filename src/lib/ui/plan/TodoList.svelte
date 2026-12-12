@@ -34,7 +34,7 @@
 <section aria-labelledby="todos-h" class="todos">
   <h2 id="todos-h">{t('plan.todos')}</h2>
 
-  {#if canAdd && !readOnly}<QuickAdd {owner} {actions} {projects} />{/if}
+  {#if canAdd && !readOnly}{#key owner}<QuickAdd {owner} {actions} {projects} />{/key}{/if}
   {#if actions.error && actions.itemEdits === 0}<p class="plan-error" role="alert">{actions.error}</p>{/if}
 
   {#if open === 0 && list.done.length === 0}

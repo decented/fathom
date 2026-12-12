@@ -2,7 +2,7 @@ import { HEX32, HEX64 } from '../../core/bytes';
 import { captureEpochConfig } from '../../core/sync/epoch-fanout-metadata';
 import { dbName } from '../../core/store/store';
 import type { ProfileRow } from '../../app/profiles';
-import { exportSettingKeys, removedWithProfileKeys } from '../../app/device-db';
+import { removedWithProfileKeys } from '../../app/device-db';
 import { checkDeviceSetupRemovalShell, type DeviceSetupRemovalShellView, type DeviceSetupRemovalShell, type DeviceSetupAbsentRemovalShell } from '../idb/device-setup-removal-store';
 import { checkNativeDeviceSetupZeroKeys, type DeviceSetupNativeZeroKeyView } from './device-setup-native-zero-key-proof';
 import { DEVICE_DB_NAME } from './device-db';
@@ -12,9 +12,8 @@ export class DeviceSetupRemovalRetireHeld extends Error {
   constructor(readonly reason: 'absent' | 'unsupported-schema' | 'invalid-context' | 'mismatch' | 'alias' | 'scope-too-large' | 'retired' | 'unsupported-wrapping') { super('Device setup registry retirement: ' + reason); }
 }
 function held(reason: DeviceSetupRemovalRetireHeld['reason']): never { throw new DeviceSetupRemovalRetireHeld(reason); }
-/** The per-profile settings the retire erases: every one `removeProfile` deletes (`removedWithProfileKeys`, so a key added there is covered here too), and the export settings this
- * never-used profile's removal also clears. */
-export const retiredSettingKeys: ReadonlyArray<(profileId: string) => string> = [...new Set([...removedWithProfileKeys, ...exportSettingKeys])];
+/** Registry retirement and ordinary profile removal clear the same settings, including export reminders. */
+export const retiredSettingKeys = removedWithProfileKeys;
 const fields = ['id', 'person', 'device', 'role', 'name', 'colour', 'lock', 'lockRequired', 'setup', 'cursor', 'published', 'createdAt', 'deviceSetup'] as const;
 const definitions: [string, string | string[] | null, boolean, [string, string | string[]][]][] = [
   ['profiles', 'id', false, []], ['settings', null, false, []], ['exchange', 'seq', true, [['kindId', ['kind', 'id']]]],

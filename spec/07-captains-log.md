@@ -86,14 +86,15 @@ Sizes are in binary megabytes (1 MB = 1,048,576 bytes), and the limits apply to 
 ## 7. Drafts
 
 - An entry in progress is saved as a local draft every few seconds and when the app is backgrounded (decided here: drafts are device-local, encrypted at rest like everything else, and never synced).
-- On next opening the log, an unfinished draft offers **Resume** or **Discard**. Nothing resumes automatically.
+- On next opening the log, an unfinished draft offers **Resume** or **Discard**. Nothing resumes automatically. Discard from the list asks for confirmation with Cancel focused. A failed list read or discard is reported on the page.
+- The list waits for queued draft writes. A read that finishes after lock returns no draft data and cannot delete valid drafts just because the key was cleared. Replacing an editor cancels its pending timer. Erasure also checks edits still waiting for their first write.
 - **Format** (decided here): AES-256-GCM under the profile's `drafts` key, with a fresh 12-byte nonce on every write. The text row's AAD is the draft id, which is the entry's id. Each media blob is its own row `<draft id>.<sha256>`, whose AAD is that row id. So a text edit never re-seals a video, and no row opens under another id.
 - **When drafts are written:** 3 seconds after the last change, when the page is hidden, and when the session closes or locks. Only the profile's writer tab writes drafts. A read-only tab neither writes nor offers Resume.
 - **When drafts go:** a draft is deleted when its entry or a blob it cites is erased. This happens while the app runs and again when the profile opens, checked against the deletion barrier, so erasures made at open or lost to a crash still remove the draft. An edit draft compares against the stored entry, never against itself. An edit draft also records the values its form opened with (decided 2026-11-10, review round; as built after an independent review in November 2026), so a resumed edit writes only what the person changed (§6); a draft saved before this takes the stored entry at resume as its opening values.
 
 ## 8. The log screen
 
-- One stream, newest first, grouped by date.
+- One stream, newest first, grouped by date. Today and Yesterday follow the local clock while the list stays open.
 - Each entry shows date, title (or the first line), media thumbnails, project chips and, for guardians, a "worth a look" marker when an `entry.concern` fact exists for it (12 §6). The concern is not part of the entry: it lives in the child's guardians-only tier.
 - Search over the decrypted local copy (05): text, turns, titles, transcripts.
 - Filters: by project, by mode, by "has media".

@@ -97,3 +97,15 @@ test('the Done step of a plain entry ticks an open to-do and keeps the existing 
   await nav(page, '/plan');
   await expect(page.getByRole('checkbox', { name: 'Pack goggles' })).not.toBeChecked();
 });
+
+test('quick add starts a fresh deadline after a soft deadline is saved', async ({ page }) => {
+  await firstRun(page, { name: 'Rowan' });
+  await nav(page, '/plan');
+  await page.locator('#quick-title').fill('Read a book');
+  await page.locator('#quick-date').fill('2026-12-22');
+  await page.locator('#quick-kind').selectOption('soft');
+  await page.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(page.locator('#quick-title')).toHaveValue('');
+  await page.locator('#quick-date').fill('2026-12-23');
+  await expect(page.locator('#quick-kind')).toHaveValue('hard');
+});

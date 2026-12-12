@@ -27,8 +27,8 @@
   const clock = $derived(ticking.value);
 
   const list = $derived(live.value ? todos(live.value, viewing, clock, viewer, shell.weekStart) : null);
-  const rows = $derived(live.value ? projects(live.value, viewing, viewer) : []);
-  const shared = $derived(live.value && own ? sharedWithYou(live.value, viewer) : []);
+  const rows = $derived(live.value ? projects(live.value, viewing, viewer, clock.tz) : []);
+  const shared = $derived(live.value && own ? sharedWithYou(live.value, viewer, clock.tz) : []);
   const nameOf = (owner: string): string | null => shell.snap.people.find((m) => m.pubkey === owner)?.name ?? null;
 </script>
 

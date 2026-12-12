@@ -164,7 +164,8 @@ for (const scheme of ['light', 'dark'] as const) {
       await expect(page.getByText('Cancelled', { exact: true })).toBeVisible();
       await expectNoSeriousViolations(page, `Event, cancelled (${scheme})`);
       await page.getByRole('link', { name: 'Edit event', exact: true }).click();
-      await expect(page).toHaveURL(/\/edit$/);
+      await expect(page).toHaveURL((url) => url.pathname.endsWith('/edit')
+        && url.searchParams.get('from') === '/calendar?view=agenda&date=2026-10-20');
       await expect(page.locator('#event-summary')).toHaveValue('Dental check-up');
       await expectNoSeriousViolations(page, `Edit event (${scheme})`);
 

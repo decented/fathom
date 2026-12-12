@@ -35,8 +35,12 @@ export function shiftCalendarDate(date: string, view: CalendarMode, direction: -
   } catch { return null; }
 }
 
-export const calendarEventHref = (owner: string, id: string, recurrenceId?: string): string =>
-  `/calendar/event/${encodeURIComponent(owner)}/${encodeURIComponent(id)}${recurrenceId ? `?occurrence=${encodeURIComponent(recurrenceId)}` : ''}`;
+export function calendarEventHref(owner: string, id: string, recurrenceId?: string, back?: string | null): string {
+  const query = new URLSearchParams();
+  if (back) query.set('from', back);
+  if (recurrenceId) query.set('occurrence', recurrenceId);
+  return `/calendar/event/${encodeURIComponent(owner)}/${encodeURIComponent(id)}${query.size ? `?${query}` : ''}`;
+}
 
 /** A calendar deadline opens the project or to-do itself (spec 09, 08); `back` is the calendar page it was drawn on, so Back returns there. */
 export function deadlineHref(row: { itemType: 'project' | 'todo'; owner: string; id: string }, back?: string): string {
@@ -58,10 +62,10 @@ export function deadlineLink(snap: Snapshot, viewer: string, row: { itemType: 'p
 
 const CALENDAR_BACK = /^\/calendar\?view=(?:month|week|day|agenda)&date=\d{4}-\d{2}-\d{2}$/;
 
-/** The calendar page a plan item was opened from (`from`), only if it is exactly a page `calendarHref` makes; anything else is ignored. */
-export function calendarBackTarget(params: URLSearchParams): string | null {
-  const from = params.get('from');
-  return from !== null && CALENDAR_BACK.test(from) ? from : null;
+/** Only a page made by calendarHref. Saved event details keep this in history state so the event URL stays shareable. */
+export function calendarBackTarget(params: URLSearchParams, saved?: string | null): string | null {
+  const from = params.get('from') ?? saved;
+  return typeof from === 'string' && CALENDAR_BACK.test(from) && isCalendarDate(from.slice(-10)) ? from : null;
 }
 
 /** The `owner` and `from` of an open plan item, to carry to its edit form and back, so Cancel and Save return to the same item and calendar page. */

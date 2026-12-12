@@ -1,4 +1,4 @@
-import { calendarBackTarget, carryPlanQuery } from '../calendar/navigation';
+import { calendarBackTarget, calendarEventHref, carryPlanQuery } from '../calendar/navigation';
 import { isBareRoute } from './nav';
 
 // Hardware Back on Android (docs/android-trial.md, "Hardware Back"). The page decides where Back goes; the phone only follows. The answer is the in-app PARENT of the screen
@@ -8,6 +8,7 @@ import { isBareRoute } from './nav';
  * (a profile that is locked, or in the picker, or still finishing first run, is not). */
 export interface BackShell {
   covered: boolean;
+  calendarFrom?: string | null | undefined;
   session: boolean;
 }
 
@@ -45,9 +46,9 @@ export function backTarget(url: URL, shell: BackShell): string | null {
       // The editor of an event goes back to the event (the occurrence it was opened on), not to the list.
       if (a === 'event' && b !== undefined && c !== undefined && depth === 5 && path.endsWith('/edit')) {
         const occurrence = q.get('occurrence');
-        return withQuery(`/calendar/event/${b}/${c}`, occurrence !== null ? `occurrence=${encodeURIComponent(occurrence)}` : '');
+        return calendarEventHref(b, c, occurrence ?? undefined, calendarBackTarget(q));
       }
-      return '/calendar';
+      return calendarBackTarget(q, shell.calendarFrom) ?? '/calendar';
     case 'log':
       if (depth === 1) return '/';
       return depth === 3 && b === 'edit' && a !== undefined ? withQuery(`/log/${a}`, ownerOf(q)) : '/log';

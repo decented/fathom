@@ -89,8 +89,10 @@ export function reminderPlan(snap: Snapshot, viewer: string, clock: Clock, prefe
       add(['event', row.owner, row.id, row.recurrenceId, offset], instant / 1000, { kind: 'event', owner: row.owner, itemId: row.id, recurrenceId: row.recurrenceId, summary: row.summary, href: `/calendar/event/${row.owner}/${row.id}?occurrence=${row.recurrenceId}` });
     }
   }
+  // Spec 08 §6: a child's soft deadlines stay on the guardian's calendar without alerting them.
+  const children = new Set(snap.ledger.record.children.map((child) => child.pubkey));
   for (const row of view.deadlines) {
-    if (row.completed) continue;
+    if (row.completed || (row.hardness === 'soft' && row.owner !== viewer && children.has(row.owner))) continue;
     for (const days of row.hardness === 'hard' ? [1, 0] : [0]) {
       const date = addDays(row.date, -days);
       const instant = wallToInstant({ date, time: '09:00', tz: clock.tz });

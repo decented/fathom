@@ -94,8 +94,8 @@ export interface Drafts {
   touch(id: string): void;
   /** Writes the tracked editor now (all of them without an id). */
   flush(id?: string): Promise<void>;
-  /** Deletes the draft and its media rows. Harmless when there is none. */
-  remove(id: string): Promise<void>;
+  /** Deletes the draft and its media rows. Explicit discards also reject on failure so the screen can offer a retry. */
+  remove(id: string, options?: { explicit: boolean }): Promise<void>;
   /**
    * After an erasure, and on open against the deletion barrier (spec 07 §7, 05 §7): removes the drafts of edits whose entry is gone, or that cite
    * an erased blob. `erased.blobs` are blob hashes; `erased.events` are event ids, a separate key space that no draft names. It makes no key.
@@ -175,26 +175,26 @@ export function createDrafts(deps: DraftsDeps): Drafts {
       return true;
     }
     have?.fill(0);
-    if (!mint) return false;
+    if (closed || !mint) return false;
     // Spec 05 §4 one writer: only the writer tab mints the key, so two tabs can never make two.
     if (!deps.writable()) return false;
     const fresh = rng.bytes(32);
-    await keyStore.put(DRAFTS_KEY_NAME, fresh);
-    if (have !== null) {
-      // A stored value of the wrong size is unusable, and so is everything sealed under it.
-      for (const r of await store.drafts()) await store.deleteDraft(r.id);
-    }
-    if (closed) {
-      fresh.fill(0);
-      return false;
-    }
-    if (key !== null) {
-      // A concurrent load read the key just stored (the same bytes): keep it and zero this one.
-      fresh.fill(0);
+    try {
+      await keyStore.put(DRAFTS_KEY_NAME, fresh);
+      if (!closed && have !== null) {
+        // A stored value of the wrong size is unusable, and so is everything sealed under it.
+        for (const r of await store.drafts()) {
+          if (closed || !deps.writable()) return false;
+          await store.deleteDraft(r.id);
+        }
+      }
+      if (closed) return false;
+      // A concurrent load may already have read the key just stored.
+      key ??= fresh;
       return true;
+    } finally {
+      if (key !== fresh) fresh.fill(0);
     }
-    key = fresh;
-    return true;
   }
 
   // Memoised (review L4): two first opens (the list and a new editor) share one load, so they can never make two keys in this tab; across
@@ -217,6 +217,7 @@ export function createDrafts(deps: DraftsDeps): Drafts {
 
   // ---- tracked editors ---------------------------------------------------------------------------------------------------
   interface Tracked {
+    discarding?: boolean;
     body: () => DraftBody | null;
     cancel: (() => void) | null;
     /** The last main-row JSON planned for writing, so an unchanged editor writes nothing. A failed write forgets it. */
@@ -284,6 +285,7 @@ export function createDrafts(deps: DraftsDeps): Drafts {
   function run(id: string, t: Tracked): Promise<void> {
     t.cancel?.();
     t.cancel = null;
+    if (t.discarding) return tails.get(id) ?? Promise.resolve();
     const step = plan(id, t);
     if (step === null) return tails.get(id) ?? Promise.resolve();
     // A write that failed means the store may not hold what the bookkeeping says: the next one writes everything again.
@@ -299,13 +301,15 @@ export function createDrafts(deps: DraftsDeps): Drafts {
   }
 
   // ---- reading -----------------------------------------------------------------------------------------------------------
-  async function readFile(row: DraftRow): Promise<DraftFile | null> {
+  function readFile(row: DraftRow): DraftFile | null {
     const plain = unseal(row);
     if (plain === null) return null;
     try {
       return parseFile(fromUtf8(plain));
     } catch {
       return null;
+    } finally {
+      plain.fill(0);
     }
   }
 
@@ -314,25 +318,34 @@ export function createDrafts(deps: DraftsDeps): Drafts {
 
     async list() {
       if (!(await open())) return [];
+      // Navigation can start a list while the previous editor's final flush is queued.
+      await Promise.all(tails.values());
+      if (closed) return [];
       const out: DraftSummary[] = [];
       for (const row of await store.drafts()) {
+        // Locking clears the key. A failed decrypt after that is not evidence of corruption.
+        if (closed) return [];
         if (!isMainId(row.id)) continue;
-        const file = await readFile(row);
+        const file = readFile(row);
         if (file === null) {
-          if (deps.writable()) await removeRows(row.id).catch(report);
+          if (deps.writable() && !tracked.has(row.id) && !tails.has(row.id)) {
+            await enqueue(row.id, () => removeRows(row.id));
+          }
           continue;
         }
         out.push({ id: row.id, kind: file.kind, owner: file.owner, updatedAt: row.updatedAt, fields: file.fields });
       }
-      return out.sort((a, b) => b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : 1));
+      return closed ? [] : out.sort((a, b) => b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : 1));
     },
 
     async read(id) {
       if (!isMainId(id) || !(await open())) return null;
+      await tails.get(id);
+      if (closed) return null;
       const rows = new Map((await store.drafts()).map((r) => [r.id, r] as const));
       const main = rows.get(id);
       if (main === undefined) return null;
-      const file = await readFile(main);
+      const file = readFile(main);
       if (file === null) return null;
       let lost = 0;
       const media: DraftMedia[] = [];
@@ -364,6 +377,7 @@ export function createDrafts(deps: DraftsDeps): Drafts {
         t.last = '';
         t.written = new Set(opts.resumed.hashes);
       }
+      tracked.get(id)?.cancel?.();
       tracked.set(id, t);
       return () => {
         if (tracked.get(id) !== t) return;
@@ -384,7 +398,7 @@ export function createDrafts(deps: DraftsDeps): Drafts {
       t.cancel?.();
       t.cancel = timers.schedule(DRAFT_DEBOUNCE_MS, () => {
         t.cancel = null;
-        void run(id, t);
+        if (tracked.get(id) === t) void run(id, t);
       });
     },
 
@@ -393,46 +407,69 @@ export function createDrafts(deps: DraftsDeps): Drafts {
       await Promise.all(ids.map((i) => run(i, tracked.get(i)!)));
     },
 
-    async remove(id) {
+    async remove(id, options) {
       // Review L2 (M2 final): a save that committed just before the session closed still removes its draft. While the session is closing the store is open until `close` has
       // waited for everything, this removal included, so no "new" draft is left for an entry that exists (a second `create` of its item would be refused).
+      if (options?.explicit && (closed || !deps.writable())) throw new Error('drafts: discard unavailable');
       if (finished) return;
       const t = tracked.get(id);
       if (t !== undefined) {
         // A pending write must not bring the draft back.
         t.cancel?.();
         t.cancel = null;
-        tracked.delete(id);
+        // Keep the editor attached until a deliberate discard succeeds, so a failed one can resume autosaving.
+        if (options?.explicit) t.discarding = true;
+        else tracked.delete(id);
       }
       if (!isMainId(id)) return;
       // Review L3: deletion is queued behind the id's own writes (also the final one an untracking started) and is finished even if the
       // session closes meanwhile: `close` waits for it, and the store is still open then.
+      // A deliberate discard needs a visible failure. A save that already committed must still report success.
+      let failed = false;
       await enqueue(id, async () => {
-        if (!deps.writable()) return;
+        if (!deps.writable()) { failed = true; return; }
         await removeRows(id);
-      });
+      }, () => { failed = true; });
+      if (options?.explicit && t && tracked.get(id) === t) {
+        if (failed) {
+          t.discarding = false;
+          // Deletion may have been partial. Rebuild every row on the next flush.
+          t.last = '';
+          t.written.clear();
+        } else tracked.delete(id);
+      }
+      if (failed && options?.explicit) throw new Error('drafts: discard failed');
     },
 
     async erased(erased, itemLive) {
-      if (closed || !deps.writable() || !(await loadKey(false))) return;
+      if (closed || !deps.writable()) return;
       const gone = new Set(erased.blobs);
+      const obsolete = (id: string, file: DraftBody | DraftFile): boolean => {
+        if (file.media.some((m) => m.cites.some((hash) => gone.has(hash)))) return true;
+        if (file.kind === 'edit') return !itemLive(file.owner, id, 'entry');
+        // A malformed calendar target is retained for explicit review/discard.
+        return file.kind === 'calendar-edit' && typeof file.fields.item === 'string' && HEX32.test(file.fields.item)
+          && !itemLive(file.owner, file.fields.item, 'cal.event');
+      };
+      const drop = (id: string): Promise<void> => {
+        tracked.get(id)?.cancel?.();
+        tracked.delete(id);
+        return enqueue(id, () => removeRows(id));
+      };
+      // A newly edited item may have no row yet. Cancel its debounce before close can seal it.
+      for (const [id, editor] of tracked) {
+        const body = editor.body();
+        if (body && obsolete(id, body)) void drop(id);
+      }
       const p = (async () => {
+        if (!(await loadKey(false))) return;
+        await Promise.all(tails.values());
+        if (closed || !deps.writable()) return;
         for (const row of await store.drafts()) {
+          if (closed || !deps.writable()) return;
           if (!isMainId(row.id)) continue;
-          const file = await readFile(row);
-          if (file === null || (file.kind !== 'edit' && file.kind !== 'calendar-edit')) continue;
-          // A decryptable but malformed calendar target is retained for explicit review/discard.
-          if (file.kind === 'calendar-edit' && (typeof file.fields.item !== 'string' || !HEX32.test(file.fields.item))) continue;
-          // Spec 05 §7: a draft for an item that has been erased, or that cites an erased blob, goes with it.
-          if (!itemLive(file.owner, file.kind === 'calendar-edit' ? file.fields.item as string : row.id, file.kind === 'calendar-edit' ? 'cal.event' : 'entry') || file.media.some((m) => m.cites.some((h) => gone.has(h)))) {
-            const t = tracked.get(row.id);
-            if (t !== undefined) {
-              t.cancel?.();
-              t.cancel = null;
-              tracked.delete(row.id);
-            }
-            await enqueue(row.id, () => removeRows(row.id));
-          }
+          const file = readFile(row);
+          if (file && obsolete(row.id, file)) await drop(row.id);
         }
       })();
       const q = p.catch(report);

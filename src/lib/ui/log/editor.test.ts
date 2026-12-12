@@ -28,6 +28,24 @@ const resumed = (text: string): EditorInit => ({ kind: 'edit', id: ID, owner: PE
 
 const textsOf = async (s: ReturnType<typeof setup>): Promise<string[]> => (await s.drafts.list()).map((d) => String(d.fields.text));
 
+it('keeps editing and saving drafts after a failed discard, and lets the person retry', async () => {
+  const s = setup();
+  await s.drafts.open();
+  const e = new EntryEditor(s.session, resumed('still here'), PERSON);
+  await e.start();
+  await s.drafts.flush();
+  vi.spyOn(s.store, 'deleteDraft').mockRejectedValueOnce(new Error('unavailable'));
+  expect(await e.discard()).toBe(false);
+  expect(e.error).toBeTruthy();
+  e.text = 'kept writing';
+  e.changed();
+  await s.clock.advance(DRAFT_DEBOUNCE_MS);
+  expect(await textsOf(s)).toEqual(['kept writing']);
+  expect(await e.discard()).toBe(true);
+  e.dispose();
+  expect(await textsOf(s)).toEqual([]);
+});
+
 describe('a resumed edit draft is judged against the stored entry (review M3)', () => {
   it('keeps the draft when the changes made since resuming are undone, but the text still differs from the entry', async () => {
     const s = setup();

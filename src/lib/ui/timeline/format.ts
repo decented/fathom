@@ -4,7 +4,9 @@ import { getLocale } from '../../paraglide/runtime.js';
 // so they are formatted in UTC and no time zone shifts them.
 
 function utc(year: number, month: number, day: number): Date {
-  return new Date(Date.UTC(year, month - 1, day));
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  return date;
 }
 
 /** "October 2026" from `YYYY-MM`; the text itself when it is not a month. */

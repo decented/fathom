@@ -246,3 +246,16 @@ describe('runBackup (spec 05 §9, 14 §5)', () => {
     await s.close();
   });
 });
+
+it('keeps a verified automatic backup successful when only the reminder setting fails', async () => {
+  const w = familyWorld();
+  const { s } = await opened(w);
+  const f = fakeShell();
+  const db = { putSetting: async () => { throw new Error('settings unavailable'); } };
+  try {
+    expect(await s.withHost((host) => runBackup(host, deps(w, f.shell, { db })))).toBe('done');
+    expect(f.log).toEqual(['begin', 'commit']);
+    expect(f.files).toHaveLength(1);
+    expect(f.notes).toEqual([]);
+  } finally { await s.close(); }
+});
