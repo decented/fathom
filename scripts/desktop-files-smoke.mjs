@@ -11,7 +11,9 @@
 // only ends itself. A real dialog can't be answered from here: see docs/m5-desktop-files.md for that run.
 // Environment: FATHOM_PROBE_PORT (default 28438), FATHOM_SMOKE_DIR (default the system temporary directory).
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +28,19 @@ const probes = join(root, 'src-tauri/probes');
 const dialog = join(work, 'dialog-answer');
 const answer = (path) => writeFileSync(dialog, path);
 answer('');
+
+// kill() only sends a signal. Wait for the process to exit before removing its data and graphics cache.
+async function stopChild(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, 'exit');
+  const force = setTimeout(() => child.kill('SIGKILL'), 10_000);
+  try {
+    child.kill('SIGTERM');
+    await exited;
+  } finally {
+    clearTimeout(force);
+  }
+}
 
 let runs = 0;
 class App {
@@ -66,7 +81,7 @@ class App {
   }
   async stop() {
     await fetch(`http://127.0.0.1:${port}/__quit`, { method: 'POST', headers: this.headers }).catch(() => {});
-    await this.poll(async () => this.exited, 'the app to quit', 10_000).catch(() => this.child.kill('SIGKILL'));
+    await this.poll(async () => this.exited, 'the app to quit', 10_000).catch(() => stopChild(this.child));
   }
 }
 
@@ -501,7 +516,8 @@ try {
   mkdirSync(xdg);
   const lone = (p) => {
     const { FATHOM_SPIKE_DATA: _gone, ...env } = process.env;
-    return spawn(binary, [], { env: { ...env, HOME: xdg, XDG_DATA_HOME: join(xdg, 'data'), XDG_CACHE_HOME: join(xdg, 'cache'), XDG_CONFIG_HOME: join(xdg, 'config'), FATHOM_SPIKE_NO_OPEN: '1', FATHOM_PROBE_PORT: String(p), FATHOM_VAULT_KEYCHAIN: 'off' }, stdio: 'ignore' });
+    // The WebKit helpers may outlive the shell and recreate xdg/cache/mesa_shader_cache during cleanup.
+    return spawn(binary, [], { env: { ...env, MESA_SHADER_CACHE_DISABLE: 'true', HOME: xdg, XDG_DATA_HOME: join(xdg, 'data'), XDG_CACHE_HOME: join(xdg, 'cache'), XDG_CONFIG_HOME: join(xdg, 'config'), FATHOM_SPIKE_NO_OPEN: '1', FATHOM_PROBE_PORT: String(p), FATHOM_VAULT_KEYCHAIN: 'off' }, stdio: 'ignore' });
   };
   const firstApp = lone(port + 1);
   let firstEnded = false;
@@ -510,12 +526,13 @@ try {
   const secondApp = lone(port + 2);
   const ended = await new Promise((done) => { const t = setTimeout(() => done(false), 20_000); secondApp.on('exit', () => { clearTimeout(t); done(true); }); });
   check('a second start of the app ends itself, and the first goes on', ended && !firstEnded, `second ended ${ended}, first ended ${firstEnded}`);
-  if (!ended) secondApp.kill('SIGKILL');
-  firstApp.kill('SIGTERM');
+  if (!ended) await stopChild(secondApp);
+  await stopChild(firstApp);
 } catch (error) {
   check('smoke run', false, String(error && error.stack || error));
   if (app) { console.log(app.log.join('').slice(-4000)); await app.stop().catch(() => {}); }
 } finally {
-  if (!keep) rmSync(work, { recursive: true, force: true }); else console.log(`kept ${work}`);
+  // WebKit helpers may finish a cache write just after the shell exits. A persistent failure still fails the run.
+  if (!keep) await rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }); else console.log(`kept ${work}`);
 }
 process.exit(results.every((r) => r.ok) ? 0 : 1);

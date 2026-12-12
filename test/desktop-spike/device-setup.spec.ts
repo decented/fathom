@@ -246,7 +246,7 @@ test('8. a refused camera is told, and Try again asks again', async ({ browser }
   } finally { evidenceOf(rig, evidence); await rig.close(); }
 });
 
-test('8b. after a refused camera, Back and the steps again go through (the way on that 8 shows Try again does not give)', async ({ browser }) => {
+test('8b. after a camera refusal, Back lets the person retry setup from Welcome', async ({ browser }) => {
   const rig = await Rig.make('case8b', browser);
   const evidence: Record<string, unknown> = {};
   try {
@@ -257,7 +257,7 @@ test('8b. after a refused camera, Back and the steps again go through (the way o
     await shell.run(`window.__cam.code = ${JSON.stringify(code.toString('base64'))}; window.__cam.refuse = 1;
       await desk.click('a', /Set up Fathom/); await desk.click('a', /^\\s*Set up this device\\s*$/); await desk.click('button', /Scan the other device’s code/);
       await desk.until(() => /wasn't allowed to use the camera/.test(desk.text()), 'the refusal sentence', 60000); return true;`);
-    await shell.run(`await desk.click('a', /^\\s*Back\\s*$/).catch(async () => { await desk.click('button', /^\\s*Back\\s*$/); });
+    await shell.run(`await desk.click('button', /^\\s*Back\\s*$/);
       await desk.click('a', /^\\s*Set up this device\\s*$/); await desk.click('button', /Scan the other device’s code/); return true;`);
     await rig.signer.authorize(await shellSignInUri(shell));
     const words = await shell.run<string>(`const w = await desk.until(() => document.querySelector('${WORDS}'), 'the check words', 150000); return w.textContent.trim();`, 180_000);
