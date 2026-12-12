@@ -642,6 +642,21 @@
       }
     }
   ],
+  "entry.pageTitle": [
+    {
+      "declarations": [
+        "input style"
+      ],
+      "selectors": [
+        "style"
+      ],
+      "match": {
+        "style=captain": "Log entry",
+        "style=journal": "Entry",
+        "style=worklog": "Note"
+      }
+    }
+  ],
   "entry.edit": [
     {
       "declarations": [
@@ -3798,6 +3813,7 @@
   "calendar.people": "People",
   "calendar.allPeople": "Everyone",
   "calendar.items": "Show",
+  "calendar.eventPage": "Calendar event",
   "calendar.events": "Events",
   "calendar.deadlines": "Deadlines",
   "calendar.allDay": "All day",
@@ -4389,6 +4405,7 @@
   "community.private.gone": "{title} no longer lists this event.",
   "community.private.noKey": "Paste this calendar's code again to keep reading it.",
   "community.private.where": "Fathom contacts the relays a shared calendar's code names, while that calendar is shown or it is shared with children.",
+  "community.event.pageTitle": "Community event",
   "community.event.private": "Shared event from {community}",
   "community.event.repeats": "This event repeats.",
   "community.share.open": "Share with children…",
@@ -4476,6 +4493,7 @@
       }
     }
   ],
+  "portfolio.pageTitle": "Portfolio",
   "portfolio.newTitle": "Make a portfolio",
   "portfolio.editTitle": "Edit portfolio",
   "portfolio.forPerson": "for {name}",
@@ -4711,6 +4729,7 @@
   "calendar.share.edit": "Edit",
   "calendar.share.namesInCalendar": "The calendar's name names {names}.",
   "calendar.share.namesInEvent": "{title} names {names}.",
+  "calendar.share.pageTitle": "Share a calendar",
   "calendar.share.title": "Share {name}",
   "calendar.share.back": "Back to Calendars",
   "calendar.share.pickIntro": "Choose which of your family's relays carry this calendar. People you give the code to connect to them to read the events.",

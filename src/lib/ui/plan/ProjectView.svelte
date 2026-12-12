@@ -60,6 +60,8 @@
   }
 </script>
 
+<svelte:head><title>{t('plan.project')}</title></svelte:head>
+
 {#if detail}
   {@const p = detail.project}
   <article class="project" aria-labelledby="project-h">

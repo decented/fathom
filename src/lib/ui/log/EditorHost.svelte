@@ -128,6 +128,8 @@
   }
 </script>
 
+<svelte:head><title>{mode === 'new' ? t('session.begin') : t('entry.edit')}</title></svelte:head>
+
 {#if readOnly}
   <p class="notice" role="status">{shell.finishingRestore ? t('restore.finishing.editor') : t('sync.readOnly')}</p>
 {:else if previousEdit}

@@ -73,7 +73,7 @@
   }
 </script>
 
-<svelte:head><title>{found ? lineText(found.title) || t('nav.calendar') : t('nav.calendar')}</title></svelte:head>
+<svelte:head><title>{t('community.event.pageTitle')}</title></svelte:head>
 <section>
   <a href={back ?? '/calendar'}>{t('calendar.back')}</a>
   {#if found && follow && place}

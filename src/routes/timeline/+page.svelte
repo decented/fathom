@@ -8,6 +8,8 @@
   const proof = $derived(page.url.searchParams.has('proof'));
 </script>
 
+<svelte:head><title>{page.url.searchParams.has('portfolio') ? t('portfolio.pageTitle') : proof ? t('proof.title') : t('timeline.title')}</title></svelte:head>
+
 {#if page.url.searchParams.has('portfolio')}
   {#await import('$lib/ui/timeline/PortfolioRoute.svelte') then route}<route.default />{:catch}<p role="alert">{t('errors.notFound')}</p>{/await}
 {:else if proof}

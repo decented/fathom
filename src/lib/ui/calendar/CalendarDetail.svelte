@@ -81,7 +81,7 @@
     finally { busy = false; }
   }
 </script>
-<svelte:head><title>{detail ? detail.event.summary : t('nav.calendar')}</title></svelte:head>
+<svelte:head><title>{t('calendar.eventPage')}</title></svelte:head>
 <section>
   <a href={back ?? '/calendar'}>{t('calendar.back')}</a>
   {#if detail && shown}

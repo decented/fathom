@@ -32,6 +32,8 @@
   const calendarBack = $derived(calendarBackTarget(page.url.searchParams));
 </script>
 
+<svelte:head><title>{t('plan.todoTitle')}</title></svelte:head>
+
 {#if row}
   <article class="todo-view" aria-labelledby="todo-h">
     <a class="back" href={calendarBack ?? '/plan'}>{calendarBack ? t('calendar.back') : t('common.back')}</a>

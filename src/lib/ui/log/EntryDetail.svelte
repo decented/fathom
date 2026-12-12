@@ -52,6 +52,8 @@
   }
 </script>
 
+<svelte:head><title>{t('entry.pageTitle')}</title></svelte:head>
+
 {#if detail}
   <article class="entry" aria-labelledby="entry-h">
     {#if calendarBack}<a href={calendarBack}>{t('calendar.back')}</a>

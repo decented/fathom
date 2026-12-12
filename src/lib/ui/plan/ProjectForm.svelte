@@ -106,6 +106,8 @@
   }
 </script>
 
+<svelte:head><title>{mode === 'new' ? t('plan.newProject') : t('plan.editProject')}</title></svelte:head>
+
 {#if readOnly}
   <p class="plan-note" role="status">{shell.finishingRestore ? t('restore.finishing.editor') : t('sync.readOnly')}</p>
   <a href={back}>{t('common.back')}</a>

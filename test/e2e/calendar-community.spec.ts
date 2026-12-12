@@ -154,6 +154,7 @@ test('a community event is read-only text, can be copied to the family calendar,
     await followInOpenProfile(page, agenda(c.day));
     await page.getByRole('link', { name: /Swim gala/ }).click();
     await expect(page.getByRole('heading', { level: 1, name: 'Swim gala' })).toBeVisible();
+    await expect(page).toHaveTitle('Community event');
     await expect(page.getByText('Public event from Riverside School')).toBeVisible();
     await expect(page.getByText('Riverside Pool')).toBeVisible();
     // The description is text, never markup.

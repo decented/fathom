@@ -54,6 +54,8 @@ test('create, edit, browse all calendar views, export, and confirm cancellation 
   await page.locator('#event-location').fill('High Street practice');
   const detailUrl = await saveWithNewAudience(page, 'solo');
   await expect(page.getByRole('heading', { level: 1, name: 'Dentist appointment', exact: true })).toBeVisible();
+  // The title may appear in tabs and history outside the unlocked app. The appointment belongs in the heading only.
+  await expect(page).toHaveTitle('Calendar event');
   await expect(page.getByText('Bring the appointment letter.', { exact: true })).toBeVisible();
   await expect(page.getByText(/14:30 · Europe\/London/)).toBeVisible();
   await page.getByRole('link', { name: 'Edit event', exact: true }).click();

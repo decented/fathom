@@ -32,6 +32,8 @@
   const nameOf = (owner: string): string | null => shell.snap.people.find((m) => m.pubkey === owner)?.name ?? null;
 </script>
 
+<svelte:head><title>{t('plan.title')}</title></svelte:head>
+
 <div class="plan">
   <h1>{#if own || !who}{t('plan.title')}{:else}{t('plan.titleFor', { name: who.name })}{/if}</h1>
 

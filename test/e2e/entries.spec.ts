@@ -39,6 +39,7 @@ test('write an entry with a photo, a voice note and a video; edit it; delete it'
   await expect(entry.getByText('Video', { exact: true }).first()).toBeVisible();
   await expect(page.getByRole('button', { name: 'Play' })).toHaveCount(2);
   await expect(page.getByText('Not yet confirmed')).toBeVisible();
+  await expect(page).toHaveTitle('Entry');
 
   // Edit: new text, same media.
   await page.getByRole('link', { name: 'Edit entry' }).click();

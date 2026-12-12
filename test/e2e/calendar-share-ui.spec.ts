@@ -86,6 +86,7 @@ test('share a named calendar from Settings: the code and its QR, copy, a new cod
     await openCalendars(page);
     await row.getByRole('button', { name: 'Share', exact: true }).click();
     await expect(page.getByRole('heading', { level: 1, name: 'Share Swimming', exact: true })).toBeVisible();
+    await expect(page).toHaveTitle('Share a calendar');
     const boxes = page.getByRole('checkbox');
     await expect(boxes).toHaveCount(2);
     await expect(boxes.nth(0)).toBeChecked();

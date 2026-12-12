@@ -99,6 +99,8 @@
   }
 </script>
 
+<svelte:head><title>{t('nav.today')}</title></svelte:head>
+
 <div class="today columns">
   <header class="day-head">
     <h1 tabindex="-1" bind:this={heading}>{own || !who ? t('nav.today') : t('today.titleFor', { name: who.name })}</h1>

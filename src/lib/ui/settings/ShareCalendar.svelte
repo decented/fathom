@@ -113,7 +113,7 @@
   const tickable = (relay: string): boolean => relays.includes(relay) ? relays.length > 1 : relays.length < 3;
 </script>
 
-<svelte:head><title>{calendar ? t('calendar.share.title', { name: calendar.name }) : t('settings.calendars')}</title></svelte:head>
+<svelte:head><title>{t('calendar.share.pageTitle')}</title></svelte:head>
 <h1 tabindex="-1" use:focusOnMount>{calendar ? t('calendar.share.title', { name: calendar.name }) : t('settings.calendars')}</h1>
 {#if shell.snap.profile?.role === 'child'}
   <p role="alert">{t('calendar.noPermission')}</p>

@@ -20,6 +20,8 @@ Screens, navigation and first-run flows. Wording here is neutral; the UI uses th
 
 ## 2. First run
 
+Browser tabs and history can remain visible outside an unlocked profile. Page titles name the screen in the current style. Personal names, item titles and calendar names belong in the page content, outside the document title.
+
 **Common start**: welcome (what Fathom is, in three lines; nothing about keys) → choose: "Set up Fathom", "I've been invited", "Set up a child's device", "Restore from a file".
 
 | Path | Steps |

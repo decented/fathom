@@ -252,9 +252,11 @@ test('a child without a profile has a Family door for their plans while the guar
 
 test('solo screens keep their personal wording through writing, planning, a first event and Settings', async ({ page }) => {
   await firstRun(page, { name: 'Riley', style: 'journal' });
+  const titles = { '/': 'Today', '/log': 'Journal', '/plan': 'Plan', '/calendar': 'Calendar', '/timeline': 'Your story so far' };
   for (const route of mainRoutes) {
     await mainRoute(page, route);
     await screen(page, soloWords);
+    await expect(page).toHaveTitle(titles[route]);
   }
   for (const [route, ready] of [
     ['/log/new', '#entry-text'], ['/plan/project/new', '#pf-title'],
