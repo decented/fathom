@@ -220,10 +220,14 @@ export function createDrafts(deps: DraftsDeps): Drafts {
     discarding?: boolean;
     body: () => DraftBody | null;
     cancel: (() => void) | null;
-    /** The last main-row JSON planned for writing, so an unchanged editor writes nothing. A failed write forgets it. */
+    /** The content planned for the next flush. Only a successful write leaves the pending set. */
     last: string | null;
     /** The media rows planned (blob hashes). */
     written: Set<string>;
+    /** Finish a failed clear before saving new content, including media from the old version. */
+    clear?: { done: boolean };
+    /** An unconfirmed put holds only sealed bytes. A null row deletes an obsolete blob. */
+    pending: Map<string, { row: DraftRow | null; done: boolean }>;
   }
   const tracked = new Map<string, Tracked>();
   /** Per draft id, the end of its queue of writes. It outlives the editor's tracking, so a removal can wait for the final write (review L3). */
@@ -237,34 +241,57 @@ export function createDrafts(deps: DraftsDeps): Drafts {
   function plan(id: string, t: Tracked): (() => Promise<void>) | null {
     const body = t.body();
     if (!deps.writable() || key === null || closed) return null;
+    const pending = t.pending;
     if (body === null) {
-      if (t.last === null && t.written.size === 0) return null;
-      t.last = null;
-      t.written.clear();
-      return () => removeRows(id);
+      if (t.last !== null || t.written.size > 0) {
+        t.last = null;
+        t.written.clear();
+        pending.clear();
+        t.clear = { done: false };
+      }
+    } else {
+      const file: DraftFile = {
+        v: FORMAT,
+        kind: body.kind,
+        owner: body.owner,
+        fields: body.fields,
+        media: body.media.map((m) => ({ ref: m.ref, hashes: m.blobs.map((b) => b.sha256), cites: m.cites })),
+      };
+      const json = JSON.stringify(file);
+      const wanted = new Map<string, Uint8Array>();
+      for (const m of body.media) for (const b of m.blobs) wanted.set(b.sha256, b.bytes);
+      for (const [hash, bytes] of wanted) {
+        if (t.written.has(hash)) continue;
+        const blob = mediaRowId(id, hash);
+        pending.set(blob, { row: seal(blob, bytes), done: false });
+      }
+      if (json !== t.last) pending.set(id, { row: seal(id, utf8(json)), done: false });
+      for (const hash of t.written) {
+        if (!wanted.has(hash)) pending.set(mediaRowId(id, hash), { row: null, done: false });
+      }
+      t.last = json;
+      t.written = new Set(wanted.keys());
     }
-    const file: DraftFile = {
-      v: FORMAT,
-      kind: body.kind,
-      owner: body.owner,
-      fields: body.fields,
-      media: body.media.map((m) => ({ ref: m.ref, hashes: m.blobs.map((b) => b.sha256), cites: m.cites })),
-    };
-    const json = JSON.stringify(file);
-    const wanted = new Map<string, Uint8Array>();
-    for (const m of body.media) for (const b of m.blobs) wanted.set(b.sha256, b.bytes);
-    const puts: DraftRow[] = [];
-    // Media rows first, so a main row never names a blob that was not written.
-    for (const [hash, bytes] of wanted) if (!t.written.has(hash)) puts.push(seal(mediaRowId(id, hash), bytes));
-    if (json !== t.last) puts.push(seal(id, utf8(json)));
-    const drops = [...t.written].filter((hash) => !wanted.has(hash)).map((hash) => mediaRowId(id, hash));
-    if (puts.length === 0 && drops.length === 0) return null;
-    t.last = json;
-    t.written = new Set(wanted.keys());
+    const clear = t.clear;
+    if (pending.size === 0 && (!clear || clear.done)) return null;
+    // A final flush may be planned before the earlier one finishes. Share its sealed work so we can retry failures after
+    // lock without touching the key, or skip a successful put. New media must land before the main row, old media after.
+    const steps = [...pending];
+    const order = (rowId: string, row: DraftRow | null) => rowId === id ? 1 : row ? 0 : 2;
+    steps.sort(([a, x], [b, y]) => order(a, x.row) - order(b, y.row));
     return async () => {
       if (!deps.writable()) return;
-      for (const row of puts) await store.putDraft(row);
-      for (const row of drops) await store.deleteDraft(row);
+      if (clear && !clear.done) {
+        await removeRows(id);
+        clear.done = true;
+      }
+      for (const [rowId, change] of steps) {
+        if (change.done) continue;
+        if (change.row) await store.putDraft(change.row);
+        else await store.deleteDraft(rowId);
+        change.done = true;
+        if (pending.get(rowId) === change) pending.delete(rowId);
+      }
     };
   }
 
@@ -288,11 +315,7 @@ export function createDrafts(deps: DraftsDeps): Drafts {
     if (t.discarding) return tails.get(id) ?? Promise.resolve();
     const step = plan(id, t);
     if (step === null) return tails.get(id) ?? Promise.resolve();
-    // A write that failed means the store may not hold what the bookkeeping says: the next one writes everything again.
-    return enqueue(id, step, () => {
-      t.last = null;
-      t.written = new Set();
-    });
+    return enqueue(id, step);
   }
 
   async function removeRows(id: string): Promise<void> {
@@ -370,7 +393,7 @@ export function createDrafts(deps: DraftsDeps): Drafts {
 
     track(id, body, opts) {
       if (!isMainId(id)) throw new Error('drafts: a draft id is 32 lowercase hex');
-      const t: Tracked = { body, cancel: null, last: null, written: new Set() };
+      const t: Tracked = { body, cancel: null, last: null, written: new Set(), pending: new Map() };
       // Spec 07 §7: a resumed draft is already in the store. Counted as written (a `last` no JSON equals), an editor that comes
       // back to the stored entry (nothing worth keeping) deletes the stale draft instead of leaving it to be offered again.
       if (opts?.resumed !== undefined) {
@@ -436,6 +459,7 @@ export function createDrafts(deps: DraftsDeps): Drafts {
           // Deletion may have been partial. Rebuild every row on the next flush.
           t.last = '';
           t.written.clear();
+          t.pending.clear();
         } else tracked.delete(id);
       }
       if (failed && options?.explicit) throw new Error('drafts: discard failed');

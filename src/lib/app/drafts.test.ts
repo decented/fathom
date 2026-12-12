@@ -483,3 +483,110 @@ it('reports a failed explicit discard without misreporting a committed save as f
   await expect(d.remove(id)).resolves.toBeUndefined();
   expect(s.errors).toHaveLength(2);
 });
+
+it('a lock queued behind a failed attachment write keeps both the new text and the photo', async () => {
+  const s = await setup(), d = s.make(), id = idOf(55);
+  await d.open();
+  const bytes = new Uint8Array([8, 1, 2]), hash = toHex(sha256(bytes));
+  const media = [blobMedia(hash, bytes)];
+  let text = 'before';
+  d.track(id, () => body(text, { media }));
+  const put = s.store.putDraft.bind(s.store);
+  const mediaRow = `${id}.${hash}`;
+  let fail = true;
+  s.store.putDraft = async (row) => {
+    if (fail && row.id === mediaRow) { fail = false; throw new Error('storage busy'); }
+    await put(row);
+  };
+  const first = d.flush(id);
+  text = 'after';
+  const lock = d.close();
+  await Promise.all([first, lock]);
+  expect(s.errors).toHaveLength(1);
+  const back = await s.make().read(id);
+  expect(back?.body.fields).toEqual({ text: 'after' });
+  expect(back?.lost).toBe(0);
+  expect(back?.body.media[0]?.blobs[0]?.bytes).toEqual(bytes);
+});
+
+it('an unchanged final flush retries a failed main row without rewriting its successful media', async () => {
+  const s = await setup(), d = s.make(), id = idOf(56);
+  await d.open();
+  const bytes = new Uint8Array([6, 7]), hash = toHex(sha256(bytes));
+  d.track(id, () => body('keep me', { media: [blobMedia(hash, bytes)] }));
+  const put = s.store.putDraft.bind(s.store);
+  let attempts = 0, photos = 0;
+  s.store.putDraft = async (row) => {
+    if (row.id === id && ++attempts === 1) throw new Error('try again');
+    if (row.id !== id) photos++;
+    await put(row);
+  };
+  await Promise.all([d.flush(id), d.close()]);
+  expect(s.errors).toHaveLength(1);
+  expect(photos).toBe(1);
+  expect((await s.make().read(id))?.body.fields).toEqual({ text: 'keep me' });
+});
+
+it('retries a failed removal on close after the writer undoes the last change', async () => {
+  const s = await setup(), d = s.make(), id = idOf(57);
+  await d.open();
+  let edited = true;
+  d.track(id, () => edited ? body('no longer wanted', { kind: 'edit' }) : null);
+  await d.flush(id);
+  const drop = s.store.deleteDraft.bind(s.store);
+  let fail = true;
+  s.store.deleteDraft = async (key) => {
+    if (fail) { fail = false; throw new Error('try again'); }
+    await drop(key);
+  };
+  edited = false;
+  await d.flush(id);
+  await d.close();
+  expect(s.errors).toHaveLength(1);
+  expect(await s.store.drafts()).toEqual([]);
+});
+
+it('cleans up old media when typing resumes after a failed clear', async () => {
+  const s = await setup(), d = s.make(), id = idOf(58);
+  await d.open();
+  const bytes = new Uint8Array([3, 4]), hash = toHex(sha256(bytes));
+  let draft: DraftBody | null = body('old', { media: [blobMedia(hash, bytes)] });
+  d.track(id, () => draft);
+  await d.flush(id);
+  const drop = s.store.deleteDraft.bind(s.store);
+  let fail = true;
+  s.store.deleteDraft = async (key) => {
+    if (fail && key !== id) { fail = false; throw new Error('try again'); }
+    await drop(key);
+  };
+  draft = null;
+  await d.flush(id);
+  draft = body('only this');
+  await d.close();
+  expect(s.errors).toHaveLength(1);
+  expect((await s.store.drafts()).map((row) => row.id)).toEqual([id]);
+  expect((await s.make().read(id))?.body.fields).toEqual({ text: 'only this' });
+});
+
+it('overlapping successful edits put each photo once and remove old media after the new main row', async () => {
+  const s = await setup(), d = s.make(), id = idOf(59);
+  await d.open();
+  const photo = (n: number) => {
+    const bytes = new Uint8Array([n]);
+    return blobMedia(toHex(sha256(bytes)), bytes);
+  };
+  const a = photo(1), b = photo(2);
+  const put = s.store.putDraft.bind(s.store), drop = s.store.deleteDraft.bind(s.store);
+  const order: string[] = [];
+  s.store.putDraft = async (row) => { order.push(row.id); await put(row); };
+  s.store.deleteDraft = async (key) => { order.push('drop ' + key); await drop(key); };
+  let media = [a];
+  d.track(id, () => body('with a photo', { media }));
+  const first = d.flush(id);
+  media = [b];
+  await Promise.all([first, d.flush(id), d.close()]);
+  const old = `${id}.${a.ref.sha256}`, fresh = `${id}.${b.ref.sha256}`;
+  expect(order).toEqual([old, id, fresh, id, 'drop ' + old]);
+  expect(s.errors).toHaveLength(0);
+  expect((await s.make().read(id))?.lost).toBe(0);
+});
