@@ -354,7 +354,10 @@ async function privateBus() {
   const on = await app.run(CLICK_SWITCH);
   check('turning it on shows the switch on, with what it does', on.checked && /keep running in the tray/.test(on.text), JSON.stringify(on.text.slice(-200)));
   const entry = existsSync(autostartFile) ? readFileSync(autostartFile, 'utf8') : '';
-  check('the start-at-login entry is under XDG_CONFIG_HOME/autostart with the quoted executable and --background', entry.split('\n').includes(`Exec="${exe}" --background`) && entry.startsWith('[Desktop Entry]\n') && entry.includes('Type=Application') && mode(autostartFile) === 0o644, entry.split('\n').find((l) => l.startsWith('Exec=')));
+  // The shell requests 0644. A more restrictive file creation mask also applies to the child process.
+  const reference = join(work, 'autostart-mode');
+  writeFileSync(reference, '', { flag: 'wx', mode: 0o644 });
+  check('the start-at-login entry is under XDG_CONFIG_HOME/autostart with the quoted executable and --background', entry.split('\n').includes(`Exec="${exe}" --background`) && entry.startsWith('[Desktop Entry]\n') && entry.includes('Type=Application') && mode(autostartFile) === mode(reference), entry.split('\n').find((l) => l.startsWith('Exec=')));
   const choice = JSON.parse(readFileSync(join(dataDir, 'background.json'), 'utf8'));
   check('the choice is saved (mode 0600) with the tray words', mode(join(dataDir, 'background.json')) === 0o600 && choice.on === true && choice.labels.open === 'Open Fathom' && choice.labels.quit === 'Quit', JSON.stringify(choice));
   check('the lists are now in files in a private folder', existsSync(join(dataDir, 'reminders')) && mode(join(dataDir, 'reminders')) === 0o700);

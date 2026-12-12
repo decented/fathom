@@ -25,16 +25,21 @@ const x = (cmd, ...args) => spawnSync(cmd, args, { encoding: 'utf8' }).stdout.tr
 // Runs on every page load. The camera is a canvas stream (so the scan has frames and nothing to read); the page goes to the new device's screen once, presses Scan, and posts what it shows.
 const probe = `
 window.__tracks = [];
-navigator.mediaDevices.getUserMedia = async () => {
+// WebKit can replace the navigator.mediaDevices wrapper between page load and Scan. Use the same
+// prototype as the pairing tests and refuse any native permission dialog if the stand-in ever fails.
+Object.defineProperty(MediaDevices.prototype, 'getUserMedia', { configurable: true, writable: true, value: async function () {
   const canvas = document.createElement('canvas'); canvas.width = 640; canvas.height = 480;
   const drawing = canvas.getContext('2d'); const stream = canvas.captureStream(30);
-  setInterval(() => { drawing.fillStyle = 'white'; drawing.fillRect(0, 0, 640, 480); }, 50);
+  const timer = setInterval(() => {
+    if (!stream.active) { clearInterval(timer); return; }
+    drawing.fillStyle = 'white'; drawing.fillRect(0, 0, 640, 480);
+  }, 50);
   window.__tracks.push(...stream.getTracks());
   return stream;
-};
+} });
 var log = [];
 document.addEventListener('visibilitychange', () => log.push({ why: 'visibilitychange', hidden: document.hidden, state: document.visibilityState }));
-if (!location.pathname.startsWith('/setup/device')) { location.assign('/setup/device'); }
+if (!location.pathname.startsWith('/setup/device')) { location.replace('/setup/device'); }
 else {
   var pressed = false;
   setInterval(() => {
@@ -52,7 +57,7 @@ const read = () => { try { return JSON.parse(readFileSync(join(out, 'visibility.
 const until = async (test, ms = 20000) => { for (let t = 0; t < ms; t += 250) { const v = read(); if (v && test(v)) return v; await sleep(250); } return null; };
 
 const child = spawn(join(root, 'src-tauri/target/debug/fathom-desktop'), [], {
-  env: { ...process.env, FATHOM_SPIKE_SCRIPT: script, FATHOM_SPIKE_OUT: out, FATHOM_SPIKE_DATA: join(work, 'data'), FATHOM_VAULT_KEYCHAIN: 'off', FATHOM_PROBE_PORT: String(port) },
+  env: { ...process.env, FATHOM_SPIKE_SCRIPT: script, FATHOM_SPIKE_OUT: out, FATHOM_SPIKE_DATA: join(work, 'data'), FATHOM_VAULT_KEYCHAIN: 'off', FATHOM_TEST_PERMISSION: 'deny', FATHOM_PROBE_PORT: String(port) },
   stdio: ['ignore', 'pipe', 'ignore'],
 });
 let token = '';
@@ -70,7 +75,7 @@ try {
   check('the scan ends as "The camera stopped" and the stream\'s tracks are stopped', stopped && stopped.live === 0, JSON.stringify({ alert: stopped?.alert, live: stopped?.live }));
   x('xdotool', 'windowmap', main); x('xdotool', 'windowactivate', main);
   const back = await until((v) => v.hidden === false, 8000);
-  check('bringing it back: the page reports visible, and the stopped scan stays stopped', back && back.live === 0 && /The camera stopped/.test(back.alert), JSON.stringify({ hidden: back?.hidden, alert: back?.alert, live: back?.live }));
+  check('bringing it back: the page reports visible, and the stopped scan stays stopped', back && back.live === 0 && back.tracks === scanning?.tracks && /The camera stopped/.test(back.alert), JSON.stringify({ hidden: back?.hidden, alert: back?.alert, live: back?.live }));
 } finally {
   await fetch(`http://127.0.0.1:${port}/__quit`, { method: 'POST', headers: { 'x-probe-token': token } }).catch(() => {});
   await Promise.race([new Promise((r) => child.on('exit', r)), sleep(6000)]);

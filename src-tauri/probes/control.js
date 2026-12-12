@@ -22,5 +22,10 @@ window.desk = {
     const db = await new Promise((done, fail) => { const q = indexedDB.open('fathom-device'); q.onsuccess = () => done(q.result); q.onerror = () => fail(q.error); });
     try { return await new Promise((done, fail) => { const q = db.transaction('profiles').objectStore('profiles').getAll(); q.onsuccess = () => done(q.result.map((r) => r.device)); q.onerror = () => fail(q.error); }); } finally { db.close(); }
   },
-  async nav(href) { await this.until(() => document.querySelector(`nav[aria-label="Main navigation"] a[href="${href}"]`), 'nav ' + href).then((a) => a.click()); await this.until(() => location.pathname === href || location.pathname.startsWith(href + '/') || (href === '/' && location.pathname === '/'), 'path ' + href); },
+  // A link to the section can also exist on the page being left (the header links to This device).
+  // From /settings/this-device, reaching /settings must wait for the index before the next click.
+  async nav(href) {
+    await this.until(() => document.querySelector(`nav[aria-label="Main navigation"] a[href="${href}"]`), 'nav ' + href).then((a) => a.click());
+    await this.until(() => location.pathname === href, 'path ' + href);
+  },
 };
