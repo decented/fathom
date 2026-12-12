@@ -18,7 +18,7 @@
 
 <dialog bind:this={dialog} aria-labelledby={title ? 'confirm-title' : 'confirm-message'} aria-describedby={title ? 'confirm-message' : undefined} onclose={oncancel}>
   {#if title}<h2 id="confirm-title">{title}</h2>{/if}
-  <p id="confirm-message">{message}{#if note} {note}{/if}</p>
+  <p id="confirm-message">{message}{#if note}{' '}{note}{/if}</p>
   <div class="actions">
     <button type="button" bind:this={cancelButton} onclick={() => dialog?.close()}>{cancelLabel ?? t('common.cancel')}</button>
     <button type="button" class:danger={!title} class:primary={!!title} disabled={busy} onclick={onconfirm}>{confirmLabel}</button>

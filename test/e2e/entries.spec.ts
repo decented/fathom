@@ -100,7 +100,7 @@ test('discarding a journal draft requires confirmation and Escape keeps the draf
   await expect(discard).toHaveAccessibleDescription('Keep this until confirmed');
   await discard.click();
   const dialog = page.getByRole('dialog');
-  await expect(dialog).toContainText('Keep this until confirmed');
+  await expect(dialog).toHaveAccessibleName('Throw this entry away? What you wrote will be lost. Keep this until confirmed');
   await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
