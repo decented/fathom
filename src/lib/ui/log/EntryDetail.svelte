@@ -128,7 +128,7 @@
     display: inline-block;
     margin-bottom: 0.5rem;
   }
-  @media (min-width: 56rem) {
+  @container sheet (min-width: 40rem) {
     .back {
       display: none;
     }

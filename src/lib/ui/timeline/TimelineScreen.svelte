@@ -187,8 +187,10 @@
     align-items: end;
     margin-bottom: var(--gap);
   }
+  .filters > div { min-width: 0; max-width: 100%; }
   select,
   input[type='date'] {
+    min-width: 0;
     min-height: var(--target);
     padding: 0.25rem 0.5rem;
     border: 1px solid var(--border);
@@ -243,7 +245,7 @@
     font-size: 0.875rem;
     color: var(--text-muted);
   }
-  @media (max-width: 30rem) {
+  @container sheet (max-width: 30rem) {
     .item {
       grid-template-columns: minmax(0, 1fr);
       gap: 0.25rem;

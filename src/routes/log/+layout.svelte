@@ -22,7 +22,14 @@
   .split:not(.has-child) .detail-pane {
     display: none;
   }
-  @media (min-width: 56rem) {
+  /* Keep this threshold in step with the Back link in EntryDetail. The sheet excludes the sidebar and page margins. */
+  @container sheet (min-width: 40rem) {
+    .split {
+      display: grid;
+      grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+      gap: var(--gap);
+      align-items: start;
+    }
     .split.has-child .list-pane,
     .split:not(.has-child) .detail-pane {
       display: block;

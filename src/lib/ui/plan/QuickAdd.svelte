@@ -73,10 +73,11 @@
   }
   .line {
     display: flex;
+    flex-wrap: wrap;
     gap: 0.5rem;
   }
   .line input {
-    flex: 1;
+    flex: 1 1 9rem;
     min-width: 0;
   }
 </style>

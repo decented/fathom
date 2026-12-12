@@ -63,7 +63,7 @@
     gap: calc(var(--gap) * 2);
     align-items: start;
   }
-  @media (min-width: 56rem) {
+  @container sheet (min-width: 36rem) {
     .columns {
       grid-template-columns: minmax(0, 3fr) minmax(16rem, 2fr);
     }

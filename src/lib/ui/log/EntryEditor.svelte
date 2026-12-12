@@ -298,6 +298,11 @@
   h1:focus {
     outline: none;
   }
+  @container sheet (max-width: 22rem) {
+    h1 { margin-bottom: 0; }
+    h1 + :global(p) { margin-block: .5rem; }
+    .field input[type='date'] { padding-inline: min(.75rem, 3vw); }
+  }
   .field {
     margin-bottom: var(--gap);
   }

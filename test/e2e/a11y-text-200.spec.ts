@@ -1,7 +1,7 @@
 import { type Page } from '@playwright/test';
 import { expect, test } from './base';
 import { expectFocusRingClearOfBars } from './axe';
-import { firstRun, nav, writeEntry } from './helpers';
+import { addChildWithProfile, firstRun, nav, writeEntry } from './helpers';
 
 // Trial 37 on a real Pixel 8 (412 by 915 CSS pixels, gesture navigation) found three layout faults the earlier checks let through:
 //  1. keyboard Tab to "Done (4)" on Plan scrolled it so its box ended exactly at the top of the bottom bar, hiding the bottom of its focus ring (and "New project" did the same at
@@ -66,6 +66,93 @@ test('the welcome screen explains how to add this device at 200% text on a small
   await page.keyboard.press('Enter');
   await expect(page).toHaveURL(/\/setup\/device$/);
   await expect(page.getByRole('button', { name: 'Scan the other device’s code' })).toBeVisible();
+});
+
+test('small screens leave room to type and keep the guardian warning in a child view at 200% text', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await firstRun(page, { name: 'Alex', family: true });
+  await nav(page, '/log');
+  await setText(page, 200);
+  const write = page.locator('a[href="/log/new"]').first();
+  await write.focus();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Tab');
+  const voice = page.locator('a[href="/log/new?voice=1"]').first();
+  await expect(voice).toBeFocused();
+  await expectFocusRingClearOfBars(page, 'Speak at 320px');
+  await write.click();
+  const title = page.locator('#entry-title');
+  await expect(title).toBeVisible();
+  const uncovered = async (target: typeof title) => {
+    await target.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
+    await expect.poll(() => target.evaluate(el => {
+      const box = el.getBoundingClientRect();
+      const dock = document.querySelector('.frame > .nav')!;
+      const header = document.querySelector('.frame > .masthead')!;
+      const top = Math.max(0, header.getBoundingClientRect().bottom);
+      const bottom = Math.min(innerHeight, dock.getBoundingClientRect().top);
+      return bottom - top >= innerHeight * .45 && box.left >= 0 && box.right <= innerWidth
+        && [box.top + 1, box.bottom - 1].every(y => el.contains(document.elementFromPoint(box.left + box.width / 2, y)));
+    })).toBe(true);
+  };
+  await uncovered(page.locator('#entry-date').first());
+  await uncovered(title);
+  await title.fill('River walk');
+  await page.setViewportSize({ width: 568, height: 320 });
+  await uncovered(title);
+  await expect(title).toHaveValue('River walk');
+  await page.setViewportSize({ width: 360, height: 640 });
+  await setText(page, 100);
+  await nav(page, '/plan');
+  await expect(page.locator('.masthead')).toHaveCSS('position', 'sticky');
+  await addChildWithProfile(page, { name: 'Sam', birth: '2016-04', colour: 'Orange' });
+  await nav(page, '/');
+  await page.getByRole('button', { name: /^Sam's day/ }).click();
+  await nav(page, '/plan');
+  await setText(page, 200);
+  const warning = page.getByText("This is Alex's Fathom, not Sam's.", { exact: true });
+  const project = page.getByRole('link', { name: 'New project', exact: true });
+  await expect(warning).toBeVisible();
+  await expect(project).toBeVisible();
+  await uncovered(project);
+  await expect(warning).toBeInViewport({ ratio: 1 });
+  await page.getByRole('button', { name: 'Hand over to Sam' }).click();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(warning).toBeVisible();
+});
+
+test('large text keeps journal search, deadlines, settings and evidence files within the phone screen', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 });
+  await firstRun(page, { name: 'Rowan', family: true });
+  for (const [path, ready] of [
+    ['/log', '#log-search'], ['/plan', '#quick-date'], ['/settings/about', '#ab-source'],
+    ['/settings/me', '#timestamps-h'], ['/settings/reminders', '#reminder-lead'], ['/verify', '#verify-file'],
+  ] as const) {
+    await page.goto(path);
+    await expect(page.locator(ready)).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    for (const [width, height, percent] of [[320, 568, 100], [320, 568, 200], [360, 640, 200]] as const) {
+      await page.setViewportSize({ width, height });
+      await setText(page, percent);
+      const context = path + ' at ' + width + 'px and ' + percent + '% text';
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth), { message: context }).toBeLessThanOrEqual(width);
+      const cut = await page.locator('main').first().evaluate(main => [...main.querySelectorAll('a, button, input, select')]
+        .filter(element => {
+          const box = element.getBoundingClientRect();
+          return box.width > 2 && (box.left < -1 || box.right > innerWidth + 1);
+        }).map(element => element.id || element.tagName));
+      expect(cut, context).toEqual([]);
+    }
+    if (path === '/plan') {
+      const title = page.locator('#quick-title');
+      expect((await title.boundingBox())!.width).toBeGreaterThan(150);
+      await title.fill('Write a letter');
+      await page.locator('#quick-date').fill('2027-01-21');
+      await expect(page.locator('#quick-kind')).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+    }
+  }
 });
 
 // A long Plan (nine to-dos, four ticked), as the trial had it: "Done (4)" and "New project" sit at the end of the page.
@@ -265,3 +352,71 @@ for (const size of SIZES) {
     });
   }
 }
+
+test('the first project field and calendar action are usable with enlarged text', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 });
+  await firstRun(page, { name: 'Rowan', family: true });
+  for (const [route, selector] of [['/plan/project/new', '#pf-title'], ['/calendar', 'main .button.primary']] as const) {
+    await page.setViewportSize({ width: 360, height: 640 });
+    await page.goto(route);
+    const target = page.locator(selector).first();
+    await expect(target).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    await setText(page, 200);
+    for (const [width, height] of [[360, 640], [320, 568]] as const) {
+      await page.setViewportSize({ width, height });
+      await expect.poll(() => target.evaluate(el => {
+        const box = el.getBoundingClientRect();
+        return [box.top + 2, box.bottom - 2].every(y => el.contains(document.elementFromPoint(box.left + box.width / 2, y)));
+      }), { message: route + ' at ' + width }).toBe(true);
+    }
+  }
+});
+
+test('a long day name stays together and story dates fit a narrow phone', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.clock.setFixedTime(new Date('2026-09-30T12:00:00Z'));
+  await firstRun(page, { name: 'Alex' });
+  await setText(page, 200);
+  const day = page.locator('h2.date');
+  await expect(day).toContainText('Wednesday, 30 September');
+  await page.evaluate(() => document.fonts.ready);
+  const broken = await day.evaluate(el => {
+    const text = el.firstChild!;
+    const range = document.createRange();
+    return [...text.textContent!.matchAll(/\S+/g)].filter(word => {
+      range.setStart(text, word.index);
+      range.setEnd(text, word.index + word[0].length);
+      return range.getClientRects().length > 1;
+    }).map(word => word[0]);
+  });
+  expect(broken).toEqual([]);
+  await nav(page, '/timeline');
+  await expect(page.locator('#tl-from')).toBeVisible();
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  await page.locator('#tl-from').fill('2026-08-01');
+  await page.locator('#tl-to').fill('2026-09-30');
+  await expect(page.locator('#tl-to')).toHaveValue('2026-09-30');
+});
+
+test('large text on tablets keeps the editor and plan inside the available column', async ({ page }) => {
+  await firstRun(page, { name: 'Alex', family: true });
+  await nav(page, '/log');
+  await page.locator('a[href="/log/new"]').first().click();
+  await expect(page.locator('#entry-title')).toBeVisible();
+  await setText(page, 200);
+  for (const width of [896, 1024, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await expect(page.locator('#log-search')).toBeHidden();
+  }
+  await page.locator('#entry-title').fill('River');
+  await setText(page, 100);
+  await expect(page.locator('#log-search')).toBeVisible();
+  await expect(page.locator('#entry-title')).toHaveValue('River');
+  await nav(page, '/plan');
+  await setText(page, 200);
+  await page.setViewportSize({ width: 896, height: 800 });
+  await expect(page.locator('#quick-title')).toBeVisible();
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(896);
+});

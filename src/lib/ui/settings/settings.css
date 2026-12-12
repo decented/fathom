@@ -3,6 +3,15 @@
   max-width: 40rem;
   margin: 0 auto;
   padding: 1rem 1rem 3rem;
+  overflow-wrap: anywhere;
+}
+/* On a phone the frame and the paper already provide the outer margins. */
+@media (max-width: 55.999rem) {
+  .settings { padding-inline: 0; }
+}
+.settings select {
+  min-width: 0;
+  max-width: 100%;
 }
 .settings h1:focus {
   outline: none;
@@ -164,7 +173,7 @@
 }
 .settings dl.facts {
   display: grid;
-  grid-template-columns: max-content 1fr;
+  grid-template-columns: fit-content(45%) minmax(0, 1fr);
   gap: 0.375rem 1rem;
   margin: 0.5rem 0 0;
 }

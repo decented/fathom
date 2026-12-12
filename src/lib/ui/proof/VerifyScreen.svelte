@@ -392,8 +392,9 @@
   }
   .pick {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 0.5rem;
-    padding: var(--gap);
+    padding: min(var(--gap), 4vw);
     border: 2px dashed var(--border);
     border-radius: var(--radius);
     background: var(--surface);
@@ -403,7 +404,14 @@
   }
   .pick input {
     min-height: var(--target);
+    min-width: 0;
+    width: 100%;
     max-width: 100%;
+  }
+  .pick input::file-selector-button {
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .headline {
     margin-top: var(--gap);

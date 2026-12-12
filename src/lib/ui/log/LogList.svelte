@@ -290,6 +290,14 @@
     align-items: center;
     text-decoration: none;
   }
+  @container sheet (max-width: 22rem) {
+    .doors { gap: min(.5rem, 3vw); }
+    .doors > :is(a, button) {
+      padding: .25rem min(.6rem, 3vw);
+      line-height: 1.25;
+      justify-content: center;
+    }
+  }
   .flash {
     padding: 0.5rem 0.75rem;
     background: var(--surface-2);
@@ -320,7 +328,11 @@
   }
   .row input {
     flex: 1;
-    min-width: 10rem;
+    min-width: min(10rem, 100%);
+  }
+  .filters > div {
+    min-width: 0;
+    max-width: 100%;
   }
   .filters {
     margin-top: 0.5rem;

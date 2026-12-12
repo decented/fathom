@@ -3,11 +3,14 @@
  */
 .plan-form {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--gap);
   max-width: 40rem;
 }
+.plan-form > h1 { margin: 0; }
 .plan-field {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.25rem;
   min-width: 0;
 }
@@ -21,6 +24,7 @@
 .plan-form textarea {
   min-height: var(--target);
   width: 100%;
+  min-width: 0;
   max-width: 100%;
   padding: 0.5rem 0.75rem;
   border: 1px solid var(--border);
@@ -74,6 +78,8 @@
 }
 .plan-link-button {
   display: inline-flex;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   align-items: center;
   text-decoration: none;
 }

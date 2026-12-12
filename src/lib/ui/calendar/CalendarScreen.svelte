@@ -327,6 +327,7 @@
   .grid-scroll { overflow-x:auto; }
   @media (max-width:40rem) {
     .calendar-header h1 { margin:0; }
+    .calendar-header .actions > :is(a, button) { padding-inline:.45rem; line-height:1.2; }
     .calendar-header .actions, .period, .period .actions { gap:.375rem; }
     .views, .period, .filters { margin-block:.625rem; }
     .views { gap:.25rem; }

@@ -91,7 +91,7 @@
   --target: 2.75rem; /* comfortable touch target; the floor is 24px (WCAG 2.5.8) */
   --nav-height: 3.5rem;
   --ring-room: 8px;
-  --side-width: 15rem;
+  --side-width: min(15rem, 28vw);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -339,20 +339,6 @@ label {
 }
 
 .frame[data-colour='yellow'] { --sticker: var(--sticker-on-yellow); }
-
-/* List and detail side by side on wide screens (spec 15 §1): a screen puts the list and the detail in this container. */
-.split {
-  display: block;
-}
-
-@media (min-width: 56rem) {
-  .split {
-    display: grid;
-    grid-template-columns: minmax(18rem, 24rem) minmax(0, 1fr);
-    gap: var(--gap);
-    align-items: start;
-  }
-}
 
 /* The signed-in frame's masthead (and, on a phone, its bottom bar) stay in view over the scrolling page; a control in the page that the keyboard reaches is scrolled clear of them
    (WCAG 2.4.11), the whole focus ring clear, not just the control's box: the margin is the bar's measured height (AppFrame writes it into these two properties) plus the room the

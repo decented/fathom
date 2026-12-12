@@ -240,6 +240,10 @@
   h1 { font-size: 1.1rem; margin: 0; }
   h2 { font-weight: 750; }
   .date { font: 800 clamp(2.1rem, 5vw, 3.5rem)/1.05 var(--display); margin: .1em 0 .3em; }
+  /* Keep long weekday and month names together on a narrow screen with enlarged text. */
+  @container today-page (max-width: 14rem) {
+    .date { font-size: 1.4rem; }
+  }
   .slip { align-self: start; padding: 1rem 1.25rem; box-shadow: 0 .25rem 0 rgb(0 0 0 / .25); }
   .slip h2 { font-size: 1.75rem; }
   a { display: inline-flex; align-items: center; min-height: var(--target); color: inherit; }

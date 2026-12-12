@@ -1,6 +1,8 @@
 <script lang="ts">
   import { openableProfiles } from '../profile/openable-profiles';
   import type { Snippet } from 'svelte';
+  import { MediaQuery } from 'svelte/reactivity';
+  import { innerHeight as viewportHeight } from 'svelte/reactivity/window';
   import { page } from '$app/state';
   import { RESTORE_RECOVER_ID } from '../../app/device-db';
   import { finishingView } from '../backup/finishing';
@@ -54,14 +56,26 @@
     : undefined);
   const childHere = $derived(childView && openableProfiles(shell.snap).some(profile => profile.person === childView?.pubkey && profile.role === 'child'));
   let handingOver = $state(false);
-  // WCAG 2.4.11: the masthead and the phone's bottom bar stay in view while the page scrolls under them, so a control the keyboard reaches is scrolled clear of both (theme.css
-  // `scroll-margin` on the page's controls), not left behind one. The bars wrap and grow with enlarged text, so their heights are measured, not guessed.
+  // Reserve scroll margins for the parts of the frame that actually stay pinned (WCAG 2.4.11).
+  // At large text sizes, or with the keyboard open, the bars can fill the entire window. Let the top
+  // controls scroll first, keeping the guardian warning in view. Let the dock scroll too if necessary.
+  const phone = new MediaQuery('(max-width: 55.999rem)');
   let mastheadHeight = $state(0);
+  let topHeight = $state(0);
   let dockHeight = $state(0);
+  const height = $derived(viewportHeight.current ?? 0);
+  const scrollTopBar = $derived(height > 0 && mastheadHeight + (phone.current ? dockHeight : 0) > height / 2);
+  const pinnedTop = $derived(scrollTopBar ? Math.max(0, mastheadHeight - topHeight) : mastheadHeight);
+  const scrollDock = $derived(phone.current && height > 0 && (pinnedTop + dockHeight > height * .55 || dockHeight > height * .4));
   $effect(() => {
     const root = document.documentElement.style;
-    root.setProperty('--bar-top', `${mastheadHeight}px`);
-    root.setProperty('--bar-bottom', `${dockHeight}px`);
+    root.setProperty('--bar-top', `${pinnedTop}px`);
+    root.setProperty('--bar-bottom', `${scrollDock || !phone.current ? 0 : dockHeight}px`);
+    // The system keyboard, enlarged text or a rotation can cover an already focused field without a new focus event.
+    const active = document.activeElement;
+    if (height && active instanceof HTMLInputElement && active.matches('main input:focus-visible')) {
+      scrollFieldClear(active);
+    }
     return () => {
       root.removeProperty('--bar-top');
       root.removeProperty('--bar-bottom');
@@ -79,6 +93,9 @@
     const el = event.target;
     // A date or time field is the focus's host while a part inside it has the ring, and does not always match :focus-visible itself (it does not when Shift+Tab enters it).
     if (!byKeyboard || !(el instanceof HTMLElement) || !(el.matches(':focus-visible') || (el instanceof HTMLInputElement && /^(date|time|datetime-local|month|week)$/.test(el.type)))) return;
+    scrollFieldClear(el);
+  }
+  function scrollFieldClear(el: HTMLElement): void {
     // After the browser's own scroll for the focus (which it makes in the next rendering update, after this event has been handled), so that this one has the last word.
     requestAnimationFrame(() => requestAnimationFrame(() => {
       if (document.activeElement !== el) return;
@@ -108,12 +125,14 @@
 <div class="frame" data-colour={shell.snap.profile?.colour}>
   <a class="skip" href="#main">{t('nav.skip')}</a>
 
-  <div class="masthead" bind:offsetHeight={mastheadHeight}>
-  <header class="top">
+  <div class="masthead" class:scrolling={scrollTopBar} bind:offsetHeight={mastheadHeight} style:--header-height={`${topHeight}px`}>
+  <header class="top" bind:offsetHeight={topHeight}>
     <PersonChip />
     {#if shell.snap.profile}<span class="brand">{t('profile.fathom', { name: shell.snap.profile.name })}</span>{/if}
     {#if canSwitch}
-      <button type="button" class="switch" onclick={() => (handingOver = true)}>{t('profile.switch')}</button>
+      <button type="button" class="switch" onclick={() => (handingOver = true)}>
+        {phone.current && childHere && childView ? t('family.handTo', { child: childView.name }) : t('profile.switch')}
+      </button>
     {/if}
     <SyncIndicator />
   </header>
@@ -121,7 +140,7 @@
   {#if shell.snap.profile && childView}
     <aside class="view-ribbon">
       <span>{t('family.viewingRibbon', { guardian: shell.snap.profile.name, child: childView.name })}</span>
-      {#if childHere}<button type="button" onclick={() => (handingOver = true)}>{t('family.handTo', { child: childView.name })}</button>{/if}
+      {#if childHere && !phone.current}<button type="button" onclick={() => (handingOver = true)}>{t('family.handTo', { child: childView.name })}</button>{/if}
     </aside>
   {/if}
   </div>
@@ -162,7 +181,7 @@
     </div>
   {/if}
 
-  <nav class="nav" aria-label={t('nav.primary')} bind:offsetHeight={dockHeight}>
+  <nav class="nav" class:scrolling={scrollDock} aria-label={t('nav.primary')} bind:offsetHeight={dockHeight}>
     <ul>
       {#each PRIMARY_NAV as item (item.href)}
         <li>
@@ -205,6 +224,7 @@
 
 <style>
   .today-page { container: today-page / inline-size; }
+  .page-sheet.paper { container: sheet / inline-size; }
   .frame {
     min-height: 100dvh;
     background: var(--table, var(--bg));
@@ -214,7 +234,12 @@
     grid-template-areas: 'top' 'banner' 'main' 'nav';
   }
   .masthead { grid-area: top; position: sticky; top: 0; z-index: 5; }
+  .masthead.scrolling { position: relative; }
+  .masthead.scrolling:has(.view-ribbon) { position: sticky; top: calc(-1 * var(--header-height)); }
   .view-ribbon {
+    max-height: 40dvh;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
     display: flex; align-items: center; justify-content: space-between;
     flex-wrap: wrap; gap: .5rem; padding: .6rem 1rem;
     background: var(--paper); color: var(--paper-ink); border-bottom: 2px solid var(--paper-edge);
@@ -345,6 +370,18 @@
   @media (max-width: 55.999rem) {
     /* Let the enlarged header scroll past the editor on phones. The child-view ribbon stays in view. */
     .frame:has(:global(.calendar-editor)) .masthead:not(:has(.view-ribbon)) { position: relative; }
+    .frame:has(:global(.calendar-editor)) .masthead:not(:has(.view-ribbon)) ~ main { --bar-top: 0px; }
+    .nav.scrolling { position: relative; }
+    /* Let the text grow without losing most of a short line to the two layers of padding. */
+    main { padding: min(1rem, 5vw); }
+    .page-sheet { padding: min(.75rem, 3.75vw); }
+    .top { padding-inline: min(1rem, 4vw); gap: min(.5rem, 2.5vw); }
+    .brand { flex-basis: min(7rem, 50vw); font-size: clamp(1rem, 6vw, 1.3rem); }
+    .top :global(.chip) { padding-inline: min(.75rem, 3vw); }
+    .top :global(.sync) { padding-inline: 0; line-height: 1.2; }
+    .top :global(.sync .glyph) { flex: none; }
+    .nav :global(svg) { width: min(1.4rem, 26px); height: min(1.4rem, 26px); }
+    .view-ribbon { padding: .3rem .5rem; font-size: .875rem; line-height: 1.25; }
     .nav ul { display: flex; flex-wrap: wrap; }
     .nav li { flex: 1 1 0; min-width: min-content; }
     .nav a { min-height: min(var(--nav-height), 56px); padding: 0 0.15rem; }
@@ -365,6 +402,7 @@
       top: 0;
       bottom: auto;
       height: 100dvh;
+      overflow-y: auto;
       border-top: none;
       border-right: 1px solid var(--table-edge);
       padding: 1rem 0.5rem;
@@ -393,7 +431,7 @@
       display: block;
     }
     main {
-      padding: 1.5rem 2rem;
+      padding: 1.5rem min(2rem, 3.6vw);
     }
   }
 </style>
