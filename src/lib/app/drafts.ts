@@ -320,7 +320,11 @@ export function createDrafts(deps: DraftsDeps): Drafts {
 
   async function removeRows(id: string): Promise<void> {
     const rows = await store.drafts();
-    for (const r of rows) if (r.id === id || r.id.startsWith(`${id}.`)) await store.deleteDraft(r.id);
+    const related = rows.filter(row => row.id.startsWith(`${id}.`)).map(row => row.id);
+    if (!related.length && !rows.some(row => row.id === id)) return;
+    if (!deps.writable()) throw new Error('drafts: writer unavailable');
+    // A failed discard must still offer the text and its attachments together after a reload.
+    await store.deleteDraft(id, related);
   }
 
   // ---- reading -----------------------------------------------------------------------------------------------------------
@@ -454,13 +458,8 @@ export function createDrafts(deps: DraftsDeps): Drafts {
         await removeRows(id);
       }, () => { failed = true; });
       if (options?.explicit && t && tracked.get(id) === t) {
-        if (failed) {
-          t.discarding = false;
-          // Deletion may have been partial. Rebuild every row on the next flush.
-          t.last = '';
-          t.written.clear();
-          t.pending.clear();
-        } else tracked.delete(id);
+        if (failed) t.discarding = false;
+        else tracked.delete(id);
       }
       if (failed && options?.explicit) throw new Error('drafts: discard failed');
     },

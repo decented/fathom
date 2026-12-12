@@ -35,12 +35,12 @@ function committed(tx: IDBTransaction): Promise<void> {
   });
 }
 
-/** The read owns its native transaction through completion or abort, even after a
+/** Own the native transaction through completion or abort, even after a
  * request/setup failure. Attach terminal observation before dispatching requests. */
-async function readTransaction<T>(tx: IDBTransaction, read: () => Promise<T>): Promise<T> {
+async function transactionResult<T>(tx: IDBTransaction, start: () => Promise<T>): Promise<T> {
   const done = committed(tx);
   let result: Promise<T>;
-  try { result = read(); }
+  try { result = start(); }
   catch (error) {
     result = Promise.reject(error);
     try { tx.abort(); } catch { /* The terminal observer still owns an already finishing transaction. */ }
@@ -170,7 +170,7 @@ export async function openIdbStore(args: { factory: IDBFactory; devicePubkey: st
 
   async function readStore<T>(store: StoreName): Promise<T[]> {
     const tx = db.transaction(store, 'readonly');
-    return readTransaction(tx, () => req(tx.objectStore(store).getAll() as IDBRequest<T[]>));
+    return transactionResult(tx, () => req(tx.objectStore(store).getAll() as IDBRequest<T[]>));
   }
 
   // spec 05 §7: key-only lookups in one key space of `deleted`; a row of the other type with the same value doesn't count.
@@ -178,7 +178,7 @@ export async function openIdbStore(args: { factory: IDBFactory; devicePubkey: st
     const found = new Set<string>();
     if (ids.length === 0) return found;
     const tx = db.transaction('deleted', 'readonly');
-    const counts = await readTransaction(tx, () => {
+    const counts = await transactionResult(tx, () => {
       const os = tx.objectStore('deleted');
       return Promise.all(ids.map((id) => req(os.count([type, id]))));
     });
@@ -358,7 +358,7 @@ export async function openIdbStore(args: { factory: IDBFactory; devicePubkey: st
     async blobMetadata(hashes) {
       if (hashes.length === 0) return [];
       const tx = db.transaction('blob-meta', 'readonly');
-      const rows = await readTransaction(tx, () => {
+      const rows = await transactionResult(tx, () => {
         const os = tx.objectStore('blob-meta');
         return Promise.all([...new Set(hashes)].sort().map((hash) => req(os.get(hash)) as Promise<BlobMetadata | undefined>));
       });
@@ -366,13 +366,13 @@ export async function openIdbStore(args: { factory: IDBFactory; devicePubkey: st
     },
     async blob(sha256) {
       const tx = db.transaction('blobs', 'readonly');
-      const row = await readTransaction(tx, () => req(tx.objectStore('blobs').get(sha256)) as Promise<BlobRow | undefined>);
+      const row = await transactionResult(tx, () => req(tx.objectStore('blobs').get(sha256)) as Promise<BlobRow | undefined>);
       return row ? exactBlob(row) : null;
     },
     async readAll() {
       // One read transaction over the four stores: a snapshot no commit can land inside.
       const tx = db.transaction(['events', 'parked', 'outbox', 'blobs'], 'readonly');
-      const [events, parked, outbox, blobHashes] = await readTransaction(tx, () => Promise.all([
+      const [events, parked, outbox, blobHashes] = await transactionResult(tx, () => Promise.all([
         req(tx.objectStore('events').getAll() as IDBRequest<EventRow[]>),
         req(tx.objectStore('parked').getAll() as IDBRequest<ParkedRow[]>),
         req(tx.objectStore('outbox').getAll() as IDBRequest<OutboxRow[]>),
@@ -382,14 +382,14 @@ export async function openIdbStore(args: { factory: IDBFactory; devicePubkey: st
     },
     async blobHashes() {
       const tx = db.transaction('blobs', 'readonly');
-      return (await readTransaction(tx, () => req(tx.objectStore('blobs').getAllKeys()) as Promise<string[]>)).slice().sort();
+      return (await transactionResult(tx, () => req(tx.objectStore('blobs').getAllKeys()) as Promise<string[]>)).slice().sort();
     },
     async blobsHeld(hashes) {
       // Key-only lookups (`count`), so no blob's bytes are read.
       const found = new Set<string>();
       if (hashes.length === 0) return found;
       const tx = db.transaction('blobs', 'readonly');
-      const counts = await readTransaction(tx, () => {
+      const counts = await transactionResult(tx, () => {
         const os = tx.objectStore('blobs');
         return Promise.all(hashes.map((h) => req(os.count(h))));
       });
@@ -407,12 +407,12 @@ export async function openIdbStore(args: { factory: IDBFactory; devicePubkey: st
     },
     async meta(key) {
       const tx = db.transaction('meta', 'readonly');
-      return (await readTransaction(tx, () => req(tx.objectStore('meta').get(key)) as Promise<string | undefined>)) ?? null;
+      return (await transactionResult(tx, () => req(tx.objectStore('meta').get(key)) as Promise<string | undefined>)) ?? null;
     },
     async metaHasPrefix(prefix) {
       if (typeof prefix !== 'string') throw new TypeError('metadata prefix must be a string');
       const tx = db.transaction('meta', 'readonly');
-      return readTransaction(tx, () => new Promise<boolean>((resolve, reject) => {
+      return transactionResult(tx, () => new Promise<boolean>((resolve, reject) => {
         const os = tx.objectStore('meta');
         // Seek once if the initial key precedes the prefix. This is a lower-bound
         // lookup without a global IDBKeyRange or any values/payloads being read.
@@ -463,10 +463,15 @@ export async function openIdbStore(args: { factory: IDBFactory; devicePubkey: st
       tx.objectStore('drafts').put(exactDraft(row));
       await committed(tx);
     },
-    async deleteDraft(id) {
+    async deleteDraft(id, related = []) {
       const tx = db.transaction('drafts', 'readwrite');
-      tx.objectStore('drafts').delete(id);
-      await committed(tx);
+      // Queue every deletion before yielding. A synchronous failure on the last key must abort the earlier requests too.
+      await transactionResult(tx, () => {
+        const drafts = tx.objectStore('drafts');
+        drafts.delete(id);
+        for (const key of related) drafts.delete(key);
+        return Promise.resolve();
+      });
     },
     async close() {
       db.close();

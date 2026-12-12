@@ -110,3 +110,35 @@ test('discarding a journal draft requires confirmation and Escape keeps the draf
   await expect(page.getByRole('heading', { name: 'Journal', exact: true })).toBeVisible();
   await expect(draft).toHaveCount(0);
 });
+
+test('a failed photo deletion keeps the journal draft and its attachment after reload', async ({ page }) => {
+  await firstRun(page, { name: 'Mum' });
+  await nav(page, '/log');
+  await page.locator('a[href="/log/new"]').first().click();
+  await page.locator('#entry-title').fill('A photo worth keeping');
+  await page.locator('#entry-text').fill('The path by the lake.');
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: 'Add a photo' }).click()]);
+  await chooser.setFiles({ name: 'path.png', mimeType: 'image/png', buffer: png(64, 48) });
+  await expect(page.locator('ul.attached li')).toHaveCount(1);
+  await nav(page, '/plan');
+  await nav(page, '/log');
+  const draft = page.getByRole('group').filter({ hasText: 'A photo worth keeping' });
+  await draft.getByRole('button', { name: 'Throw this away' }).click();
+  await page.evaluate(() => {
+    const remove = IDBObjectStore.prototype.delete;
+    IDBObjectStore.prototype.delete = function (key) {
+      if (this.name === 'drafts' && typeof key === 'string' && key.includes('.')) {
+        IDBObjectStore.prototype.delete = remove;
+        throw new DOMException('Failed to remove the photo', 'UnknownError');
+      }
+      return remove.call(this, key);
+    };
+  });
+  await page.getByRole('dialog').getByRole('button', { name: 'Throw this away' }).click();
+  await expect(page.getByText('Couldn’t discard this draft. Try again.', { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(draft).toBeVisible();
+  await draft.getByRole('link', { name: 'Carry on from your draft' }).click();
+  await expect(page.locator('#entry-text')).toHaveValue('The path by the lake.');
+  await expect(page.locator('ul.attached li')).toHaveCount(1);
+});

@@ -182,8 +182,8 @@ export interface Store {
   drafts(): Promise<DraftRow[]>;
   /** Stores a draft, replacing any with the same id; its own transaction, since a draft belongs with no fact (spec 07 §7). */
   putDraft(row: DraftRow): Promise<void>;
-  /** Removes a draft; harmless when there is none. */
-  deleteDraft(id: string): Promise<void>;
+  /** Removes the named draft row and any related rows in one transaction. Missing rows are harmless. */
+  deleteDraft(id: string, related?: readonly string[]): Promise<void>;
   close(): Promise<void>;
 }
 

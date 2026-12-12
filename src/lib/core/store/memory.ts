@@ -232,8 +232,8 @@ export function memoryStore(hooks: StoreTestHooks = {}): Store & { hooks: StoreT
     async putDraft(row) {
       drafts.set(row.id, copyDraft(row));
     },
-    async deleteDraft(id) {
-      drafts.delete(id);
+    async deleteDraft(id, related = []) {
+      for (const key of [id, ...related]) drafts.delete(key);
     },
     async close() {},
   };

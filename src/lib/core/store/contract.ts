@@ -466,6 +466,16 @@ export function storeContract(name: string, make: () => Promise<Store & { hooks:
         await s.close();
       });
 
+      it('removes a draft and only the related rows requested, including when the main row is already gone', async () => {
+        const s = await make();
+        for (const id of ['d1', 'd1.a', 'd1.b', 'd2']) await s.putDraft(draft(id));
+        await s.deleteDraft('d1', ['d1.a', 'missing']);
+        expect(await s.drafts()).toEqual([draft('d1.b'), draft('d2')]);
+        await s.deleteDraft('d1', ['d1.b']);
+        expect(await s.drafts()).toEqual([draft('d2')]);
+        await s.close();
+      });
+
       it('keeps iv and data as exact-length bytes, copied on the way in and out', async () => {
         const s = await make();
         const buf = Uint8Array.of(0, 1, 2, 3, 4, 5, 6, 7);

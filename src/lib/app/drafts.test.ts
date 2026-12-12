@@ -484,6 +484,27 @@ it('reports a failed explicit discard without misreporting a committed save as f
   expect(s.errors).toHaveLength(2);
 });
 
+it('keeps an unfinished draft if the tab loses the writer lock while finding rows to discard', async () => {
+  const s = await setup(), d = s.make(), id = idOf(60);
+  await d.open();
+  let text = 'still here';
+  d.track(id, () => body(text));
+  await d.flush(id);
+  const read = s.store.drafts.bind(s.store);
+  s.store.drafts = async () => {
+    s.store.drafts = read;
+    const rows = await read();
+    s.setWritable(false);
+    return rows;
+  };
+  await expect(d.remove(id, { explicit: true })).rejects.toThrow('discard failed');
+  expect((await d.read(id))?.body.fields.text).toBe(text);
+  s.setWritable(true);
+  text = 'writing again';
+  await d.flush(id);
+  expect((await d.read(id))?.body.fields.text).toBe(text);
+});
+
 it('a lock queued behind a failed attachment write keeps both the new text and the photo', async () => {
   const s = await setup(), d = s.make(), id = idOf(55);
   await d.open();
@@ -555,12 +576,13 @@ it('cleans up old media when typing resumes after a failed clear', async () => {
   await d.flush(id);
   const drop = s.store.deleteDraft.bind(s.store);
   let fail = true;
-  s.store.deleteDraft = async (key) => {
-    if (fail && key !== id) { fail = false; throw new Error('try again'); }
-    await drop(key);
+  s.store.deleteDraft = async (key, related) => {
+    if (fail && related?.includes(`${id}.${hash}`)) { fail = false; throw new Error('try again'); }
+    await drop(key, related);
   };
   draft = null;
   await d.flush(id);
+  expect((await s.store.drafts()).map(row => row.id)).toEqual([id, `${id}.${hash}`]);
   draft = body('only this');
   await d.close();
   expect(s.errors).toHaveLength(1);

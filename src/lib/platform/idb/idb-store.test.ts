@@ -28,6 +28,23 @@ describe('openIdbStore commit durability', () => {
 });
 
 describe('openIdbStore drafts (spec 07 §7)', () => {
+  it.each(['throw', 'abort'])('rolls back all draft rows when a later deletion fails (%s)', async (failure) => {
+    const store = await openIdbStore({ factory: new IDBFactory(), devicePubkey: DEVICE });
+    const ids = ['d1', 'd1.a', 'd1.b'];
+    for (const id of ids) await store.putDraft({ id, iv: Uint8Array.of(1), data: Uint8Array.of(2), updatedAt: 9 });
+    const remove = IDBObjectStore.prototype.delete;
+    const spy = vi.spyOn(IDBObjectStore.prototype, 'delete').mockImplementation(function (this: typeof IDBObjectStore.prototype, key) {
+      if (key === 'd1.b' && failure === 'throw') throw new Error('media deletion failed');
+      const request = remove.call(this, key);
+      if (key === 'd1.b') request.addEventListener('success', () => this.transaction.abort(), { once: true });
+      return request;
+    });
+    try {
+      await expect(store.deleteDraft('d1', ['d1.a', 'd1.b'])).rejects.toThrow();
+      expect((await store.drafts()).map(row => row.id)).toEqual(ids);
+    } finally { spy.mockRestore(); await store.close(); }
+  });
+
   it('survive closing and reopening the database, and keep the existing `drafts` store through the current schema', async () => {
     const factory = new IDBFactory();
     const a = await openIdbStore({ factory, devicePubkey: DEVICE });
