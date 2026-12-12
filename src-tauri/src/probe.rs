@@ -21,9 +21,13 @@ fn out_dir() -> String { std::env::var("FATHOM_SPIKE_OUT").unwrap_or_else(|_| ".
 pub fn handle_page(method: &str, target: &str, body: &[u8]) -> Option<Reply> {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if method != "POST" || path != "/__probe" { return None; }
-    let dir = out_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let ok = std::fs::write(format!("{dir}/{}.json", name(query)), body).is_ok();
+    // A driver can poll the file while the page is still posting it. Publish by rename so the
+    // reader sees a whole result or a 404. Serialise posts sharing write_atomic's per-process temp name.
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::path::PathBuf::from(out_dir());
+    let path = dir.join(format!("{}.json", name(query)));
+    let ok = std::fs::create_dir_all(&dir).and_then(|()| crate::background::write_atomic(&path, body, 0o600)).is_ok();
     Some(Reply::text(if ok { 200 } else { 500 }, "ok"))
 }
 
@@ -73,7 +77,14 @@ mod tests {
         std::env::set_var("FATHOM_SPIKE_OUT", &dir);
         let reply = handle_page("POST", "/__probe?name=../../x", b"{}").unwrap();
         assert_eq!(reply.status, 200);
-        assert!(dir.join("x.json").exists());
+        let path = dir.join("x.json");
+        // A reader polling the previous result while the page posts again keeps a complete snapshot.
+        let earlier = std::fs::File::open(&path).unwrap();
+        let next = br#"{"done":true}"#;
+        assert_eq!(handle_page("POST", "/__probe?name=x", next).unwrap().status, 200);
+        assert_eq!(std::io::read_to_string(earlier).unwrap(), "{}");
+        assert_eq!(std::fs::read(&path).unwrap(), next);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
