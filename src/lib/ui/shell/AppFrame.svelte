@@ -2,7 +2,7 @@
   import { openableProfiles } from '../profile/openable-profiles';
   import type { Snippet } from 'svelte';
   import { MediaQuery } from 'svelte/reactivity';
-  import { innerHeight as viewportHeight } from 'svelte/reactivity/window';
+  import { innerHeight as viewportHeight, innerWidth as viewportWidth } from 'svelte/reactivity/window';
   import { page } from '$app/state';
   import { RESTORE_RECOVER_ID } from '../../app/device-db';
   import { finishingView } from '../backup/finishing';
@@ -64,9 +64,25 @@
   let topHeight = $state(0);
   let dockHeight = $state(0);
   const height = $derived(viewportHeight.current ?? 0);
+  // The Android keyboard shrinks the WebView. Its own caret scroll can then finish after
+  // ours, with the text behind the dock. Let navigation scroll with the page until the
+  // window grows back, even when focus moves straight from one field to another.
+  let fullHeight = 0;
+  let fullWidth = 0;
+  let reducedForField = $state(false);
+  $effect(() => {
+    const active = document.activeElement;
+    const width = viewportWidth.current ?? 0;
+    const field = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement;
+    reducedForField = phone.current && field && width === fullWidth && height < fullHeight;
+    if (!reducedForField) {
+      fullHeight = height;
+      fullWidth = width;
+    }
+  });
   const scrollTopBar = $derived(height > 0 && mastheadHeight + (phone.current ? dockHeight : 0) > height / 2);
   const pinnedTop = $derived(scrollTopBar ? Math.max(0, mastheadHeight - topHeight) : mastheadHeight);
-  const scrollDock = $derived(phone.current && height > 0 && (pinnedTop + dockHeight > height * .55 || dockHeight > height * .4));
+  const scrollDock = $derived(phone.current && height > 0 && (reducedForField || pinnedTop + dockHeight > height * .55 || dockHeight > height * .4));
   $effect(() => {
     const root = document.documentElement.style;
     root.setProperty('--bar-top', `${pinnedTop}px`);

@@ -420,3 +420,47 @@ test('large text on tablets keeps the editor and plan inside the available colum
   await expect(page.locator('#quick-title')).toBeVisible();
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(896);
 });
+
+test.describe('touch typing', () => {
+  test.use({ hasTouch: true });
+
+  test('the phone keyboard leaves the title and the first line of a journal entry clear at 200% text', async ({ page }) => {
+    // The Android WebView resizes after the field has focus. Its own caret scroll can then leave
+    // text under the sticky navigation. Do not scroll the page for the app after the resize.
+    const full = { width: 393, height: 758 };
+    await page.setViewportSize(full);
+    await firstRun(page, { name: 'Alex' });
+    await page.goto('/log/new');
+    const title = page.locator('#entry-title');
+    const body = page.locator('#entry-text');
+    const dock = page.locator('.frame > .nav');
+    await expect(title).toBeVisible();
+    await setText(page, 200);
+    await page.evaluate(() => document.fonts.ready);
+    await expect(dock).toHaveCSS('position', 'sticky');
+    await title.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
+    await title.tap();
+    await expect(title).toBeFocused();
+    await page.setViewportSize({ width: full.width, height: 474 });
+    await page.keyboard.type('Beach walk');
+    await expect(dock).toHaveCSS('position', 'relative');
+    await expect.poll(() => title.evaluate(el => {
+      const b = el.getBoundingClientRect();
+      return [b.top + 1, b.bottom - 1].every(y => document.elementFromPoint(b.x + b.width / 2, y) === el);
+    })).toBe(true);
+    await page.keyboard.press('Tab');
+    await expect(body).toBeFocused();
+    await page.keyboard.type('A blue stone');
+    await expect(dock).toHaveCSS('position', 'relative');
+    await expect.poll(() => body.evaluate(el => {
+      const b = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      const y = b.top + parseFloat(style.paddingTop) + parseFloat(style.lineHeight) / 2;
+      return document.elementFromPoint(b.x + b.width / 2, y) === el;
+    })).toBe(true);
+    await page.setViewportSize(full);
+    await expect(dock).toHaveCSS('position', 'sticky');
+    await expect(title).toHaveValue('Beach walk');
+    await expect(body).toHaveValue('A blue stone');
+  });
+});
