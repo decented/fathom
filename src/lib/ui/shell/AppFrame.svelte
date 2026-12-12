@@ -105,8 +105,15 @@
   const RING_ROOM = 8; // theme.css --ring-room
   const RING_LEAST = 5; // the outline on paper: 3px and its 2px offset
   let byKeyboard = false;
-  function keepRingClear(event: FocusEvent): void {
+  function handleMainFocus(event: FocusEvent): void {
     const el = event.target;
+    // WebView can finish sizing the first page without a resize event. Measure before the
+    // keyboard opens so that its first resize isn't mistaken for a rotation. Moving between
+    // fields with the keyboard already open must keep the original, unobscured height.
+    if (!reducedForField && (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) {
+      fullWidth = window.innerWidth;
+      fullHeight = window.innerHeight;
+    }
     // A date or time field is the focus's host while a part inside it has the ring, and does not always match :focus-visible itself (it does not when Shift+Tab enters it).
     if (!byKeyboard || !(el instanceof HTMLElement) || !(el.matches(':focus-visible') || (el instanceof HTMLInputElement && /^(date|time|datetime-local|month|week)$/.test(el.type)))) return;
     scrollFieldClear(el);
@@ -214,7 +221,7 @@
     </ul>
   </nav>
 
-  <main id="main" tabindex="-1" onfocusin={keepRingClear}>
+  <main id="main" tabindex="-1" onfocusin={handleMainFocus}>
     <RemovedNotice />
     {#if import.meta.env.VITE_FATHOM_TARGET === 'android'}
       {#await part(import('../calendar/capture/AndroidShare.svelte')) then share}{#if share}<share.default />{/if}{/await}

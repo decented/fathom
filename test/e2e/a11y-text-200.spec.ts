@@ -463,4 +463,41 @@ test.describe('touch typing', () => {
     await expect(title).toHaveValue('Beach walk');
     await expect(body).toHaveValue('A blue stone');
   });
+
+  test('the first keyboard opening uses the settled phone width when setup reported a wider window', async ({ page }) => {
+    const full = { width: 393, height: 758 };
+    await page.setViewportSize(full);
+    // The first frame of the Android WebView reported 444px. Its width settled without a resize
+    // event before the title received focus. The first resize event was the keyboard opening.
+    await page.addInitScript(() => {
+      const original = Object.getOwnPropertyDescriptor(window, 'innerWidth')!;
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 444 });
+      window.addEventListener('test-width-settled', () => Object.defineProperty(window, 'innerWidth', original), { once: true });
+    });
+    await firstRun(page, { name: 'Alex' });
+    await setText(page, 200);
+    await nav(page, '/log');
+    await page.locator('a[href="/log/new"]').first().click();
+    const title = page.locator('#entry-title');
+    await expect(title).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    expect(await page.evaluate(() => innerWidth)).toBe(444);
+    await page.evaluate(() => window.dispatchEvent(new Event('test-width-settled')));
+    expect(await page.evaluate(() => innerWidth)).toBe(full.width);
+    await title.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
+    await title.tap();
+    await expect(title).toBeFocused();
+    const dock = page.locator('.frame > .nav');
+    await expect(dock).toHaveCSS('position', 'sticky');
+    await page.setViewportSize({ width: full.width, height: 474 });
+    await page.keyboard.type('Walking');
+    await expect(dock).toHaveCSS('position', 'relative');
+    await expect.poll(() => title.evaluate(el => {
+      const b = el.getBoundingClientRect();
+      return [b.top + 1, b.bottom - 1].every(y => document.elementFromPoint(b.x + b.width / 2, y) === el);
+    })).toBe(true);
+    await page.setViewportSize(full);
+    await expect(dock).toHaveCSS('position', 'sticky');
+    await expect(title).toHaveValue('Walking');
+  });
 });
