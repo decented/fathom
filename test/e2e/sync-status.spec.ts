@@ -75,6 +75,7 @@ for (const scheme of ['light', 'dark'] as const) {
     test('restored mode2 publishes on its own; once stopped it shows configured targets and honest quorum/refusal metadata without transport or retry mutation', async ({ page }) => {
       await watchNetwork(page);
       const file = await makeStatusFixture(tempDir('sync-status-mode2'), 'mode2'); await restoreFile(page, file);
+      await expect(page.getByText('A signature confirms a change. Check uploads in Sync details.', { exact: true })).toBeVisible();
       await openSection(page, 'storage');
       await expect(page.getByText('Public relays and media servers', { exact: true })).toBeVisible();
       for (const endpoint of STATUS_RELAYS) await expect(page.getByText(endpoint, { exact: true })).toBeVisible();
@@ -139,6 +140,10 @@ for (const scheme of ['light', 'dark'] as const) {
 
     test('restored own-backend addresses stay unsupported and never look like active mode2 connections', async ({ page }) => {
       await watchNetwork(page); await restoreFile(page, await makeStatusFixture(tempDir('sync-status-backend'), 'mode3'));
+      const header = page.getByRole('banner');
+      await expect(header.getByRole('link', { name: 'Sync unavailable', exact: true })).toBeVisible();
+      await expect(header.getByText('Up to date on this device')).toHaveCount(0);
+      await expect(page.getByText('You chose your own backend. This version of Fathom cannot connect to it yet.', { exact: true })).toBeVisible();
       for (const section of ['storage', 'sync'] as const) {
         await openSection(page, section); await expect(page.getByText('Own backend', { exact: true })).toBeVisible();
         await expect(page.getByText(BACKEND_RELAY, { exact: true })).toBeVisible(); await expect(page.getByText(BACKEND_MEDIA, { exact: true })).toBeVisible();

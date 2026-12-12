@@ -91,7 +91,7 @@ test('the online block check: nothing before the press, then a match, a mismatch
   await nav(page, '/');
   await runBatch(page);
   await expect.poll(batches, { message: 'the device asked its signer for a batch' }).toBeGreaterThan(before);
-  await expect(page.getByText('Everything is confirmed')).toBeVisible();
+  await expect(page.getByText('No changes from this device are waiting for confirmation.')).toBeVisible();
   await nav(page, '/timeline');
   await page.getByRole('link', { name: 'Make an evidence file' }).click();
   await page.getByRole('checkbox', { name: /Evidence entry/ }).check();

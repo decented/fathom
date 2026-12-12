@@ -15,12 +15,12 @@ test('timeline states: not yet confirmed, then confirmed after the batch', async
   const item = page.locator('li.item', { hasText: 'Timeline entry' });
   await expect(item).toContainText('Not yet confirmed');
   await nav(page, '/');
-  await expect(page.getByText('Not yet confirmed: 1')).toBeVisible();
+  await expect(page.getByText('Changes from this device waiting for confirmation: 1')).toBeVisible();
 
   await runBatch(page);
   await expect.poll(batches, { message: 'the device asked its signer for a batch' }).toBeGreaterThan(before);
 
-  await expect(page.getByText('Everything is confirmed')).toBeVisible();
+  await expect(page.getByText('No changes from this device are waiting for confirmation.')).toBeVisible();
   await nav(page, '/timeline');
   await expect(item).toContainText('Confirmed');
   await expect(item).not.toContainText('Not yet confirmed');

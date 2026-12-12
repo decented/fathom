@@ -48,7 +48,7 @@ test('an evidence file made on the timeline checks on /verify in a fresh browser
   await nav(page, '/');
   await runBatch(page);
   await expect.poll(batches, { message: 'the device asked its signer for a batch' }).toBeGreaterThan(before);
-  await expect(page.getByText('Everything is confirmed')).toBeVisible();
+  await expect(page.getByText('No changes from this device are waiting for confirmation.')).toBeVisible();
 
   await nav(page, '/timeline');
   await page.getByRole('link', { name: 'Make an evidence file' }).click();
@@ -129,7 +129,7 @@ for (const scheme of ['light', 'dark'] as const) {
     await nav(page, '/');
     await runBatch(page);
     await expect.poll(batches, { message: 'the device asked its signer for a batch' }).toBeGreaterThan(before);
-    await expect(page.getByText('Everything is confirmed')).toBeVisible();
+    await expect(page.getByText('No changes from this device are waiting for confirmation.')).toBeVisible();
     await nav(page, '/timeline');
     await page.getByRole('link', { name: 'Make an evidence file' }).click();
     await expect(page.getByRole('heading', { level: 1, name: 'Evidence file' })).toBeVisible();

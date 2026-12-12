@@ -11,7 +11,7 @@
   const localOnly = $derived(profile?.role === 'adult' && record?.storage.mode === 1
     && record.devices[profile.person]?.length === 1 && record.devices[profile.person]?.[0] === profile.device);
 
-  const indicator = $derived(syncIndicator(shell.snap.sessionState?.scheduler ?? null, shell.snap.sessionState?.signerNeedsTap === true));
+  const indicator = $derived(syncIndicator(record ? shell.snap.sessionState?.scheduler ?? null : null, shell.snap.sessionState?.signerNeedsTap === true, record?.storage.mode));
 </script>
 
 <a class="sync" data-kind={localOnly ? 'device' : indicator.kind} href={localOnly ? '/settings/this-device' : SYNC_PANEL_HREF}>
@@ -19,6 +19,10 @@
   <span class="label">
     {#if localOnly}
       {t('sync.thisDevice')}
+    {:else if indicator.kind === 'unknown'}
+      {t('today.syncDetails')}
+    {:else if indicator.kind === 'unavailable'}
+      {t('sync.unavailable')}
     {:else if indicator.kind === 'synced'}
       {t('sync.synced')}
     {:else if indicator.kind === 'syncing'}
@@ -78,11 +82,11 @@
   [data-kind='offline'] .glyph::before {
     content: '\2212';
   }
-  [data-kind='problem'] .glyph {
+  :is([data-kind='problem'], [data-kind='unavailable']) .glyph {
     color: var(--danger);
     border-radius: 0.2rem;
   }
-  [data-kind='problem'] .glyph::before {
+  :is([data-kind='problem'], [data-kind='unavailable']) .glyph::before {
     content: '!';
   }
 </style>

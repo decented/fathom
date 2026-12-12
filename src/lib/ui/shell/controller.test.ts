@@ -627,6 +627,13 @@ describe('sync indicator (spec 15 §1)', () => {
   const sched = (o: Partial<SchedulerState>): SchedulerState => ({ busy: false, current: null, offline: false, waiting: [], rounds: 1, lastRoundAt: 1, ...o });
   const w = (reason: 'offline' | 'signer-asleep' | 'signer-refused' | 'cant-reach-signer' | 'no-guardian-link' | 'child-busy' | 'working') => ({ what: 'batch', reason, since: 0 });
 
+  it('does not show a success mark before loading or for an unsupported backend', () => {
+    expect(syncIndicator(null)).toEqual({ kind: 'unknown' });
+    expect(syncIndicator(null, true)).toEqual({ kind: 'problem' });
+    expect(syncIndicator(sched({}), false, 3)).toEqual({ kind: 'unavailable' });
+    expect(syncIndicator(sched({}), false, 2)).toEqual({ kind: 'synced' });
+  });
+
   it('maps the scheduler state', () => {
     expect(syncIndicator(sched({}))).toEqual({ kind: 'synced' });
     expect(syncIndicator(sched({ busy: true }))).toEqual({ kind: 'syncing' });

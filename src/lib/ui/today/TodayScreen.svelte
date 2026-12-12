@@ -194,7 +194,11 @@
       <section class="sync" aria-labelledby="sync-h">
         <h2 id="sync-h" tabindex="-1" bind:this={syncHeading}>{t('sync.title')}</h2>
         <ul>
-          {#if panel.storageMode === 1}<li>{t('today.syncMode1')}</li>{/if}
+          {#if panel.storageMode === 1}
+            <li>{t('today.syncMode1')}</li>
+          {:else if panel.storageMode === 3}
+            <li>{t(profile?.role === 'adult' ? 'solo.storage.backendUnavailable' : 'storage.backendUnavailable')}</li>
+          {/if}
           {#if backup.loadFailed}
             <li>
               <span role="alert">{t('backup.historyFailed')}</span>
@@ -204,6 +208,7 @@
             <li>{saved.lastExportAt !== null ? t('backup.lastExport', { date: longDate(dateIn(saved.lastExportAt, clock.tz)) }) : t('backup.never')}</li>
           {/if}
           <li>{panel.unconfirmed === 0 ? t('today.allConfirmed') : t('today.unconfirmed', { count: panel.unconfirmed })}</li>
+          {#if panel.storageMode === 2}<li>{t('today.checkUploads')}</li>{/if}
         </ul>
         <a href={SYNC_PANEL_HREF}>{t('today.syncDetails')}</a>
       </section>
