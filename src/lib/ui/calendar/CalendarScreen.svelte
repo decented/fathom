@@ -9,8 +9,8 @@
   import { getLocale } from '../../paraglide/runtime.js';
   import { calendarAccess } from '../../app/audience-access';
   import { canCreateCalendarEvents } from '../../app/calendar-audience';
-  import { dateNumber, exportCalendarFile } from '../../core/calendar';
-  import { saveDeviceIcs } from '../device-files';
+  import { dateNumber } from '../../core/calendar';
+  import { saveCalendarView } from './export';
   import { calendarView, namedCalendars, type CalendarDay, type CalendarRowType } from '../../views/calendar';
   import { hiddenCalendars, setCalendarShown, withoutHidden } from '../../app/calendar-layers';
   import { dateIn } from '../../views';
@@ -45,6 +45,7 @@
   const mayCreate = $derived(live.value !== null && live.value !== undefined && canCreateCalendarEvents(live.value, viewer));
   let selectedPeople = $state<string[] | null>(null);
   let selectedTypes = $state<CalendarRowType[]>(['event', 'deadline', 'log']);
+  let exporting = $state(false);
   let exportFailed = $state(false);
   let exportLeftOut = $state<readonly string[]>([]);
   let drafts = $state<DraftSummary[]>([]), discarding = $state<DraftSummary|null>(null);
@@ -186,16 +187,14 @@
   const toggleType = (kind: CalendarRowType) => { selectedTypes = selectedTypes.includes(kind) ? selectedTypes.filter((v) => v !== kind) : [...selectedTypes, kind]; };
 
   async function download(): Promise<void> {
-    if (!view || waitingForLayers) return;
+    if (!view || waitingForLayers || exporting) return;
+    exporting = true;
     exportFailed = false;
     exportLeftOut = [];
     try {
-      const dtstamp = new Date().toISOString().replaceAll('-', '').replaceAll(':', '').replace(/\.\d{3}Z$/, 'Z');
-      // A series whose last dates cannot be worked out is left out of the file and named; the rest is exported.
-      const file = exportCalendarFile(view.exportView, { dtstamp });
-      await saveDeviceIcs(window, file.ics, `fathom-calendar-${route.date}.ics`);
-      exportLeftOut = file.skipped.map((series) => series.summary);
+      exportLeftOut = await saveCalendarView(window, view.exportView, route.date);
     } catch { exportFailed = true; }
+    finally { exporting = false; }
   }
 </script>
 
@@ -206,7 +205,7 @@
     <h1 tabindex="-1" use:focusOnMount>{t('nav.calendar')}</h1>
     <div class="actions">
       {#if guardian && !shell.editsHeld}{#if mayCreate}<a class="button primary" href={`/calendar/new?date=${route.date}&from=${from}`}>{t('calendar.newEvent')}</a><a class="button" href={`/calendar/new?capture=1&from=${from}`}>{t('capture.action')}</a>{:else}<p role="note">{t('calendar.audience.managerCreates')}</p>{/if}{/if}
-      <button type="button" onclick={download} aria-describedby={exportingHidden ? 'export-hidden' : undefined} disabled={view === null || waitingForLayers}>{t('calendar.export')}</button>
+      <button type="button" onclick={download} aria-describedby={exportingHidden ? 'export-hidden' : undefined} aria-busy={exporting} disabled={view === null || waitingForLayers || exporting}>{t('calendar.export')}</button>
     </div>
   </header>
   {#if exportingHidden}<p id="export-hidden" role="note">{t('calendar.exportHidden')}</p>{/if}
@@ -277,7 +276,7 @@
     <p role="status">{live.value ? t('calendar.unavailable') : t('common.loading')}</p>
   {:else}
     {#if view.issues.length > 0}<p role="status">{t('calendar.someUnavailable')}</p>{/if}
-    {#each view.cutShort as series (`${series.owner}:${series.id}`)}<p role="note">{t('calendar.lastDatesHidden', { title: series.summary })}</p>{/each}
+    {#each withoutHidden(view.cutShort, displayHidden) as series (`${series.owner}:${series.id}`)}<p role="note">{t('calendar.lastDatesHidden', { title: series.summary })}</p>{/each}
     {#each layer.tooLong as series (series.key)}<p role="note">{t('calendar.lastDatesHidden', { title: series.summary })}</p>{/each}
     {#if !waitingForLayers && withoutHidden(view.rows, hidden).length === 0 && layerRows.length === 0}<p class="empty" role="status">{t('calendar.empty')}</p>{/if}
     <div class:grid-scroll={route.view === 'month' || route.view === 'week'}>

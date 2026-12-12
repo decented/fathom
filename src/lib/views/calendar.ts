@@ -120,7 +120,7 @@ export interface CalendarView {
   /** A series whose last dates in the range cannot be told (core recurrence's `EXPAND_REACH`): the dates that can are in `rows`; the screen names the series. */
   cutShort: CalendarCutShort[];
 }
-export interface CalendarCutShort { owner: string; id: string; summary: string }
+export interface CalendarCutShort { owner: string; id: string; summary: string; calendar?: NamedCalendar }
 
 const cmp = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
 const qualified = (owner: string, id: string): string => `${owner}:${id}`;
@@ -370,7 +370,8 @@ export function calendarView(snap: Snapshot, viewer: string, options: CalendarVi
       const allowance = source.copied ? access?.copyWalkAllowance?.({ owner: source.owner, id: source.id }) ?? copyWalkAllowance(source.walkBucket) : undefined;
       const expanded = occurrences(source.event, range, allowance);
       const cutHere = expanded.tooLong && peopleMatch(source.event.participants, selected);
-      if (cutHere) cutShort.push({ owner: source.owner, id: source.id, summary: source.event.summary });
+      // The warning contains the event title. It follows the same layer as the occurrence, even when no date could be drawn.
+      if (cutHere) cutShort.push({ owner: source.owner, id: source.id, summary: source.event.summary, ...(source.calendar ? { calendar: source.calendar } : {}) });
       const rows = expanded.list.map((o) => eventRow(snap, source, o, options.tz)).filter((r) => overlaps(r.date, r.endDate, range) && peopleMatch(r.occurrence.participants, selected));
       // A copy cut short with no date drawn still reaches Export, which leaves it out and names it; a series with no date in the range at all does not.
       if (rows.length === 0 && !(cutHere && allowance)) continue;

@@ -107,7 +107,7 @@ Field names follow iCalendar so ICS export loses nothing.
 - Times use `TZID` with the stored IANA zone; all-day events use `VALUE=DATE`.
 - A control character in event or deadline text is written as a space (decided 2026-11-10, review round; as built after an independent review in November 2026); a tab is kept and a line break is escaped. One such character no longer fails the whole export.
 - Fathom's calendar facts are Fathom's own private, encrypted fact type, not NIP-52 calendar events (those are public).
-- A series too long to tell in full (§11, "Bounded expansion") is left out of the file whole, and the screen names it: "<its name> was left out of the file: its last dates can't be worked out." One such series never stops the rest of the calendar being exported.
+- A series too long to tell in full (§11, "Bounded expansion") is left out of the file whole, and the screen names it: "<its name> was left out of the file: its last dates can't be worked out." One such series never stops the rest of the calendar being exported. Cancelling the file picker does not report omissions from a file that was never saved.
 - **ICS import** comes in with capture (§12), as a one-off file import: there is no subscription and no sync. An imported repeat rule that goes beyond the v1 subset is simplified where that keeps the same dates, and refused with an explanation where it does not (decided 2026-11-26, owner; was "not in v1").
 
 ## 10. The log is calendar-aware
@@ -246,7 +246,7 @@ Besides the family calendar, a guardian or solo adult makes named calendars ("Pa
   - Moving an event between calendars is an edit of the field.
   - An audience change keeps the field.
 - **Limits.** At most 32 named calendars per vault. An event goes only in a calendar of its own vault. When a guardian edits another guardian's event, the Calendar select lists the **event owner's** calendars.
-- Layer changes on the same device and profile are saved in tap order. Reopening Calendar waits for queued layer changes. If the choices cannot be loaded, named events stay hidden and Export is unavailable until a retry succeeds. If the current view contains events from a hidden calendar, a note by Export explains that those events will be included.
+- Layer changes on the same device and profile are saved in tap order. A hidden layer also hides any warning that names one of its long series on the calendar screen. Reopening Calendar waits for queued layer changes. If the choices cannot be loaded, named events stay hidden and Export is unavailable until a retry succeeds. If the current view contains events from a hidden calendar, a note by Export explains that those events will be included.
 - **Layers.** Shown or hidden is device-local per profile, with shown as the default. Hiding is a view only: reminders, export and the duplicate check (§12) still see the events.
 - **Row label.** The row carries the calendar's name, as community rows carry the community's name.
 - **Editor.**

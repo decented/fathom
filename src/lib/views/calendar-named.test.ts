@@ -3,7 +3,7 @@ import { scenario } from '../../../test/fixtures/scenario';
 import { itemId, withCreatedAt, withL } from '../../../test/fixtures/views';
 import { shuffled } from '../../../test/shuffle';
 import { buildLedger, buildModel, epochId, tierKey, type Snapshot, type VerifiedEvent } from '../core';
-import { exportCalendar } from '../core/calendar';
+import { addDays, exportCalendar } from '../core/calendar';
 import { calendarEventDetail, calendarSources, calendarView, namedCalendars, type CalendarAccess, type CalendarViewOptions } from './calendar';
 import { reminderPlan, DEFAULT_REMINDER_PREFERENCES } from '../app/reminders';
 import { withoutHidden } from '../app/calendar-layers';
@@ -41,6 +41,19 @@ const OTHER_CAL = itemId(41);
 describe('named calendars in the calendar view (spec 09 §14)', () => {
   const calendar = (w: ReturnType<typeof setup>, owner: 'mum' | 'dad', id = CAL, name = 'Swimming', audience = owner === 'mum' ? MUM_AUD : DAD_AUD) =>
     w.s.fact(owner === 'mum' ? 'mumPhone' : 'dadPhone', owner, 'audience', { type: 'cal.calendar', item: id, op: 'create', set: { name, audience } });
+
+  it('hides the title in a long-series warning with the event’s calendar layer', () => {
+    const w = setup();
+    calendar(w, 'mum');
+    const last = addDays('2000-01-01', 19999);
+    w.event('mum', itemId(1), { calendar: CAL, summary: 'Private lesson', start: { date: '2000-01-01', time: '10:00', tz: 'Europe/London' }, rrule: 'FREQ=DAILY;COUNT=20000' });
+    w.override('mum', itemId(2), { recurrence_id: addDays(last, 2), summary: 'Changed' });
+    const view = calendarView(w.snapshot(), w.mum, { view: 'month', date: last, tz: 'Europe/London' }, w.access);
+    expect(view.cutShort.map((s) => s.summary)).toEqual(['Private lesson']);
+    expect(withoutHidden(view.events, new Set([CAL]))).toEqual([]);
+    expect(withoutHidden(view.cutShort, new Set([CAL]))).toEqual([]);
+    expect(withoutHidden(view.cutShort, new Set([OTHER_CAL]))).toHaveLength(1);
+  });
 
   it('labels a row with the calendar it is in, and the row and the detail agree', () => {
     const w = setup(); calendar(w, 'mum'); w.event('mum', itemId(1), { calendar: CAL }); w.event('mum', itemId(2), { summary: 'Family one' });

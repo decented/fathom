@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { saveCalendarView } from './calendar/export';
 import { beginDeviceExport, pickDeviceExport, saveDeviceIcs } from './device-files';
 
 // Actual desktop file adapter, fake native IPC: a dialog may finish after the
@@ -94,6 +95,20 @@ describe('completed device file saves', () => {
     const invoke = vi.fn(async () => null);
     expect(await beginDeviceExport(nativeWindow(invoke), 'suggested.fathom')).toBeNull();
     expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('names omitted series after saving a calendar file, but gives no file report if the picker was cancelled', async () => {
+    vi.stubEnv('VITE_FATHOM_TARGET', 'desktop');
+    const date = '2026-10-18';
+    const view = { events: [{ eventId: 'series', summary: 'Swimming', start: { date } }], deadlines: [], cut: new Set(['series']) };
+    const cancelled = vi.fn(async () => null);
+    expect(await saveCalendarView(nativeWindow(cancelled), view, date)).toEqual([]);
+    expect(cancelled.mock.calls).toHaveLength(1);
+    const saved = vi.fn(async (command: string) => command === 'files_begin_save'
+      ? { ticket: 'test-ics-ticket', name: 'suggested.ics' }
+      : command === 'files_finish' ? 'chosen.ics' : null);
+    expect(await saveCalendarView(nativeWindow(saved), view, date)).toEqual(['Swimming']);
+    expect(saved.mock.calls.map(([command]) => command)).toEqual(['files_begin_save', 'files_write', 'files_finish']);
   });
 
   it('keeps the selected desktop calendar filename in the completed result', async () => {
