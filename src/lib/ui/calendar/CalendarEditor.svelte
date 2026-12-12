@@ -141,7 +141,15 @@
     if (!alive || s.closed) return;
     form = initial;
     const initialJson = JSON.stringify(initial);
-    stopTracking = s.drafts.track(draftId, () => completed || !form || (!chosen && JSON.stringify(form) === initialJson) ? null : ({ kind:eventId ? 'calendar-edit' : 'calendar-new', owner, fields:{item:id,form:$state.snapshot(form),base,related,scope,recurrenceId,nextId},media:[] }), {
+    stopTracking = s.drafts.track(draftId, purpose => {
+      if (completed || !form) return null;
+      const checkTarget = eventId && purpose === 'erasure';
+      if (!chosen && !checkTarget && JSON.stringify(form) === initialJson) return null;
+      return {
+        kind: eventId ? 'calendar-edit' : 'calendar-new', owner,
+        fields: { item: id, form: $state.snapshot(form), base, related, scope, recurrenceId, nextId }, media: [],
+      };
+    }, {
       resumed: chosen ? { hashes: [] } : undefined,
       onWriteFailure: (failed) => { draftFailed = failed; },
     });

@@ -82,13 +82,14 @@ export interface Drafts {
   /** One draft with its media, or null when it is missing or unreadable. `lost` counts media whose blob could not be read. */
   read(id: string): Promise<{ body: DraftBody; lost: number } | null>;
   /**
-   * An editor is open for `id`: `body()` is its current state (null: nothing worth keeping). Returns the function that stops tracking, after a final flush.
+   * Return the current state for a write, or null when nothing has changed. For an erasure check, include an
+   * unchanged edit so its target and media can be checked before the first keystroke. Stopping triggers a final flush.
    * `resumed` is given by the editor that was started from this draft (spec 07 §7): the draft, with the media rows named by `hashes`, is already in the
    * store, so it counts as written and an editor that comes back to the stored entry deletes it. Only the editor that used the draft says so; a draft
    * that was merely read, or read and not used, is never marked. The current editor can show a warning if autosave
    * fails, and clear it after a successful write. A replacement editor never receives the earlier one's callbacks.
    */
-  track(id: string, body: () => DraftBody | null, opts?: { resumed?: { hashes: readonly string[] }; onWriteFailure?(failed: boolean): void }): () => void;
+  track(id: string, body: (purpose: 'write' | 'erasure') => DraftBody | null, opts?: { resumed?: { hashes: readonly string[] }; onWriteFailure?(failed: boolean): void }): () => void;
   /** True while an editor is tracked for `id`: the draft is open on this screen right now. */
   tracking(id: string): boolean;
   /** The tracked editor changed: write it in 3 seconds, restarting the wait. */
@@ -221,7 +222,7 @@ export function createDrafts(deps: DraftsDeps): Drafts {
     discarding?: boolean;
     onWriteFailure?: (failed: boolean) => void;
     revision?: symbol;
-    body: () => DraftBody | null;
+    body: (purpose: 'write' | 'erasure') => DraftBody | null;
     cancel: (() => void) | null;
     /** The content planned for the next flush. Only a successful write leaves the pending set. */
     last: string | null;
@@ -242,7 +243,7 @@ export function createDrafts(deps: DraftsDeps): Drafts {
    * IndexedDB puts and deletes, so it needs no key and may run after the key has been zeroed. Null when there is nothing to do.
    */
   function plan(id: string, t: Tracked): (() => Promise<void>) | null {
-    const body = t.body();
+    const body = t.body('write');
     if (!deps.writable() || key === null || closed) return null;
     const pending = t.pending;
     if (body === null) {
@@ -520,7 +521,7 @@ export function createDrafts(deps: DraftsDeps): Drafts {
       };
       // A newly edited item may have no row yet. Cancel its debounce before close can seal it.
       for (const [id, editor] of tracked) {
-        const body = editor.body();
+        const body = editor.body('erasure');
         if (body && obsolete(id, body)) void drop(id);
       }
       const p = (async () => {

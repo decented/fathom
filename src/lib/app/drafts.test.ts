@@ -460,6 +460,27 @@ describe('drafts during navigation, erasure and locking', () => {
     expect(await s.store.drafts()).toEqual([]);
   });
 
+  it('stops tracking an unchanged event on erasure and leaves other edits available', async () => {
+    const s = await setup(), d = s.make(), id = idOf(57), other = idOf(58);
+    await d.open();
+    let changed = false;
+    for (const [draft, item] of [[id, idOf(59)], [other, idOf(60)]] as const) {
+      d.track(draft, purpose => !changed && purpose !== 'erasure' ? null :
+        body('Event', { kind: 'calendar-edit', fields: { item } }));
+    }
+    await d.flush();
+    expect(await s.store.draftIds()).toEqual([]);
+    await d.erased({ events: [], blobs: [] }, (owner, item, type) => {
+      expect([owner, type]).toEqual([PERSON, 'cal.event']);
+      return item !== idOf(59);
+    });
+    changed = true;
+    d.touch(id);
+    d.touch(other);
+    await d.close();
+    expect(await s.store.draftIds()).toEqual([other]);
+  });
+
   it('does not let a replaced editor overwrite the new editor on debounce', async () => {
     const s = await setup(), d = s.make(), id = idOf(53);
     await d.open();

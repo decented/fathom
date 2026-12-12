@@ -183,7 +183,7 @@ export class EntryEditor {
   async start(): Promise<void> {
     await this.session.drafts.open();
     if (this.disposed) return;
-    this.untrack = this.session.drafts.track(this.id, () => this.draftBody(), {
+    this.untrack = this.session.drafts.track(this.id, purpose => this.draftBody(purpose), {
       resumed: this.resumedHashes === null ? undefined : { hashes: this.resumedHashes },
       onWriteFailure: (failed) => { this.draftFailed = failed; },
     });
@@ -199,10 +199,10 @@ export class EntryEditor {
   }
 
   /** What is worth keeping, or null when there is nothing (an empty new entry, or an edit that has not changed anything). */
-  draftBody(): DraftBody | null {
+  draftBody(purpose: 'write' | 'erasure' = 'write'): DraftBody | null {
     const nothing = this.turns.length === 0 && (this.guide === null || (this.guide.answers.length === 0 && this.guide.input === '')) && this.text === '' && this.title.trim() === '' && this.media.length === 0 && this.projectIds.length === 0 && this.newProjects.length === 0;
     if (this.kind === 'new' && nothing) return null;
-    if (this.kind === 'edit' && this.newProjects.length === 0 && this.baseKey(this) === this.base) return null;
+    if (purpose === 'write' && this.kind === 'edit' && this.newProjects.length === 0 && this.baseKey(this) === this.base) return null;
     return {
       kind: this.kind,
       owner: this.owner,

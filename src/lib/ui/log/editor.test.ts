@@ -110,6 +110,24 @@ describe('an edit draft keeps what the entry said when the edit began (R9-01)', 
 describe('saving an edit of an entry that was deleted elsewhere (R9-03)', () => {
   // The words stay in the open editor. The stored draft stays only until the erasure reaches this device's drafts: it goes with the erasure (spec 07 §7,
   // `drafts.erased`, which the runtime wires to the core's erasures), while the words are still on screen.
+  it('stops tracking an unchanged edit erased before the first keystroke', async () => {
+    const s = setup();
+    const e = new EntryEditor(s.session, { kind: 'edit', owner: PERSON, id: ID, ...STORED }, PERSON);
+    await e.start();
+    expect(e.draftBody()).toBeNull();
+    await s.drafts.erased({ events: [], blobs: [] }, (owner, id, type) => {
+      expect([owner, id, type]).toEqual([PERSON, ID, 'entry']);
+      return false;
+    });
+    e.text = 'Words typed after the erasure';
+    e.changed();
+    await s.clock.advance(DRAFT_DEBOUNCE_MS);
+    expect(e.text).toBe('Words typed after the erasure');
+    e.dispose();
+    await s.drafts.close();
+    expect(await s.store.draftIds()).toEqual([]);
+  });
+
   it('says so, writes nothing, keeps the words on screen, and the stored draft goes with the erasure', async () => {
     const w = scenario();
     w.standardFamily();
