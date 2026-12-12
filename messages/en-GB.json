@@ -168,6 +168,7 @@
   "setup.invited.none": "No invitation found yet",
   "setup.child.waiting": "Waiting for {guardian} to finish",
   "setup.choice.invitedBrowser": "Open the invitation link in a browser. Joining from this app is still to come.",
+  "setup.choices.jump": "Jump to options",
   "setup.choices.label": "How would you like to start?",
   "setup.removed": "That set-up was removed. To stop it asking for signatures, open Signet, go to Settings, then Connections, and disconnect {npub} if it is still there.",
   "setup.removed.unknown": "That set-up was removed. To stop it asking for signatures, open Signet, go to Settings, then Connections, and disconnect its connection if it is still there.",

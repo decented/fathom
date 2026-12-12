@@ -22,6 +22,8 @@ Screens, navigation and first-run flows. Wording here is neutral; the UI uses th
 
 Browser tabs and history can remain visible outside an unlocked profile. Page titles name the screen in the current style. Personal names, item titles and calendar names belong in the page content, outside the document title.
 
+If the first choice is below the visible welcome screen, a shortcut moves focus to the first choice without activating it. The trial and connection information stays on the page before the choices.
+
 **Common start**: welcome (what Fathom is, in three lines; nothing about keys) → choose: "Set up Fathom", "I've been invited", "Set up a child's device", "Restore from a file".
 
 | Path | Steps |

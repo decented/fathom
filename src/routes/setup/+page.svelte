@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { t } from '$lib/ui/t';
   import { focusOnMount } from '$lib/ui/setup/focus';
   import RemovedNotice from '$lib/ui/setup/RemovedNotice.svelte';
@@ -7,23 +8,59 @@
 
   // The welcome screen (spec 15 §2): new setup, another device, restore, invitation and a child's device. Web and Android accept the existing invitation
   // paste route (M4 task 11c); desktop keeps its browser notice. A child's device is set up from a guardian's code (M4 task 10).
+
+  let welcome: HTMLElement;
+  let shortcut: HTMLDivElement;
+  let first: HTMLAnchorElement;
+  let jump = $state(false);
+
+  // At large text sizes, the Android trial and connection notices can fill several screens. Leave them readable
+  // before sign-in. Offer a shortcut only if the first action would be off the screen without it.
+  onMount(() => {
+    let frame = 0;
+    const measure = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const bottom = first.getBoundingClientRect().bottom + window.scrollY - shortcut.getBoundingClientRect().height;
+        jump = bottom > window.innerHeight;
+      });
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(welcome);
+    window.addEventListener('resize', measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', measure);
+      cancelAnimationFrame(frame);
+    };
+  });
+
+  function showChoices(): void {
+    first.focus({ preventScroll: true });
+    first.scrollIntoView({ block: 'start' });
+  }
 </script>
 
 <svelte:head>
   <title>{t('setup.welcome.title')}</title>
 </svelte:head>
 
-<main class="setup-page">
+<main class="setup-page" bind:this={welcome}>
   <RemovedNotice />
   <h1 tabindex="-1" use:focusOnMount>{t('setup.welcome.title')}</h1>
+  <div class="shortcut" bind:this={shortcut}>
+    {#if jump}
+      <button type="button" onclick={showChoices} aria-controls="setup-choices">{t('setup.choices.jump')}</button>
+    {/if}
+  </div>
   <p>{t('setup.welcome.line1')}</p>
   <p>{t('setup.welcome.line2')}</p>
   <p>{t('setup.welcome.line3')}</p>
   {#if import.meta.env.VITE_FATHOM_TARGET === 'android'}<TrialNotice /><TrialNotice kind="signers" />{/if}
 
   <h2 class="visually-hidden">{t('setup.choices.label')}</h2>
-  <ul class="choices">
-    <li><a class="button primary" href="/setup/sign-in">{t('setup.choice.new')}</a></li>
+  <ul id="setup-choices" class="choices">
+    <li><a class="button primary" bind:this={first} href="/setup/sign-in">{t('setup.choice.new')}</a></li>
     {#if canScanSetupCode(navigator.userAgent)}
       <li>
         <a class="button add-device" href="/setup/device" aria-describedby="add-device-help">{t('setup.device.target.title')}</a>
@@ -46,6 +83,20 @@
 </main>
 
 <style>
+  h1 { margin-bottom: 0; }
+  .shortcut { display: flow-root; }
+  .shortcut button {
+    margin-top: .75rem;
+    padding-inline: 0;
+    background: transparent;
+    border: 0;
+    color: var(--link);
+    text-decoration: underline;
+    text-underline-offset: .15em;
+    max-width: 100%;
+  }
+  .primary { scroll-margin-top: .5rem; }
+
   /* Keep the short explanation in view when Tab reaches the second choice at large text sizes. */
   .add-device {
     scroll-margin-bottom: min(5rem, 45vh);

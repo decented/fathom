@@ -23,6 +23,29 @@ async function setText(page: Page, percent: number): Promise<void> {
   await page.evaluate((value) => { document.documentElement.style.fontSize = `${value}%`; }, percent);
 }
 
+test('a welcome screen with the first choice below the fold offers a keyboard shortcut without starting setup', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto('/setup');
+  const first = page.getByRole('link', { name: 'Set up Fathom', exact: true });
+  const jump = page.getByRole('button', { name: 'Jump to options' });
+  await expect(first).toBeVisible();
+  await setText(page, 200);
+  await expect(first).not.toBeInViewport();
+  await expect(jump).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press('Tab');
+  await expect(jump).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(first).toBeFocused();
+  await expect(first).toBeInViewport({ ratio: 1 });
+  await expect(page).toHaveURL(/\/setup$/);
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('link', { name: 'Set up this device', exact: true })).toBeFocused();
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await setText(page, 100);
+  await expect(jump).toHaveCount(0);
+  await expect(first).toBeInViewport({ ratio: 1 });
+});
+
 test('the welcome screen explains how to add this device at 200% text on a small phone', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 640 });
   await page.emulateMedia({ reducedMotion: 'reduce' });
