@@ -1,9 +1,7 @@
 import { type DeviceDb, lastExportKey, reminderDismissedKey, reminderOffKey } from '../../app/device-db';
 
-// The export reminder (spec 15 §2: "export reminder after the first week of entries"; 05 §1 mode 1: "Fathom reminds people to make one"; 05 §9: weekly in
-// mode 1, "can be turned off"). The state lives in the device settings (spec 05 §4), as decimal seconds or the text '1', so Settings (Task 19) and
-// the export (Task 20) read and write the same keys: Task 20 writes `lastExportKey(profileId)` after a verified export; Task 19's Backup section switches the
-// reminder back on with `setReminderOff(db, profileId, false)`.
+// Backup reminders are in-app prompts, separate from scheduled event notifications. They share
+// the device settings recorded by manual and automatic exports (spec 05 §9, 15 §2).
 
 // Each person exports their own data, so the three keys are per profile (spec 05 §4): `<name>:<profile id>`, and a second profile on a shared device has its own reminder.
 
@@ -23,7 +21,10 @@ export interface ExportState {
 
 /** A setting as seconds; anything that is not a plain non-negative whole number counts as nothing saved. */
 function seconds(raw: string | null): number | null {
-  return raw !== null && /^\d{1,15}$/.test(raw) ? Number(raw) : null;
+  if (raw === null || !/^\d{1,15}$/.test(raw)) return null;
+  const at = Number(raw);
+  // The view formats a four-digit year. A corrupt value must not break Today or Backup.
+  return at <= 253_402_300_799 ? at : null;
 }
 
 export async function readExportState(db: Reader, profileId: string): Promise<ExportState> {
@@ -31,28 +32,33 @@ export async function readExportState(db: Reader, profileId: string): Promise<Ex
   return { lastExportAt: seconds(last), dismissedAt: seconds(dismissed), off: off === '1' };
 }
 
-/** "Not now": the reminder comes back a week later. */
+/** "Not now": the next interval starts at dismissal. */
 export const dismissReminder = (db: Writer, profileId: string, nowSec: number): Promise<void> => db.putSetting(reminderDismissedKey(profileId), String(Math.max(0, Math.floor(nowSec))));
 
-/** On or off (spec 05 §9 "can be turned off"). Turning it on clears nothing else: a recent "not now" still holds it back until its week is over. */
+/** On or off (spec 05 §9 "can be turned off"). Turning it on clears nothing else: a recent dismissal still holds it back until the interval is over. */
 export const setReminderOff = (db: Writer, profileId: string, off: boolean): Promise<void> => db.putSetting(reminderOffKey(profileId), off ? '1' : null);
 
 export interface DueInput extends ExportState {
   nowSec: number;
   /** The signed time of the person's earliest entry, null with none (`TodayView.firstEntryAt`). */
   firstEntryAt: number | null;
-  /** The storage mode (spec 01 §3). Modes 2 and 3 remind monthly (05 §9) and arrive with sync (M4); only mode 1 is shown here. */
+  /** The storage mode (spec 01 §3). Weekly on one device, monthly in modes 2 and 3 (05 §9). */
   mode: 1 | 2 | 3;
   role: 'adult' | 'guardian' | 'child';
 }
 
-/**
- * Whether to show the reminder now: mode 1, an adult or guardian (spec 05 §9 "reminds a guardian"; a child never holds the export header), not
- * turned off, at least a week since the first entry, and at least a week since the later of the last export and the last "not now".
- */
+// The settings are instants. Keep their UTC time and clamp a missing day to the last day
+// of the following month, including leap years. Changing the device zone never restarts the wait.
+function nextMonth(at: number): number {
+  const next = new Date(at * 1000);
+  const day = next.getUTCDate();
+  next.setUTCMonth(next.getUTCMonth() + 2, 0);
+  next.setUTCDate(Math.min(day, next.getUTCDate()));
+  return next.getTime() / 1000;
+}
+
 export function exportReminderDue(i: DueInput): boolean {
-  if (i.mode !== 1 || i.role === 'child' || i.off || i.firstEntryAt === null) return false;
-  if (i.nowSec < i.firstEntryAt + WEEK_SEC) return false;
-  const last = Math.max(i.lastExportAt ?? 0, i.dismissedAt ?? 0);
-  return last === 0 || i.nowSec >= last + WEEK_SEC;
+  if (i.role === 'child' || i.off || i.firstEntryAt === null) return false;
+  const latest = Math.max(i.firstEntryAt, i.lastExportAt ?? 0, i.dismissedAt ?? 0);
+  return i.nowSec >= (i.mode === 1 ? latest + WEEK_SEC : nextMonth(latest));
 }

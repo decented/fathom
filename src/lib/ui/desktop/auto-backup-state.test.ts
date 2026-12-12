@@ -6,10 +6,10 @@ const status = (over: Partial<BackupStatus> = {}): BackupStatus => ({ enabled: t
 const view = (over: Partial<Parameters<typeof backupStateId>[0]> = {}) => ({ status: status(), busy: false, refused: false, unread: false, ...over });
 
 describe('what Settings says about automatic backup (spec 05 §9)', () => {
-  it('says something when the shell could not say, and nothing while it has not answered yet', () => {
+  it('distinguishes an unreadable status from a failed backup and an initial load', () => {
     expect(backupStateId(view({ status: null }))).toBeNull();
     expect(backupProblem(view({ status: null }))).toBe(false);
-    expect(backupStateId(view({ status: null, unread: true }))).toBe('backup.auto.state.failed');
+    expect(backupStateId(view({ status: null, unread: true }))).toBe('backup.auto.state.unread');
     expect(backupProblem(view({ status: null, unread: true }))).toBe(true);
   });
 

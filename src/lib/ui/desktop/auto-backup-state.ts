@@ -18,7 +18,7 @@ const FAILURES: Readonly<Record<string, MessageId>> = {
 };
 
 export function backupStateId(v: BackupView): MessageId | null {
-  if (v.status === null) return v.unread ? 'backup.auto.state.failed' : null;
+  if (v.status === null) return v.unread ? 'backup.auto.state.unread' : null;
   if (v.busy) return 'backup.auto.state.busy';
   if (v.refused) return 'backup.auto.state.refused';
   if (v.status.failure !== null) return FAILURES[v.status.failure] ?? 'backup.auto.state.failed';

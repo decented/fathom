@@ -500,9 +500,14 @@ describe('every message the storage screens can show (the catalogue, not only wh
   // Every quoted id the files name, including ones chosen by a condition (`t(cond ? 'a' : 'b')`), that is a message in the catalogue.
   const keys = new Set(files.flatMap((f) => [...readFileSync(`src/lib/ui/settings/${f}.svelte`, 'utf8').matchAll(/'([\w.]+)'/g)].map((m) => m[1] as string)).filter((k) => typeof catalogue[k] === 'string'));
 
-  it('the Today export reminder (shown in mode 1 only) does not say "on this device only" to a family that used relays', () => {
+  it('the weekly Today export reminder (mode 1) does not say "on this device only" to a family that used relays', () => {
     expect(catalogue['today.exportBody']).not.toMatch(/on this device only/i);
     expect(catalogue['today.exportBody']).toMatch(/what was already sent to them stays where it was sent/);
+  });
+  it('describes the monthly reminder without claiming sync is running or that the data is only on this device', () => {
+    expect(catalogue['today.exportSynced']).toMatch(/encrypted file/);
+    expect(catalogue['today.exportSynced']).not.toMatch(/this device|relays|sync/i);
+    expect(catalogue['backup.reminderHelpMonthly']).toMatch(/once a month/);
   });
   it('the oversize line names who can add a relay: a second guardian has no Storage section (spec 15 §5)', () => {
     expect(catalogue['sync.panel.tooLarge']).toMatch(/managing guardian/);

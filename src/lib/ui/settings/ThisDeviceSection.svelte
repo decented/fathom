@@ -4,7 +4,7 @@
   import { focusOnMount } from '../setup/focus';
   import { shell } from '../shell/shell.svelte';
   import { aiDisclosure, onlyKnownDevice } from '../log/writing-audience';
-  import { readExportState } from '../today/export-reminder';
+  import { backupStatus } from '../today/backup-status.svelte';
   import { liveSnapshot } from '../log/live.svelte';
   import { t } from '../t';
   import AddChildToDevice from './AddChildToDevice.svelte';
@@ -27,28 +27,7 @@
   const locked = $derived(profile !== null && profile.lock !== 'none');
 
   const ai = $derived(profile && live.value ? aiDisclosure(live.value, profile.person) : null);
-  let noExportFor = $state<string | null>(null);
-  $effect(() => {
-    const id = profile?.id;
-    noExportFor = null;
-    if (!id || !profile || child || shell.snap.sessionState?.readOnly !== false) return;
-    let active = true, revision = 0;
-    let unsubscribe = () => {};
-    function refresh() {
-      const read = ++revision;
-      noExportFor = null;
-      void readExportState(shell, id!).then(value => {
-        if (active && read === revision && value.lastExportAt === null) noExportFor = id!;
-      }, () => undefined);
-    }
-    window.addEventListener('focus', refresh);
-    if (import.meta.env.VITE_FATHOM_TARGET === 'desktop') {
-      void import('../desktop/auto-backup-runner').then(module => {
-        if (active) { unsubscribe = module.onBackupRun(refresh); refresh(); }
-      }, () => undefined);
-    } else refresh();
-    return () => { active = false; unsubscribe(); window.removeEventListener('focus', refresh); };
-  });
+  const backup = backupStatus(() => !child && shell.snap.sessionState?.readOnly === false);
   let lockMinutes = $state<number | null>(null);
   let idleMinutes = $state<number | null>(null);
   $effect(() => {
@@ -98,7 +77,7 @@
 {#if !child && profile && live.value && live.value.ledger.record.storage.mode === 1}
   <p>{#if ai}
     {t('writing.keptHere')} {t(ai)}
-  {:else if noExportFor === profile.id && onlyKnownDevice(live.value, profile.device, profile.person)}{t('writing.thisDevice')}{:else}{t('writing.keptHere')}{/if}</p>
+  {:else if backup.saved?.lastExportAt === null && onlyKnownDevice(live.value, profile.device, profile.person)}{t('writing.thisDevice')}{:else}{t('writing.keptHere')}{/if}</p>
 {/if}
 
 <SignerAgainLine />

@@ -215,6 +215,10 @@ Saving, reading, searching and batching carry on locally. Things that need other
 
 ## 9. Export file
 
+A desktop Back up now request belongs to the session that made it. Locking the profile or changing users stops a waiting request. The next profile gets its own scheduled check. If the automatic backup status cannot be read, a person can retry without starting a backup.
+
+The Today reminder belongs to the current adult or guardian on this device. It waits a week in mode 1 and a calendar month in modes 2 and 3, measured from the latest of the first entry, the last verified export and the last dismissal. For monthly reminders, use the same time in UTC, clamping the day to the last day of a shorter month. Turning reminders back on preserves the previous dates. An unavailable setting shows a retry action in Today and Backup. A failed reminder change keeps the saved choice. Export stays available even if the reminder settings are unavailable.
+
 After the verified file is saved, the app records the export time for reminders. If only that setting fails, the manual export screen reports the saved file and explains that the reminder could not be updated. The desktop automatic backup still counts as complete.
 
 The export file is the family's safety net, and in mode 1 the only backup.

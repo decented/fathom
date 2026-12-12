@@ -13,7 +13,8 @@
   import { BACKUP_HREF, SYNC_PANEL_HREF } from '../shell/nav';
   import { shell } from '../shell/shell.svelte';
   import { t } from '../t';
-  import { dismissReminder, type ExportState, exportReminderDue, readExportState, setReminderOff } from './export-reminder';
+  import { exportReminderDue } from './export-reminder';
+  import { backupStatus } from './backup-status.svelte';
   import { calendarView } from '../../views/calendar';
   import { calendarAccess } from '../../app/audience-access';
   import { dayPlan } from '../../views/today';
@@ -56,24 +57,14 @@
   const plan = $derived(dayPlan(calendar?.events ?? [], viewing, clock.nowSec));
   const guardians = $derived(personNames(live.value?.ledger.record.guardians ?? []));
 
-  // The last export and the reminder's state are device settings (05 §4); read once when the screen opens and again after a choice.
-  let saved = $state<ExportState | null>(null);
+  const backup = backupStatus();
+  const saved = $derived(backup.saved);
   $effect(() => {
-    let alive = true;
-    void shell.snap.session; // read again when the open profile changes
-    if (profile === null) return;
-    saved = null; // another profile has its own reminder
-    // Which followed calendar each copy came from (device-local copy links), so the day's copies spend their follow's walk allowance and not the shared one.
-    void import('../../app/communities').then(({ readCommunities }) => readCommunities(shell, profile.id)).catch(() => undefined);
-    readExportState(shell, profile.id).then(
-      (s) => {
-        if (alive) saved = s;
-      },
-      () => undefined,
-    );
-    return () => {
-      alive = false;
-    };
+    const id = profile?.id;
+    if (!id) return;
+    // Rebuild the device-local links used for the calendar copy allowance when the session changes.
+    void shell.snap.session;
+    void import('../../app/communities').then(({ readCommunities }) => readCommunities(shell, id)).catch(() => undefined);
   });
   const reminder = $derived(
     own && saved !== null && panel !== null && view !== null && profile !== null
@@ -82,20 +73,11 @@
   );
 
   let heading = $state<HTMLHeadingElement>();
-  // The reminder leaves the page when answered: focus goes to the page's h1 rather than to nowhere (WCAG 2.4.3).
-  const moveFocus = (): void => queueMicrotask(() => heading?.focus());
+  let syncHeading = $state<HTMLHeadingElement>();
 
-  async function later(): Promise<void> {
-    if (profile === null) return;
-    await dismissReminder(shell, profile.id, clock.nowSec);
-    saved = await readExportState(shell, profile.id);
-    moveFocus();
-  }
-  async function stop(): Promise<void> {
-    if (profile === null) return;
-    await setReminderOff(shell, profile.id, true);
-    saved = await readExportState(shell, profile.id);
-    moveFocus();
+  async function answer(action: 'off' | { later: number }): Promise<void> {
+    // Only move focus when the answer succeeded and the buttons have gone away.
+    if (await backup.change(action)) queueMicrotask(() => (backup.loadFailed ? syncHeading : heading)?.focus());
   }
 </script>
 
@@ -199,20 +181,28 @@
       {#if reminder}
         <aside class="reminder" aria-labelledby="export-h">
           <h2 id="export-h">{t('today.exportTitle')}</h2>
-          <p>{t(shell.snap.profile?.role === 'adult' ? 'solo.exportBody' : 'today.exportBody')}</p>
+          <p>{t(panel.storageMode !== 1 ? 'today.exportSynced' : profile?.role === 'adult' ? 'solo.exportBody' : 'today.exportBody')}</p>
           <div class="plan-actions">
             <a class="button primary plan-link-button" href={BACKUP_HREF}>{t('backup.exportNow')}</a>
-            <button type="button" onclick={() => void later()}>{t('today.exportLater')}</button>
-            <button type="button" onclick={() => void stop()}>{t('today.exportOff')}</button>
+            <button type="button" aria-disabled={backup.choice === 'saving'} onclick={() => void answer({ later: clock.nowSec })}>{t(panel.storageMode === 1 ? 'today.exportLater' : 'today.exportNextMonth')}</button>
+            <button type="button" aria-disabled={backup.choice === 'saving'} onclick={() => void answer('off')}>{t('today.exportOff')}</button>
           </div>
+          {#if backup.choice === 'failed'}<p role="alert">{t('backup.reminderFailed')}</p>{/if}
         </aside>
       {/if}
 
       <section class="sync" aria-labelledby="sync-h">
-        <h2 id="sync-h">{t('sync.title')}</h2>
+        <h2 id="sync-h" tabindex="-1" bind:this={syncHeading}>{t('sync.title')}</h2>
         <ul>
           {#if panel.storageMode === 1}<li>{t('today.syncMode1')}</li>{/if}
-          <li>{saved?.lastExportAt != null ? t('backup.lastExport', { date: longDate(dateIn(saved.lastExportAt, clock.tz)) }) : t('backup.never')}</li>
+          {#if backup.loadFailed}
+            <li>
+              <span role="alert">{t('backup.historyFailed')}</span>
+              <button type="button" onclick={() => { syncHeading?.focus(); void backup.refresh(); }}>{t('common.retry')}</button>
+            </li>
+          {:else if saved}
+            <li>{saved.lastExportAt !== null ? t('backup.lastExport', { date: longDate(dateIn(saved.lastExportAt, clock.tz)) }) : t('backup.never')}</li>
+          {/if}
           <li>{panel.unconfirmed === 0 ? t('today.allConfirmed') : t('today.unconfirmed', { count: panel.unconfirmed })}</li>
         </ul>
         <a href={SYNC_PANEL_HREF}>{t('today.syncDetails')}</a>

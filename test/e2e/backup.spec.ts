@@ -1,4 +1,7 @@
+import type { Page } from '@playwright/test';
+import { makeStatusFixture } from './fixtures/sync-status';
 import { expect, test } from './base';
+import { expectNoSeriousViolations } from './axe';
 import { makeFixture, tempDir } from './fixtures/exports';
 import { deviceKeys } from './fixtures/two-device';
 import { exportToFile, firstRun, nav, png, restoreFile, startRestore, writeEntry } from './helpers';
@@ -217,3 +220,166 @@ test('restore a file whose managing guardian is someone else: the anchor questio
   await expect(page.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0);
   await writeEntry(page, { title: 'After the restore', text: 'Written after trusting Casey.' });
 });
+
+// Fail one device setting, leaving the encrypted backup and the rest of IndexedDB available.
+async function interruptReminderSetting(page: Page, keyPrefix: string, operation: 'read' | 'write'): Promise<void> {
+  await page.evaluate(({ keyPrefix, operation }) => {
+    const store = IDBObjectStore.prototype;
+    if (operation === 'read') {
+      const get = store.get;
+      store.get = function (key) {
+        if (this.name === 'settings' && typeof key === 'string' && key.startsWith(keyPrefix)) {
+          store.get = get;
+          throw new DOMException('Could not read this setting', 'UnknownError');
+        }
+        return get.call(this, key);
+      };
+    } else {
+      const put = store.put;
+      store.put = function (value, key) {
+        if (this.name === 'settings' && typeof key === 'string' && key.startsWith(keyPrefix)) {
+          store.put = put;
+          throw new DOMException('No room', 'QuotaExceededError');
+        }
+        return key === undefined ? put.call(this, value) : put.call(this, value, key);
+      };
+    }
+  }, { keyPrefix, operation });
+}
+
+const readProblem = 'Couldn’t read the last export or reminder setting.';
+const writeProblem = 'Couldn’t save your reminder choice. Try again.';
+
+test('backup reminder settings recover from a failed read without interrupting a file export', async ({ page }) => {
+  await firstRun(page, { name: 'Alex' });
+  await nav(page, '/settings');
+  await interruptReminderSetting(page, 'last-export-at:', 'read');
+  await page.locator('a[href="/settings/backup"]').first().click();
+  const choice = page.getByRole('checkbox', { name: /Remind me to export/ });
+  await expect(page.getByText(readProblem, { exact: true })).toBeVisible({ timeout: 5000 });
+  await expect(page.getByText('You have not exported yet.')).toHaveCount(0);
+  await expect(choice).toBeDisabled();
+  await expectNoSeriousViolations(page, 'Backup after a settings read failure');
+  const start = page.getByRole('button', { name: 'Export now' });
+  await expect(start).toBeEnabled();
+  const [download] = await Promise.all([page.waitForEvent('download'), start.click()]);
+  expect(await download.failure()).toBeNull();
+  await expect(page.getByText(/^Saved fathom-.*\.fathom/)).toBeVisible();
+  await expect(page.getByText(readProblem)).toHaveCount(0);
+  await expect(choice).toBeChecked();
+  await expect(page.locator('section[aria-labelledby="last-h"] p')).toContainText('Last export');
+  await interruptReminderSetting(page, 'last-export-at:', 'read');
+  await nav(page, '/');
+  await expect(page.getByText(readProblem, { exact: true })).toBeVisible();
+  await expect(page.getByText('You have not exported yet.')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Try again', exact: true }).click();
+  await expect(page.getByText(/^Last export /)).toBeVisible();
+  await expect(page.locator('#sync-h')).toBeFocused();
+  await expect(page.getByText(readProblem)).toHaveCount(0);
+});
+
+test('backup reminder history refreshes when returning from a tab that made an export', async ({ page, context }) => {
+  await firstRun(page, { name: 'Alex' });
+  const other = await context.newPage();
+  try {
+    await other.goto('/');
+    await expect(other.getByText('You have not exported yet.')).toBeVisible();
+    await page.bringToFront();
+    await exportToFile(page, tempDir('other-tab'));
+    await other.bringToFront();
+    // Headless contexts may keep both pages focused.
+    await other.evaluate(() => { window.dispatchEvent(new Event('focus')); });
+    await expect(other.getByText(/^Last export /)).toBeVisible({ timeout: 5000 });
+    await expect(other.getByText('You have not exported yet.')).toHaveCount(0);
+  } finally { await other.close(); }
+});
+
+test('backup reminder settings keep the saved toggle after a failed change and retry', async ({ page }) => {
+  const errors: Error[] = [];
+  page.on('pageerror', (e) => { errors.push(e); });
+  await firstRun(page, { name: 'Alex' });
+  await page.goto('/settings/backup');
+  const choice = page.getByRole('checkbox', { name: /Remind me to export/ });
+  await expect(choice).toBeChecked();
+  await interruptReminderSetting(page, 'export-reminder-off:', 'write');
+  await choice.click();
+  await expect(page.getByText(writeProblem, { exact: true })).toBeVisible({ timeout: 5000 });
+  await expect(choice).toBeChecked();
+  await expect(page.getByText('The reminder is off.')).toHaveCount(0);
+  await choice.click();
+  await expect(page.getByText('The reminder is off.')).toBeVisible();
+  await expect(page.getByText(writeProblem)).toHaveCount(0);
+  await page.reload();
+  await expect(choice).toBeEnabled();
+  await expect(choice).not.toBeChecked();
+  await choice.click();
+  await expect(page.getByText('The reminder is on.')).toBeVisible();
+  expect(errors).toHaveLength(0);
+});
+
+test('backup reminder reports a failed read after a saved change and restores focus on retry', async ({ page }) => {
+  await firstRun(page, { name: 'Alex' });
+  await page.goto('/settings/backup');
+  const choice = page.getByRole('checkbox', { name: /Remind me to export/ });
+  await expect(choice).toBeChecked();
+  await interruptReminderSetting(page, 'export-reminder-off:', 'read');
+  await choice.focus();
+  await page.keyboard.press('Space');
+  await expect(page.getByText(readProblem, { exact: true })).toBeVisible({ timeout: 5000 });
+  await expect(page.getByText(writeProblem)).toHaveCount(0);
+  await expect(choice).toBeDisabled();
+  const retry = page.getByRole('button', { name: 'Try again', exact: true });
+  await retry.focus();
+  await page.keyboard.press('Enter');
+  await expect(choice).toBeEnabled();
+  await expect(choice).not.toBeChecked();
+  await expect(page.locator('#last-h')).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(choice).toBeFocused();
+  await expect(retry).toHaveCount(0);
+});
+
+test('backup reminder on Today stays available after a failed dismissal', async ({ page }) => {
+  await firstRun(page, { name: 'Alex' });
+  await writeEntry(page, { title: 'Bee', text: 'The first flower.' });
+  await page.clock.setFixedTime(new Date(Date.now() + 8 * 86_400_000));
+  await nav(page, '/');
+  const later = page.getByRole('button', { name: 'Remind me next week', exact: true });
+  await expect(later).toBeVisible();
+  await interruptReminderSetting(page, 'export-reminder-dismissed-at:', 'write');
+  await later.click();
+  await expect(page.getByText(writeProblem, { exact: true })).toBeVisible({ timeout: 5000 });
+  await expect(later).toBeEnabled();
+  await expectNoSeriousViolations(page, 'Today after a reminder save failure');
+  await later.click();
+  await expect(later).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: /^Today/, level: 1 })).toBeFocused();
+  await page.reload();
+  await expect(page.getByRole('heading', { name: /^Today/, level: 1 })).toBeVisible();
+  await expect(later).toHaveCount(0);
+});
+
+for (const mode of ['mode2', 'mode3'] as const) {
+  test(`backup reminder uses monthly timing and wording for a restored profile in ${mode}`, async ({ page }) => {
+    // The reminder does not require a working connection, including on a restored own-backend profile.
+    await page.routeWebSocket(/^wss:\/\/[^/]+\.status\.example\b/, (ws) => { void ws.close(); });
+    await page.route(/^https:\/\/[^/]+\.status\.example\b/, (route) => route.abort());
+    await restoreFile(page, await makeStatusFixture(tempDir('backup-cadence-' + mode), mode));
+    await writeEntry(page, { title: 'Beach', text: 'Found a shell.' });
+    await page.clock.setFixedTime(new Date(Date.now() + 32 * 86_400_000));
+    await nav(page, '/');
+    const monthly = page.getByRole('button', { name: 'Remind me next month', exact: true });
+    await expect(monthly).toBeVisible({ timeout: 5000 });
+    await expect(page.getByText(/Everything you have written lives on this device/)).toHaveCount(0);
+    await expectNoSeriousViolations(page, 'Monthly export reminder');
+    await monthly.click();
+    await expect(monthly).toHaveCount(0);
+    await nav(page, '/settings');
+    await page.locator('a[href="/settings/backup"]').first().click();
+    await expect(page.getByText(/Today screen, about once a month/)).toBeVisible();
+    await expect(page.getByText(/Today screen, about once a week/)).toHaveCount(0);
+    await nav(page, '/');
+    await expect(page.getByRole('heading', { name: /^Today/, level: 1 })).toBeVisible();
+    await expect(monthly).toHaveCount(0);
+  });
+}

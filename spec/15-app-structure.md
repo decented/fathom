@@ -56,7 +56,7 @@ keeps that earlier choice. A returned file for a different focused setup is
 closed rather than attached to it. The native dialog itself is not forcibly
 closed, and a failed close remains best effort.
 
-Progressive set-up: nothing asks for an export, an app lock or an AI connection on first run. Fathom suggests them later, once there is something worth protecting or using (decided here: export reminder after the first week of entries; AI offered from the log's settings).
+Progressive set-up: nothing asks for an export, an app lock or an AI connection on first run. Fathom suggests them later, once there is something worth protecting or using (decided here: export reminder after the first week of entries in mode 1 and after the first month in modes 2 and 3; AI offered from the log's settings).
 
 ## 3. Shared devices
 

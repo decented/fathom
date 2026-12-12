@@ -20,7 +20,26 @@ describe('the export reminder (spec 15 §2, 05 §1, 05 §9)', () => {
     expect(exportReminderDue({ ...base, lastExportAt: base.nowSec - 20 * DAY, dismissedAt: base.nowSec - 3 * DAY })).toBe(false);
     expect(exportReminderDue({ ...base, lastExportAt: base.nowSec - 3 * DAY, dismissedAt: base.nowSec - 20 * DAY })).toBe(false);
   });
-  it('can be turned off, never shows to a child, and is for mode 1', () => {
+  it.each([2, 3] as const)('mode %i waits one calendar month from the latest entry start, export or dismissal', (mode) => {
+    const at = (day: string) => Date.parse(day + 'T11:20:30Z') / 1000;
+    const start = at('2026-12-31');
+    const i = { ...base, mode, firstEntryAt: start };
+    expect(exportReminderDue({ ...i, nowSec: at('2027-01-31') - 1 })).toBe(false);
+    expect(exportReminderDue({ ...i, nowSec: at('2027-01-31') })).toBe(true);
+    for (const latest of [{ lastExportAt: at('2027-01-31') }, { dismissedAt: at('2027-01-31') }]) {
+      expect(exportReminderDue({ ...i, ...latest, nowSec: at('2027-02-28') - 1 })).toBe(false);
+      expect(exportReminderDue({ ...i, ...latest, nowSec: at('2027-02-28') })).toBe(true);
+    }
+    const deferred = { ...i, lastExportAt: at('2028-01-12'), dismissedAt: at('2028-01-31') };
+    expect(exportReminderDue({ ...deferred, nowSec: at('2028-02-28') })).toBe(false);
+    expect(exportReminderDue({ ...deferred, nowSec: at('2028-02-29') })).toBe(true);
+    const due = { ...deferred, nowSec: at('2028-04-15') };
+    expect(exportReminderDue({ ...due, role: 'guardian' })).toBe(true);
+    expect(exportReminderDue({ ...due, role: 'child' })).toBe(false);
+    expect(exportReminderDue({ ...due, off: true })).toBe(false);
+    expect(exportReminderDue({ ...due, firstEntryAt: null })).toBe(false);
+  });
+  it('can be turned off, never shows to a child, and waits longer with sync', () => {
     expect(exportReminderDue({ ...base, off: true })).toBe(false);
     expect(exportReminderDue({ ...base, role: 'child' })).toBe(false);
     expect(exportReminderDue({ ...base, role: 'guardian' })).toBe(true);
@@ -33,6 +52,11 @@ describe('the reminder state in the device settings (per profile, spec 05 §4)',
     const db = memoryDeviceDb();
     expect(await readExportState(db, 'ann')).toEqual({ lastExportAt: null, dismissedAt: null, off: false });
     await db.putSetting(lastExportKey('ann'), 'yesterday');
+    expect((await readExportState(db, 'ann')).lastExportAt).toBeNull();
+  });
+  it('ignores timestamps outside the supported date range before they reach a date formatter', async () => {
+    const db = memoryDeviceDb();
+    await db.putSetting(lastExportKey('ann'), '999999999999999');
     expect((await readExportState(db, 'ann')).lastExportAt).toBeNull();
   });
   it('round-trips the last export, "not now" and off', async () => {
