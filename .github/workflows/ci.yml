@@ -1,0 +1,161 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+# The jobs only read the repository; an older run of the same branch is stopped when a newer push arrives.
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+        env:
+          FATHOM_SCRUB_TERMS: ${{ secrets.FATHOM_SCRUB_TERMS }}
+          # A push to main in the project's own repository must have the names list, or the check fails. A pull request and a fork (which has no secret) are not required to have it, and the gate says so.
+          FATHOM_SCRUB_REQUIRE_TERMS: ${{ github.event_name == 'push' && github.repository == 'decented/fathom' && '1' || '' }}
+          CI: 'true'
+
+  # A normal build, the size budget (initial JavaScript of 250 KB gzipped or less, no test signer) and the bundle check.
+  # The build needs no network: the Paraglide message-format plugin is a pinned devDependency loaded from
+  # node_modules (see project.inlang/settings.json), not from a CDN URL.
+  # The notices check reads the Android package's Gradle closure (npm run notices:android) and the desktop package's Cargo tree, so this job needs a JDK (the hosted image
+  # has the Android SDK and Rust; Gradle and the crates come from their public registries). The check is not left out of CI: a Gradle closure nobody reads would be no check.
+  check-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: npm ci
+      - run: npm run check:build
+
+  # End-to-end flows and axe in Chromium (shell plus full Chromium for native Notifications) against `vite preview` of a VITE_FATHOM_TEST_SIGNER=1 build, which
+  # playwright.config.ts makes itself. A separate job from check-build, so the two builds never share a build/ directory.
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Playwright version
+        id: playwright
+        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: browsers
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium-and-shell
+      - run: npx playwright install --with-deps chromium
+        if: steps.browsers.outputs.cache-hit != 'true'
+      - run: npx playwright install-deps chromium
+        if: steps.browsers.outputs.cache-hit == 'true'
+      - run: npm run e2e:flows
+        env:
+          CI: 'true'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+
+  # The 5,000-fact open timing (test/e2e/perf.spec.ts, the `perf` project): it makes a big export file in Node first, so it has a runner of its own and the flows above stay quick.
+  e2e-perf:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Playwright version
+        id: playwright
+        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: browsers
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-headless-shell
+      - run: npx playwright install --with-deps chromium-headless-shell
+        if: steps.browsers.outputs.cache-hit != 'true'
+      - run: npx playwright install-deps chromium-headless-shell
+        if: steps.browsers.outputs.cache-hit == 'true'
+      - run: npm run e2e:perf
+        env:
+          CI: 'true'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: playwright-report-perf
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+
+  # The desktop shell's Rust unit tests (src-tauri, `cargo test`: the vault with a fake keychain, the files commands, the reminders model, the build marker). The shell's build script
+  # refuses to compile without a desktop web build in build/ (docs/m5-desktop-files.md, "Tests and smoke"), so the web build comes first. The Linux webview headers are the Tauri 2
+  # prerequisite (WebKitGTK 4.1 with GTK 3 and libsoup 3 behind it). The Rust toolchain is the hosted image's; the crates come from the public registry and are cached on Cargo.lock.
+  rust-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - run: npm ci
+      - run: npm run desktop:web
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+  # The Android JVM unit tests (android/app/src/test: the NIP-55 engine, the signer pins and manifest, the vault failures, reminders, screen rules, backup exclusions, the Worker header parser).
+  # Not the connected tests (`connectedDebugAndroidTest` needs a device). The debug and release variants are both run: SignerManifestTest and the release build's
+  # FATHOM_DEBUG_SIGNER (android/app/build.gradle) are proved on the built class by `:app:testReleaseUnitTest`. `npm run build:android` makes the web build and the Capacitor sync first: the
+  # app module applies capacitor-cordova-android-plugins/cordova.variables.gradle, which only that sync writes.
+  android-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+      - run: npm ci
+      - run: npm run build:android
+      - run: ./android/gradlew -p android --no-daemon :app:testDebugUnitTest :app:testReleaseUnitTest

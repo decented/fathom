@@ -1,0 +1,59 @@
+{
+  "about": "Shipped packages that carry no licence file of their own. Each takes the standard text of the licence its metadata names (an engineering call by the owner, 4 November 2026; not legal advice). Pinned to the exact version, so a new version fails the build until it is reviewed; an entry for a package that has left the closure fails too (scripts/notices.mjs, exceptionProblems). `text` is a file in this directory (or a path from it); `{{copyright}}` in it is replaced by `copyright`, a line built from the authors the package's own metadata names (no year is given where the metadata gives none). `platforms` (Node platform names) lists the only hosts whose closure holds the package.",
+  "exceptions": [
+    {
+      "ecosystem": "gradle",
+      "name": "com.google.guava:listenablefuture",
+      "version": "1.0",
+      "licence": "Apache-2.0",
+      "text": "../licence-texts/Apache-2.0.txt",
+      "reason": "Its POM declares no licence. The artifact is the ListenableFuture class of Guava, and Guava's parent POM (guava-parent 26.0-android, which this POM inherits from) declares the Apache Software License, Version 2.0."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "alloc-stdlib",
+      "version": "0.3.0",
+      "licence": "BSD-3-Clause",
+      "text": "BSD-3-Clause.txt",
+      "copyright": "Copyright (c) Daniel Reiter Horn",
+      "reason": "It declares BSD-3-Clause. The holder is its Cargo.toml author. The sibling crate alloc-no-stdlib 3.0.0, from the same repository, ships a BSD-3-Clause text headed Copyright (c) 2016 Dropbox, Inc.; the owner may prefer that holder."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "dlopen2",
+      "version": "0.8.2",
+      "licence": "MIT",
+      "text": "MIT.txt",
+      "copyright": "Copyright (c) Szymon Wieloch, Ahmed Masud, OpenByte",
+      "platforms": ["linux"],
+      "reason": "It declares MIT. The holders are the three authors its Cargo.toml names; the metadata gives no year, so none is stated."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "dlopen2_derive",
+      "version": "0.4.3",
+      "licence": "MIT",
+      "text": "MIT.txt",
+      "copyright": "Copyright (c) Szymon Wieloch, OpenByte",
+      "platforms": ["linux"],
+      "reason": "It declares MIT. The holders are the two authors its Cargo.toml names; the metadata gives no year, so none is stated."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "libappindicator-sys",
+      "version": "0.9.0",
+      "licence": "Apache-2.0",
+      "text": "../licence-texts/Apache-2.0.txt",
+      "platforms": ["linux"],
+      "reason": "It declares Apache-2.0 OR MIT. Apache-2.0 is taken: its text carries no copyright line, and the metadata names no author to put in an MIT one."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "selectors",
+      "version": "0.38.0",
+      "licence": "MPL-2.0",
+      "text": "MPL-2.0.txt",
+      "reason": "It declares MPL-2.0. The text is the standard Mozilla Public License 2.0, as the Servo family of crates (cssparser) ships it."
+    }
+  ]
+}

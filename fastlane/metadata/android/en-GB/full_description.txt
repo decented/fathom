@@ -1,0 +1,16 @@
+Fathom is an offline-first family organiser and journal. Children and adults keep a Captain's Log, run projects and to-dos, share a family calendar and build a proof-of-work timeline.
+
+Everyone signs in with a Signet identity. What you write is sealed on the device with keys that only Fathom there can open, and Fathom asks Signet to sign and never sees your key. There is no Fathom account system and no server of the publisher's own: data lives on the family's devices and moves between them through relays and media servers the family chooses.
+
+In this version:
+- Profiles for adults and children, and a PIN or passphrase lock, with fingerprint or face unlock where the phone has it.
+- Encrypted logs with photos, with guided writing.
+- Projects and to-dos.
+- A family calendar with fixed audiences, and reminders that fire while the app is closed.
+- Review of a calendar event from a post, a text or calendar file, or a poster photo, read on the device. Sharing to Fathom from other apps is supported.
+- Backup and restore to a file you keep yourself.
+- Setting up another device by scanning a code with the camera.
+
+Network use: besides the signer relays used to sign in, the app contacts only the family relays and media servers that are set up in it, the pages and AI services a guardian asks it to read or send to, and, only if an adult turns timestamping on, public timestamp calendars and block explorers. It has no analytics, advertising, crash reporting or update check, and it uses no Google Play services or Firebase.
+
+This is an early trial build and its name and application id are provisional. Fathom is free software under the MIT licence.

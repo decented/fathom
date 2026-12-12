@@ -1,0 +1,75 @@
+{
+  "oracle": "Python hashlib SHA256 + independent integer secp256k1 affine doubling/addition + bit-string slicing",
+  "wordlist": "@scure/bip39 2.0.1 English",
+  "wordlistSha256": "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda",
+  "vectors": [
+    {
+      "code": "00000000000000000000000000000000",
+      "device": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "sha256": "4afe746a3d51a9999deb3f8f681471d28abde69b4c68d5c7b749c6282098d830",
+      "indices": [
+        599,
+        1949,
+        212,
+        981
+      ],
+      "words": [
+        "enough",
+        "victory",
+        "box",
+        "kingdom"
+      ]
+    },
+    {
+      "code": "00000000000000000000000000000000",
+      "device": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+      "sha256": "8ca89f56fc4ade8cd28cf4063bf1306995e72951257b3bb91d60be4f0a868baa",
+      "indices": [
+        1125,
+        551,
+        1709,
+        1988
+      ],
+      "words": [
+        "million",
+        "eager",
+        "stick",
+        "weasel"
+      ]
+    },
+    {
+      "code": "ffffffffffffffffffffffffffffffff",
+      "device": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "sha256": "1ea456b3a0dd2e332851304487262b160d6c723eb270e5da041d5b42fcc326a0",
+      "indices": [
+        245,
+        277,
+        1383,
+        525
+      ],
+      "words": [
+        "burger",
+        "cargo",
+        "provide",
+        "double"
+      ]
+    },
+    {
+      "code": "000102030405060708090a0b0c0d0e0f",
+      "device": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+      "sha256": "64da53b2af4db62290527ddb4175e7f6416beb497902650297bb19c6f519676f",
+      "indices": [
+        806,
+        1684,
+        1893,
+        756
+      ],
+      "words": [
+        "gospel",
+        "spoon",
+        "uncover",
+        "future"
+      ]
+    }
+  ]
+}

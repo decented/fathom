@@ -1,0 +1,41 @@
+/*
+ * The print view of the log (spec 07 §8: "a printable view of the filtered list"). Imported by the log's layout, so these rules exist only
+ * once the log has been opened. The shell's chrome, the controls and anything marked `data-noprint` do not print; the list prints as
+ * a plain run of dated entries, and an open entry prints on its own.
+ */
+@media print {
+  header.top,
+  nav.nav,
+  .banner,
+  .skip,
+  [data-noprint] {
+    display: none !important;
+  }
+  .frame {
+    display: block !important;
+  }
+  main {
+    padding: 0 !important;
+  }
+  .split.log {
+    display: block !important;
+  }
+  .split.log.has-child .list-pane {
+    display: none !important;
+  }
+  .split.log:not(.has-child) .detail-pane {
+    display: none !important;
+  }
+  .split.log .detail-pane {
+    display: block !important;
+  }
+  body {
+    background: #fff;
+    color: #000;
+  }
+  .row-link {
+    border: 0 !important;
+    border-bottom: 1px solid #999 !important;
+    break-inside: avoid;
+  }
+}

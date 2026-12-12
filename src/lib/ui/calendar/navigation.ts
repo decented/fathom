@@ -1,0 +1,73 @@
+import type { Snapshot } from '../../core';
+import { addDays, daysInMonth, isCalendarDate } from '../../core/calendar';
+import { projectDetail, todoById } from '../../views';
+import { readable } from '../../views/calendar';
+import { liveOf } from '../../views/shared';
+import type { Clock } from '../../views/time';
+
+export const CALENDAR_VIEWS = ['month', 'week', 'day', 'agenda'] as const;
+export type CalendarMode = typeof CALENDAR_VIEWS[number];
+
+export function calendarRoute(params: URLSearchParams, today: string, smallScreen = false): { view: CalendarMode; date: string } {
+  const value = params.get('view');
+  const view = CALENDAR_VIEWS.includes(value as CalendarMode) ? value as CalendarMode : smallScreen ? 'agenda' : 'month';
+  const day = params.get('date');
+  return { view, date: day && isCalendarDate(day) ? day : today };
+}
+
+export function calendarHref(view: CalendarMode, date: string): string {
+  return `/calendar?view=${view}&date=${encodeURIComponent(date)}`;
+}
+
+/** Navigate civil periods without the device timezone, preserving the day where the target month has it. */
+export function shiftCalendarDate(date: string, view: CalendarMode, direction: -1 | 1): string | null {
+  if (!isCalendarDate(date)) return null;
+  try {
+    if (view === 'day' || view === 'week') return addDays(date, direction * (view === 'week' ? 7 : 1));
+    const year = Number(date.slice(0, 4));
+    const month = Number(date.slice(5, 7));
+    const index = (year - 1) * 12 + month - 1 + direction;
+    const nextYear = Math.floor(index / 12) + 1;
+    const nextMonth = index % 12 + 1;
+    if (nextYear < 1 || nextYear > 9999) return null;
+    const day = Math.min(Number(date.slice(8)), daysInMonth(nextYear, nextMonth));
+    return `${String(nextYear).padStart(4, '0')}-${String(nextMonth).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  } catch { return null; }
+}
+
+export const calendarEventHref = (owner: string, id: string, recurrenceId?: string): string =>
+  `/calendar/event/${encodeURIComponent(owner)}/${encodeURIComponent(id)}${recurrenceId ? `?occurrence=${encodeURIComponent(recurrenceId)}` : ''}`;
+
+/** A calendar deadline opens the project or to-do itself (spec 09, 08); `back` is the calendar page it was drawn on, so Back returns there. */
+export function deadlineHref(row: { itemType: 'project' | 'todo'; owner: string; id: string }, back?: string): string {
+  const base = `/plan/${row.itemType === 'project' ? 'project' : 'todo'}/${encodeURIComponent(row.id)}?owner=${encodeURIComponent(row.owner)}`;
+  return back ? `${base}&from=${encodeURIComponent(back)}` : base;
+}
+
+/**
+ * Where a calendar deadline goes (spec 09): the item itself if the project or to-do is present and readable for this viewer in the same local data the calendar
+ * draws from, otherwise the Plan list. The item pages never redirect on their own (a shared project that has not synced yet must be waited for), so the check is here.
+ */
+export function deadlineLink(snap: Snapshot, viewer: string, row: { itemType: 'project' | 'todo'; owner: string; id: string }, clock: Clock, weekStartsOn: number, back?: string): string {
+  // Present, and read by this viewer's tiers by the rule the calendar draws its deadlines with (the project and to-do views check presence only).
+  const live = liveOf(snap, row.owner, row.id, row.itemType);
+  const there = live !== undefined && readable(snap, viewer, live) !== null
+    && (row.itemType === 'project' ? projectDetail(snap, row.owner, row.id, viewer) !== null : todoById(snap, row.owner, row.id, clock, viewer, weekStartsOn) !== null);
+  return there ? deadlineHref(row, back) : '/plan';
+}
+
+const CALENDAR_BACK = /^\/calendar\?view=(?:month|week|day|agenda)&date=\d{4}-\d{2}-\d{2}$/;
+
+/** The calendar page a plan item was opened from (`from`), only if it is exactly a page `calendarHref` makes; anything else is ignored. */
+export function calendarBackTarget(params: URLSearchParams): string | null {
+  const from = params.get('from');
+  return from !== null && CALENDAR_BACK.test(from) ? from : null;
+}
+
+/** The `owner` and `from` of an open plan item, to carry to its edit form and back, so Cancel and Save return to the same item and calendar page. */
+export function carryPlanQuery(params: URLSearchParams): string {
+  const owner = params.get('owner');
+  const from = calendarBackTarget(params);
+  const parts = [...(owner !== null && /^[0-9a-f]{64}$/.test(owner) ? [`owner=${owner}`] : []), ...(from !== null ? [`from=${encodeURIComponent(from)}`] : [])];
+  return parts.length > 0 ? `?${parts.join('&')}` : '';
+}

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- A stand-in for the system document picker's provider (R7-04): creates and deletes files under the test app's cache. Test APK only.
+             Like every real DocumentsProvider it is protected by MANAGE_DOCUMENTS (Android refuses to attach one that is not: DocumentsProvider.attachInfo), exported, and hands out URI grants. -->
+        <provider
+            android:name="org.fathom.trial.TestDocumentsProvider"
+            android:authorities="org.fathom.trial.test.documents"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS" />
+        <!-- Grants only the stand-in tree to this test APK's target package. -->
+        <receiver android:name="org.fathom.trial.TestDocumentsGrantReceiver" android:exported="true" />
+    </application>
+</manifest>

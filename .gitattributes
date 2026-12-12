@@ -1,0 +1,2 @@
+# Frozen wire-format bytes: preserve CRLF and significant folded-line spaces on every platform.
+src/lib/core/calendar/fixtures/calendar.ics -text -diff

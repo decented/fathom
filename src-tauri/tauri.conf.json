@@ -1,0 +1,18 @@
+{
+  "productName": "Fathom",
+  "version": "../package.json",
+  "identifier": "org.fathom.desktopspike",
+  "build": { "frontendDist": "../build", "beforeBuildCommand": "npm run desktop:web", "beforeDevCommand": { "script": "npm run desktop:web", "wait": true } },
+  "app": {
+    "security": { "csp": null, "dangerousDisableAssetCspModification": true },
+    "windows": []
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": false,
+    "category": "Education",
+    "shortDescription": "Family organiser and journal",
+    "longDescription": "Fathom is a family organiser and journal: a shared calendar, projects and to-dos, and a private log for each person. What you write is kept on your own devices.",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"]
+  }
+}

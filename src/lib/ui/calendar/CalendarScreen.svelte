@@ -1,0 +1,258 @@
+<script lang="ts">
+  import PersonCounter from '../PersonCounter.svelte';
+  import type { DraftSummary } from '../../app/drafts';
+  import { copyLinks } from './copy-links.svelte';
+  import ConfirmDialog from '../log/ConfirmDialog.svelte';
+  import { onMount, untrack } from 'svelte';
+  import { goto } from '$app/navigation';
+  import { page } from '$app/state';
+  import { getLocale } from '../../paraglide/runtime.js';
+  import { calendarAccess } from '../../app/audience-access';
+  import { canCreateCalendarEvents } from '../../app/calendar-audience';
+  import { dateNumber, exportCalendarFile } from '../../core/calendar';
+  import { saveDeviceIcs } from '../device-files';
+  import { calendarView, namedCalendars, type CalendarDay, type CalendarRowType } from '../../views/calendar';
+  import { hiddenCalendars, setCalendarShown, withoutHidden } from '../../app/calendar-layers';
+  import { dateIn } from '../../views';
+  import { liveSnapshot } from '../log/live.svelte';
+  import { liveClock } from '../plan/clock.svelte';
+  import { focusOnMount } from '../setup/focus';
+  import { FAMILY_VIEW } from '../shell/controller';
+  import { familyHost } from '../settings/family-host.svelte';
+  import { shell } from '../shell/shell.svelte';
+  import { t, type MessageId } from '../t';
+  import CalendarRowItem from './CalendarRowItem.svelte';
+  import CommunityRowItem from './community/CommunityRowItem.svelte';
+  import type { CommunityHost } from './community/host.svelte';
+  import { sessionKeys } from './community/session-keys';
+  import { lazyPort } from './community/share-port';
+  import { CALENDAR_VIEWS, calendarHref, calendarRoute, deadlineLink, shiftCalendarDate } from './navigation';
+
+  const live = liveSnapshot();
+  const ticking = liveClock();
+  const clock = $derived(ticking.value);
+  const viewer = $derived(shell.snap.profile?.person ?? '');
+  const today = $derived(dateIn(clock.nowSec, clock.tz));
+  let smallScreen = $state(false);
+  onMount(() => { smallScreen = window.matchMedia('(max-width: 55.999rem)').matches; });
+  const route = $derived(calendarRoute(page.url.searchParams, today, smallScreen));
+  const previous = $derived(shiftCalendarDate(route.date, route.view, -1));
+  const next = $derived(shiftCalendarDate(route.date, route.view, 1));
+  const people = $derived(shell.snap.people);
+  const guardian = $derived(live.value?.ledger.record.guardians.some((p) => p.pubkey === viewer) === true);
+  // spec 09 §3: a guardian who is not managing cannot create an event in this version, so no New event is offered to them; the sentence says why.
+  const mayCreate = $derived(live.value !== null && live.value !== undefined && canCreateCalendarEvents(live.value, viewer));
+  let selectedPeople = $state<string[] | null>(null);
+  let selectedTypes = $state<CalendarRowType[]>(['event', 'deadline', 'log']);
+  let exportFailed = $state(false);
+  let exportLeftOut = $state<readonly string[]>([]);
+  let drafts = $state<DraftSummary[]>([]), discarding = $state<DraftSummary|null>(null);
+  let stopTier = $state<string | null>(null);
+  let stopFailed = $state(false);
+  async function stopSharingSetup(): Promise<void> {
+    const tier = stopTier;
+    stopTier = null;
+    if (!tier) return;
+    try { await familyHost.cancelAudience(tier); }
+    catch { stopFailed = true; }
+  }
+  let discardFailed = $state(false);
+  const rowTypes: readonly CalendarRowType[] = ['event','deadline','log'];
+  $effect(() => {
+    const session = shell.snap.session;
+    let active = true;
+    if (!session || shell.editsHeld) { drafts = []; return; }
+    void session.drafts.list().then((rows) => { if (active && !session.closed) drafts = rows.filter((d) => d.kind === 'calendar-new' || d.kind === 'calendar-edit'); });
+    return () => { active = false; };
+  });
+  const draftHref = (draft:DraftSummary) => draft.kind === 'calendar-new' ? `/calendar/new?draft=${draft.id}` : `/calendar/event/${draft.owner}/${draft.fields.item}/edit?draft=${draft.id}${draft.fields.scope === 'occurrence' || draft.fields.scope === 'following' ? `&scope=${draft.fields.scope}&occurrence=${encodeURIComponent(String(draft.fields.recurrenceId ?? ''))}` : ''}`;
+  async function discardDraft(): Promise<void> {
+    const session = shell.snap.session;
+    if (!discarding || !session) return;
+    const id = discarding.id;
+    discarding = null;
+    discardFailed = false;
+    try {
+      await familyHost.discardCalendarDraft(session, id);
+      drafts = drafts.filter((draft) => draft.id !== id);
+    } catch { discardFailed = true; }
+  }
+
+  // Followed community calendars (spec 09 §13): a separate layer, never part of `calendarView`, so reminders, export and the duplicate check never see it. A child's profile has none
+  // and never opens the connection. The host reads each layer that is on and due once, when the screen opens; leaving the screen ends every read.
+  const profileId = $derived(shell.snap.profile?.id), profileRole = $derived(shell.snap.profile?.role);
+  let community = $state.raw<CommunityHost | null>(null);
+  $effect(() => {
+    const db = shell.db, id = profileId, role = profileRole;
+    if (!db || !id || !role || role === 'child') return;
+    let active = true, made: CommunityHost | undefined;
+    void import('./community/host.svelte').then(({ CommunityHost }) => {
+      if (!active) return;
+      // The family calendar the host copies into for a calendar shared with children (C.3): the open profile's own session, and not while edits are held.
+      made = new CommunityHost({ db, profileId: id, role, keys: sessionKeys(id), port: lazyPort(id, () => ({ session: shell.snap.session, person: shell.snap.profile?.person ?? '', profileId: shell.snap.profile?.id ?? null }), () => shell.editsHeld) });
+      community = made;
+      void made.open();
+    });
+    return () => { active = false; made?.close(); community = null; };
+  });
+  // Calendars shared with children: copies are made from what the last complete read kept, once the family calendar is open and edits are not held (C.3). Idempotent, so a changed snapshot or a released hold is
+  // all it needs; the host decides what, if anything, is left to do.
+  $effect(() => {
+    const host = community, snap = live.value, held = shell.editsHeld;
+    if (host && snap) untrack(() => { void (held ? host.refreshPlans() : host.runShares()); });
+  });
+  $effect(() => { const scope = shell.snap.viewing; selectedPeople = scope && scope !== FAMILY_VIEW ? [scope] : null; });
+  const access = $derived(live.value && shell.snap.session ? calendarAccess(live.value, shell.snap.session.fathom(), shell.snap.session.profile.id) : undefined);
+  const view = $derived.by(() => {
+    if (!live.value) return null;
+    void copyLinks.version; // drawn again when the copy links arrive: a copy then spends its follow's allowance
+    try { return calendarView(live.value, viewer, { ...route, tz: clock.tz, weekStartsOn: shell.weekStart, filters: { ...(selectedPeople ? { people: selectedPeople } : {}), types: selectedTypes } }, access); }
+    catch { return null; }
+  });
+  const title = $derived(new Intl.DateTimeFormat(getLocale(), route.view === 'month' ? { month: 'long', year: 'numeric', timeZone: 'UTC' } : { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }).format(dateNumber(route.date)));
+  const dayLabel = (date: string) => new Intl.DateTimeFormat(getLocale(), { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' }).format(dateNumber(date));
+  const dayNumber = (date: string) => String(Number(date.slice(8)));
+  const weekdays = $derived(Array.from({ length:7 }, (_, i) => new Intl.DateTimeFormat(getLocale(), { weekday:'short', timeZone:'UTC' }).format(dateNumber('2026-10-18') + ((shell.weekStart + i) % 7) * 86400000)));
+  // Named calendars (spec 09 §14): a layer each, shown by default. Hiding only drops their rows from what is drawn here; `view` itself, and with it the export and the reminders, still holds every event.
+  const calendars = $derived(live.value && shell.snap.session ? namedCalendars(live.value, viewer, access) : []);
+  let hidden = $state.raw<ReadonlySet<string>>(new Set());
+  $effect(() => {
+    const db = shell.db, id = profileId;
+    if (!db || !id) return;
+    let active = true;
+    void hiddenCalendars(db, id).then((set) => { if (active) hidden = set; }).catch(() => undefined);
+    return () => { active = false; };
+  });
+  async function toggleCalendar(calendar: string, shown: boolean): Promise<void> {
+    const db = shell.db, id = profileId;
+    if (!db || !id) return;
+    const before = hidden;
+    hidden = new Set(shown ? [...hidden].filter((c) => c !== calendar) : [...hidden, calendar]);
+    try { hidden = await setCalendarShown(db, id, calendar, shown); } catch { hidden = before; }
+  }
+  const shownRows = (day: CalendarDay) => withoutHidden(day.rows, hidden);
+  const layer = $derived(community && view ? community.layer(view.range, clock.tz) : { rows: [], tooLong: [] });
+  const layerRows = $derived(layer.rows);
+  const layerOn = (date: string) => layerRows.filter((row) => row.date <= date && row.endDate >= date);
+  const days = $derived(view ? route.view === 'agenda' ? view.days.filter((day) => shownRows(day).length > 0 || layerOn(day.date).length > 0) : view.days : []);
+  const togglePerson = (id: string) => { const current = selectedPeople ?? people.map((p) => p.pubkey); selectedPeople = current.includes(id) ? current.filter((p) => p !== id) : [...current, id]; };
+  const toggleType = (kind: CalendarRowType) => { selectedTypes = selectedTypes.includes(kind) ? selectedTypes.filter((v) => v !== kind) : [...selectedTypes, kind]; };
+
+  async function download(): Promise<void> {
+    if (!view) return;
+    exportFailed = false;
+    exportLeftOut = [];
+    try {
+      const dtstamp = new Date().toISOString().replaceAll('-', '').replaceAll(':', '').replace(/\.\d{3}Z$/, 'Z');
+      // A series whose last dates cannot be worked out is left out of the file and named; the rest is exported.
+      const file = exportCalendarFile(view.exportView, { dtstamp });
+      await saveDeviceIcs(window, file.ics, `fathom-calendar-${route.date}.ics`);
+      exportLeftOut = file.skipped.map((series) => series.summary);
+    } catch { exportFailed = true; }
+  }
+</script>
+
+<svelte:head><title>{t('nav.calendar')}</title></svelte:head>
+
+<div class="calendar-screen">
+  <header class="calendar-header">
+    <h1 tabindex="-1" use:focusOnMount>{t('nav.calendar')}</h1>
+    <div class="actions">
+      {#if guardian && !shell.editsHeld}{#if mayCreate}<a class="button primary" href={`/calendar/new?date=${route.date}`}>{t('calendar.newEvent')}</a><a class="button" href="/calendar/new?capture=1">{t('capture.action')}</a>{:else}<p role="note">{t('calendar.audience.managerCreates')}</p>{/if}{/if}
+      <button type="button" onclick={download} disabled={view === null}>{t('calendar.export')}</button>
+    </div>
+  </header>
+
+  {#if !shell.editsHeld && familyHost.audiencePending?.owner === viewer}
+    <aside class="draft">
+      <p>{t('calendar.audience.unfinished')}</p>
+      <button type="button" onclick={() => { stopFailed = false; stopTier = familyHost.audiencePending?.tierId ?? null; }}>{t('calendar.audience.stop')}</button>
+      {#if stopFailed}<p role="alert">{t('calendar.audience.stopFailed')}</p>{/if}
+    </aside>
+  {/if}
+  {#if discardFailed}<p role="alert">{t('calendar.draft.failed')}</p>{/if}
+  {#each drafts as draft (draft.id)}
+    <aside class="draft"><p>{t('calendar.draft.resume')}</p><div class="actions"><a href={draftHref(draft)}>{t('calendar.draft.continue')}</a><button type="button" onclick={() => (discarding = draft)}>{t('calendar.draft.discard')}</button></div></aside>
+  {/each}
+  <nav class="views" aria-label={t('calendar.chooseView')}>
+    {#each CALENDAR_VIEWS as mode}<a href={calendarHref(mode, route.date)} aria-current={route.view === mode ? 'page' : undefined}>{t(`calendar.view.${mode}` as MessageId)}</a>{/each}
+  </nav>
+  <div class="period">
+    <div class="actions">
+      {#if previous}<a class="button" aria-label={t('calendar.previous')} href={calendarHref(route.view, previous)}>←</a>{/if}
+      <a class="button" href={calendarHref(route.view, today)}>{t('calendar.today')}</a>
+      {#if next}<a class="button" aria-label={t('calendar.next')} href={calendarHref(route.view, next)}>→</a>{/if}
+    </div>
+    <h2 aria-live="polite">{title}</h2>
+    <label for="calendar-date" class="visually-hidden">{t('calendar.goToDate')}</label>
+    <input id="calendar-date" type="date" value={route.date} onchange={(e) => { if (e.currentTarget.value) void goto(calendarHref(route.view, e.currentTarget.value)); }} />
+  </div>
+
+  <details class="filters">
+    <summary>{t('calendar.filters')}</summary>
+    {#if shell.snap.profile?.role !== 'adult'}<fieldset><legend>{t('calendar.people')}</legend>
+      <button type="button" onclick={() => (selectedPeople = null)}>{t('calendar.allPeople')}</button>
+      {#each people as person (person.pubkey)}<label data-colour={person.colour}><input type="checkbox" checked={selectedPeople === null || selectedPeople.includes(person.pubkey)} onchange={() => togglePerson(person.pubkey)} /><PersonCounter colour={person.colour} />{person.name}</label>{/each}
+    </fieldset>
+    {/if}
+    <fieldset><legend>{t('calendar.items')}</legend>{#each rowTypes as kind}<label><input type="checkbox" checked={selectedTypes.includes(kind as CalendarRowType)} onchange={() => toggleType(kind as CalendarRowType)} />{kind === 'event' ? t('calendar.events') : kind === 'deadline' ? t('calendar.deadlines') : t('entry.calendarMarkers')}</label>{/each}</fieldset>
+  </details>
+
+  {#if calendars.length > 0}{#await import('./CalendarLayers.svelte') then layers}<layers.default {calendars} {hidden} manage={guardian} ontoggle={(id, shown) => void toggleCalendar(id, shown)} />{/await}{/if}
+  {#if community}{@const host = community}{#await import('./community/CommunityLayerControls.svelte') then controls}<controls.default {host} />{/await}{/if}
+  {#if exportFailed}<p role="alert">{t('calendar.exportFailed')}</p>{/if}
+  {#each exportLeftOut as title, i (i)}<p role="status">{t('calendar.exportLeftOut', { title })}</p>{/each}
+  {#if view === null}
+    <p role="status">{live.value ? t('calendar.unavailable') : t('common.loading')}</p>
+  {:else}
+    {#if view.issues.length > 0}<p role="status">{t('calendar.someUnavailable')}</p>{/if}
+    {#each view.cutShort as series (`${series.owner}:${series.id}`)}<p role="note">{t('calendar.lastDatesHidden', { title: series.summary })}</p>{/each}
+    {#each layer.tooLong as series (series.key)}<p role="note">{t('calendar.lastDatesHidden', { title: series.summary })}</p>{/each}
+    {#if withoutHidden(view.rows, hidden).length === 0 && layerRows.length === 0}<p class="empty" role="status">{t('calendar.empty')}</p>{/if}
+    {#if route.view === 'month' || route.view === 'week'}<div class="weekdays" aria-hidden="true">{#each weekdays as day}<span>{day}</span>{/each}</div>{/if}
+    <ol class="days" class:month={route.view === 'month'} class:week={route.view === 'week'} class:agenda={route.view === 'agenda'}>
+      {#each days as day (day.date)}
+        <li class="day" class:outside={!day.inPeriod} class:today={day.date === today}>
+          <h3><a href={calendarHref('day', day.date)} aria-label={dayLabel(day.date)} aria-current={day.date === today ? 'date' : undefined}><time datetime={day.date}>{route.view === 'month' || route.view === 'week' ? dayNumber(day.date) : dayLabel(day.date)}</time></a></h3>
+          <ul class="rows">{#each shownRows(day) as row (row.key)}<CalendarRowItem {row} back={calendarHref(route.view, route.date)} deadlineTo={row.kind === 'deadline' && live.value ? deadlineLink(live.value, viewer, row, clock, shell.weekStart, calendarHref(route.view, route.date)) : undefined} />{/each}{#each layerOn(day.date) as row (row.key)}<CommunityRowItem {row} />{/each}</ul>
+        </li>
+      {/each}
+    </ol>
+  {/if}
+</div>
+{#if stopTier}<ConfirmDialog message={t('calendar.audience.confirmStop')} confirmLabel={t('calendar.audience.stop')} onconfirm={() => void stopSharingSetup()} oncancel={() => (stopTier = null)} />{/if}
+{#if discarding}<ConfirmDialog message={t('calendar.draft.discard')} confirmLabel={t('calendar.discard')} onconfirm={() => void discardDraft()} oncancel={() => (discarding = null)} />{/if}
+
+<style>
+  .draft { border:1px solid var(--border); padding:.75rem; border-radius:var(--radius); margin-block:1rem; }
+  .calendar-screen { max-width:90rem; }
+  .calendar-header, .actions, .period, .views { display:flex; align-items:center; flex-wrap:wrap; gap:.6rem; }
+  .calendar-header { justify-content:space-between; }
+  .calendar-header h1 { margin-block:.5rem 1rem; }
+  .views { margin-block:1rem; }
+  .views a { padding:.6rem .9rem; border:1px solid var(--border); border-radius:var(--radius); color:var(--text); text-decoration:none; }
+  .views a[aria-current='page'] { background:var(--accent); color:var(--on-accent); }
+  .period { justify-content:space-between; margin-block:1rem; }
+  .period h2 { margin:.25rem; font-size:1.3rem; }
+  .button { display:inline-flex; align-items:center; justify-content:center; min-height:var(--target); padding:.5rem .8rem; border:1px solid var(--border); border-radius:var(--radius); text-decoration:none; color:var(--text); }
+  .button.primary { color:var(--on-accent); background:var(--accent); }
+  .filters { border:1px solid var(--border); border-radius:var(--radius); padding:.75rem; margin-block:1rem; }
+  .filters summary { cursor:pointer; font-weight:600; min-height:var(--target); align-content:center; }
+  fieldset { display:flex; flex-wrap:wrap; gap:.5rem 1rem; margin-top:.75rem; border:1px solid var(--border); border-radius:var(--radius); }
+  fieldset label { display:flex; align-items:center; gap:.4rem; min-height:var(--target); }
+  .weekdays { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:1px; text-align:center; font-size:.85rem; }
+  .days, .rows { list-style:none; margin:0; padding:0; }
+  .days.month, .days.week { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:1px; border:1px solid var(--border); background:var(--border); }
+  .day { min-width:0; padding:.4rem; background:var(--surface); }
+  .day h3 { margin:0 0 .4rem; font-size:1rem; }
+  .day h3 a { display:inline-flex; align-items:center; justify-content:center; min-width:var(--target); min-height:var(--target); color:var(--text); border-radius:999px; }
+  .day.today h3 a { background:var(--accent); color:var(--on-accent); }
+  .month .day { min-height:8rem; }
+  .outside { background:var(--surface-2); }
+  .rows { display:grid; gap:.35rem; }
+  .agenda .day { margin-bottom:1rem; border:1px solid var(--border); border-radius:var(--radius); padding:.75rem; }
+  .empty { padding:1rem; background:var(--surface-2); border-radius:var(--radius); }
+  input[type='date'] { color:var(--text); background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:.5rem; }
+  h1:focus { outline:none; }
+  @media (max-width:40rem) { .calendar-screen { overflow-x:auto; } .days.month, .days.week, .weekdays { min-width:42rem; } }
+</style>

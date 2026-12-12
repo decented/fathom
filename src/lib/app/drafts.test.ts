@@ -1,0 +1,422 @@
+import { sha256 } from '@noble/hashes/sha2.js';
+import { describe, expect, it } from 'vitest';
+import { fakeClock } from '../../../test/fake-signer';
+import { type DraftRow, HEX32, memoryKeyStore, memoryStore, newId, toHex } from '../core';
+import { insecureSeededRng } from '../core/ports';
+import { createDrafts, DRAFT_DEBOUNCE_MS, type DraftBody, type Drafts } from './drafts';
+import { DRAFTS_KEY_NAME } from './key-names';
+
+// Spec 07 §7: drafts are sealed under the `drafts` KeyStore value, written on a 3 s debounce and when asked, only by the writer tab, and
+// deleted when their item is erased. Plan Task 2 review ruling: a read-only tab writes no drafts.
+
+const PERSON = 'aa'.repeat(32);
+const OTHER = 'bb'.repeat(32);
+const HASH_A = 'a1'.repeat(32);
+const HASH_B = 'b2'.repeat(32);
+
+async function setup(o: { writable?: boolean } = {}) {
+  const store = memoryStore();
+  const keyStore = memoryKeyStore();
+  const clock = fakeClock();
+  const rng = insecureSeededRng('drafts-test');
+  let writable = o.writable ?? true;
+  const errors: unknown[] = [];
+  const make = (): Drafts => createDrafts({ store, keyStore, rng, clock, timers: clock, writable: () => writable, onError: (e) => errors.push(e) });
+  return { store, keyStore, clock, rng, make, errors, setWritable: (w: boolean) => (writable = w) };
+}
+
+const body = (text: string, extra: Partial<DraftBody> = {}): DraftBody => ({ kind: 'new', owner: PERSON, fields: { text }, media: [], ...extra });
+const idOf = (n: number): string => n.toString(16).padStart(32, '0');
+const blobMedia = (hash: string, bytes: Uint8Array) => ({ ref: { media_id: idOf(9), sha256: hash }, blobs: [{ sha256: hash, bytes }], cites: [hash] });
+
+describe('drafts', () => {
+  it('writes nothing until the debounce has passed, then one sealed row that reads back', async () => {
+    const s = await setup();
+    const d = s.make();
+    await d.open();
+    const id = idOf(1);
+    let text = 'a';
+    d.track(id, () => body(text));
+    d.touch(id);
+    await s.clock.advance(DRAFT_DEBOUNCE_MS - 1);
+    expect(await s.store.drafts()).toEqual([]);
+    text = 'ab'; // another change restarts the wait
+    d.touch(id);
+    await s.clock.advance(DRAFT_DEBOUNCE_MS - 1);
+    expect(await s.store.drafts()).toEqual([]);
+    await s.clock.advance(1);
+    const rows = await s.store.drafts();
+    expect(rows.map((r) => r.id)).toEqual([id]);
+    expect(rows[0]!.iv).toHaveLength(12);
+    expect(toHex(rows[0]!.data)).not.toContain(toHex(new TextEncoder().encode('ab')));
+    expect((await d.read(id))!.body.fields).toEqual({ text: 'ab' });
+    expect(await d.list()).toEqual([{ id, kind: 'new', owner: PERSON, updatedAt: s.clock.nowSeconds(), fields: { text: 'ab' } }]);
+  });
+
+  it('keeps calendar drafts sealed and checks edited events in their own item namespace', async () => {
+    const s = await setup(), d = s.make();
+    await d.open();
+    const calendarDraft = idOf(700), item = idOf(701), entryDraft = idOf(702);
+    d.track(calendarDraft, () => body('event', { kind:'calendar-edit', fields:{item,form:{summary:'Private appointment'}} }));
+    d.track(entryDraft, () => body('entry', {kind:'edit'}));
+    await d.flush();
+    const closed = s.make(); await closed.open();
+    expect((await closed.read(calendarDraft))?.body.kind).toBe('calendar-edit');
+    const calls: unknown[] = [];
+    await d.erased({events:[],blobs:[]}, (owner,id,type) => { calls.push([owner,id,type]); return type === 'cal.event'; });
+    expect(calls).toContainEqual([PERSON,item,'cal.event']);
+    expect(await d.read(calendarDraft)).not.toBeNull();
+    expect(await d.read(entryDraft)).toBeNull();
+    await d.erased({events:[],blobs:[]}, () => false);
+    expect(await d.read(calendarDraft)).toBeNull();
+  });
+
+  it('retains a decryptable calendar draft with damaged target metadata for explicit discard', async () => {
+    const s = await setup(), d = s.make(); await d.open();
+    const id = idOf(710);
+    d.track(id, () => body('recoverable', {kind:'calendar-edit',fields:{form:{summary:'Unfinished event'}}}));
+    await d.flush();
+    expect((await d.list()).some((draft) => draft.id === id)).toBe(true);
+    await d.erased({events:[],blobs:[]}, () => { throw new Error('invalid target must not become an entry lookup'); });
+    expect((await d.read(id))?.body.fields.form).toEqual({summary:'Unfinished event'});
+    await d.remove(id); expect(await d.read(id)).toBeNull();
+  });
+
+  it('makes the 32-byte drafts key in the writer tab only, and never twice', async () => {
+    const s = await setup({ writable: false });
+    const d = s.make();
+    expect(await d.open()).toBe(false);
+    expect(await s.keyStore.get(DRAFTS_KEY_NAME)).toBeNull();
+    s.setWritable(true);
+    expect(await d.open()).toBe(true);
+    const key = await s.keyStore.get(DRAFTS_KEY_NAME);
+    expect(key).toHaveLength(32);
+    expect(await s.make().open()).toBe(true);
+    expect(await s.keyStore.get(DRAFTS_KEY_NAME)).toEqual(key);
+  });
+
+  it('a read-only tab writes no draft, on the debounce, on flush or on close', async () => {
+    const s = await setup();
+    const w = s.make();
+    await w.open();
+    s.setWritable(false);
+    const ro = s.make();
+    expect(await ro.open()).toBe(true); // it may read with the key the writer made
+    const id = idOf(2);
+    ro.track(id, () => body('typed in a read-only tab'));
+    ro.touch(id);
+    await s.clock.advance(DRAFT_DEBOUNCE_MS * 2);
+    await ro.flush();
+    await ro.close();
+    expect(await s.store.drafts()).toEqual([]);
+  });
+
+  it('flush and close write the open editors at once', async () => {
+    const s = await setup();
+    const d = s.make();
+    await d.open();
+    d.track(idOf(3), () => body('three'));
+    d.track(idOf(4), () => body('four'));
+    await d.flush(idOf(3));
+    expect((await s.store.drafts()).map((r) => r.id)).toEqual([idOf(3)]);
+    await d.close(); // lock, picker or sign-out: nothing is left in memory unwritten
+    expect((await s.store.drafts()).map((r) => r.id).sort()).toEqual([idOf(3), idOf(4)]);
+    // And what close wrote is readable by a later session with the stored key.
+    const later = s.make();
+    expect((await later.read(idOf(4)))!.body.fields).toEqual({ text: 'four' });
+  });
+
+  it('stopping a tracked editor writes its last state', async () => {
+    const s = await setup();
+    const d = s.make();
+    await d.open();
+    const stop = d.track(idOf(5), () => body('left mid-sentence'));
+    stop();
+    await d.close();
+    expect((await d.list()).length).toBe(0); // closed: the key is gone
+    expect((await s.store.drafts()).map((r) => r.id)).toEqual([idOf(5)]);
+  });
+
+  it('keeps media in their own sealed rows, written once, and returns them with the draft', async () => {
+    const s = await setup();
+    const d = s.make();
+    await d.open();
+    const bytes = new Uint8Array([1, 2, 3, 4, 5]);
+    // The blob's row is addressed by its hash: use the real hash so a read can check it.
+    const { sha256 } = await import('@noble/hashes/sha2.js');
+    const hash = toHex(sha256(bytes));
+    const id = idOf(6);
+    let media = [blobMedia(hash, bytes)];
+    d.track(id, () => body('with a photo', { media }));
+    await d.flush(id);
+    const first = await s.store.drafts();
+    expect(first.map((r) => r.id).sort()).toEqual([id, `${id}.${hash}`].sort());
+    const mediaRow = first.find((r) => r.id.includes('.'))!;
+    await d.flush(id);
+    expect((await s.store.drafts()).find((r) => r.id.includes('.'))!.iv).toEqual(mediaRow.iv); // an unchanged blob is not sealed again
+    const back = await d.read(id);
+    expect(back!.lost).toBe(0);
+    expect(back!.body.media[0]!.blobs[0]!.bytes).toEqual(bytes);
+    media = []; // the photo was removed
+    await d.flush(id);
+    expect((await s.store.drafts()).map((r) => r.id)).toEqual([id]);
+  });
+
+  it('counts a medium whose blob cannot be read as lost, and still returns the rest', async () => {
+    const s = await setup();
+    const d = s.make();
+    await d.open();
+    const { sha256 } = await import('@noble/hashes/sha2.js');
+    const bytes = new Uint8Array([9, 9, 9]);
+    const hash = toHex(sha256(bytes));
+    const id = idOf(7);
+    d.track(id, () => body('x', { media: [blobMedia(hash, bytes)] }));
+    await d.flush(id);
+    await s.store.deleteDraft(`${id}.${hash}`);
+    const back = await d.read(id);
+    expect(back!.lost).toBe(1);
+    expect(back!.body.media).toEqual([]);
+  });
+
+  it('a row does not open under another id (the AAD is the row id), under another key, or in an unknown format', async () => {
+    const s = await setup();
+    const d = s.make();
+    await d.open();
+    const id = idOf(8);
+    d.track(id, () => body('secret'));
+    await d.flush(id);
+    const row = (await s.store.drafts())[0]!;
+    const moved: DraftRow = { ...row, id: idOf(10) };
+    await s.store.putDraft(moved);
+    expect(await d.read(idOf(10))).toBeNull();
+    expect((await d.list()).map((x) => x.id)).toEqual([id]); // the copy is skipped, and removed by the writer
+    expect((await s.store.drafts()).map((r) => r.id)).toEqual([id]);
+    // Another key
+    await s.keyStore.put(DRAFTS_KEY_NAME, new Uint8Array(32).fill(7));
+    expect(await s.make().read(id)).toBeNull();
+    // An unknown version, sealed properly
+    const s2 = await setup();
+    const d2 = s2.make();
+    await d2.open();
+    const key = (await s2.keyStore.get(DRAFTS_KEY_NAME))!;
+    const { gcm } = await import('@noble/ciphers/aes.js');
+    const iv = new Uint8Array(12).fill(1);
+    const plain = new TextEncoder().encode(JSON.stringify({ v: 2, kind: 'new', owner: PERSON, fields: {}, media: [] }));
+    await s2.store.putDraft({ id, iv, data: gcm(key, iv, new TextEncoder().encode(id)).encrypt(plain), updatedAt: 1 });
+    expect(await d2.read(id)).toBeNull();
+  });
+
+  it('remove deletes the draft and its media, and a pending write does not bring it back', async () => {
+    const s = await setup();
+    const d = s.make();
+    await d.open();
+    const id = idOf(11);
+    d.track(id, () => body('saved'));
+    d.touch(id);
+    await d.remove(id);
+    await s.clock.advance(DRAFT_DEBOUNCE_MS * 2);
+    expect(await s.store.drafts()).toEqual([]);
+    d.track(id, () => body('again'));
+    await d.flush(id);
+    expect((await s.store.drafts()).length).toBe(1);
+    await d.remove(id);
+    expect(await s.store.drafts()).toEqual([]);
+  });
+
+  it('an erasure removes the draft of an edit whose entry is gone, or that cites an erased blob, and no other', async () => {
+    const s = await setup();
+    const d = s.make();
+    await d.open();
+    const gone = idOf(21);
+    const alive = idOf(22);
+    const cites = idOf(23);
+    const fresh = idOf(24);
+    d.track(gone, () => body('g', { kind: 'edit' }));
+    d.track(alive, () => body('a', { kind: 'edit' }));
+    d.track(cites, () => body('c', { kind: 'edit', media: [{ ref: {}, blobs: [], cites: [HASH_A] }] }));
+    d.track(fresh, () => body('n')); // a new entry has no item yet: not "gone"
+    await d.flush();
+    await d.erased({ events: [HEX32.source], blobs: [HASH_A] }, (_owner, id) => id !== gone);
+    expect((await s.store.drafts()).map((r) => r.id).sort()).toEqual([alive, fresh].sort());
+    expect(await d.read(OTHER)).toBeNull();
+  });
+
+  it('close zeroes the key before it waits for a stalled write, and still writes the last state (review M1)', async () => {
+    const s = await setup();
+    // The arrays the drafts hold as their key: whatever the key store hands over, and the key it mints.
+    const seen: Uint8Array[] = [];
+    const ks = { ...s.keyStore, get: async (n: string) => { const v = await s.keyStore.get(n); if (v) seen.push(v); return v; }, put: async (n: string, v: Uint8Array) => { seen.push(v); await s.keyStore.put(n, v); } };
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const store = { ...s.store, putDraft: async (row: DraftRow) => { await gate; await s.store.putDraft(row); } };
+    const d = createDrafts({ store, keyStore: ks, rng: s.rng, clock: s.clock, timers: s.clock, writable: () => true });
+    await d.open();
+    expect(seen.some((k) => k.some((b) => b !== 0))).toBe(true);
+    d.track(idOf(40), () => body('last words'));
+    const closing = d.close();
+    // Nothing has been waited for yet (the put is stuck), and the key is already gone from memory.
+    expect(seen.every((k) => k.every((b) => b === 0))).toBe(true);
+    expect(await d.open()).toBe(false);
+    release();
+    await closing;
+    expect((await s.store.drafts()).map((r) => r.id)).toEqual([idOf(40)]);
+    expect((await s.make().read(idOf(40)))!.body.fields).toEqual({ text: 'last words' });
+  });
+
+  it('two first opens make one key (review L4)', async () => {
+    const s = await setup();
+    let puts = 0;
+    const ks = { ...s.keyStore, get: async (n: string) => { await Promise.resolve(); return s.keyStore.get(n); }, put: async (n: string, v: Uint8Array) => { puts++; await s.keyStore.put(n, v); } };
+    const d = createDrafts({ store: s.store, keyStore: ks, rng: s.rng, clock: s.clock, timers: s.clock, writable: () => true });
+    expect(await Promise.all([d.open(), d.open()])).toEqual([true, true]);
+    expect(puts).toBe(1);
+  });
+
+  it('a removal finishes even if the session closes meanwhile, and waits for the final write (review L3)', async () => {
+    const s = await setup();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let hold = true;
+    const store = { ...s.store, putDraft: async (row: DraftRow) => { if (hold) await gate; await s.store.putDraft(row); } };
+    const d = createDrafts({ store, keyStore: s.keyStore, rng: s.rng, clock: s.clock, timers: s.clock, writable: () => true });
+    await d.open();
+    const id = idOf(41);
+    const stop = d.track(id, () => body('saved entry'));
+    stop(); // untracking starts the final write, which is stuck
+    const removing = d.remove(id);
+    const closing = d.close();
+    hold = false;
+    release();
+    await Promise.all([removing, closing]);
+    expect(await s.store.drafts()).toEqual([]); // the final write did not bring it back, and the close did not skip the removal
+  });
+
+  it('a save that committed just before the session closes still removes its "new" draft: the close re-seals the editor, the removal runs after it (M2 final review L2)', async () => {
+    const s = await setup();
+    const d = s.make();
+    await d.open();
+    const id = idOf(42);
+    d.track(id, () => body('about to be saved'));
+    const closing = d.close(); // the profile switch lands between the save's commit and the draft's removal: close re-seals the tracked editor
+    await d.remove(id); // the editor's own removal, after the commit
+    await closing;
+    expect(await s.store.drafts()).toEqual([]);
+    // Once the close has finished the store may be closed: a removal then is a no-op, not an error.
+    await d.remove(id);
+  });
+
+  it('an erasure sweep on open removes drafts citing a barred blob without making a key (spec 07 §7)', async () => {
+    const s = await setup();
+    const w = s.make();
+    await w.open();
+    w.track(idOf(42), () => body('c', { kind: 'edit', media: [{ ref: {}, blobs: [], cites: [HASH_A] }] }));
+    w.track(idOf(43), () => body('k', { kind: 'edit', media: [{ ref: {}, blobs: [], cites: [HASH_B] }] }));
+    await w.flush();
+    const later = s.make(); // a later session: no callback was ever heard
+    // An event id equal to a draft's blob hash is another key space: it removes nothing.
+    await later.erased({ events: [HASH_B], blobs: [HASH_A] }, () => true);
+    expect((await s.store.drafts()).map((r) => r.id)).toEqual([idOf(43)]);
+    // No key and nothing to read: the sweep makes none.
+    const bare = await setup();
+    await bare.make().erased({ events: [], blobs: [HASH_A] }, () => false);
+    expect(await bare.keyStore.get(DRAFTS_KEY_NAME)).toBeNull();
+  });
+
+  it('a draft id must be 32 hex', async () => {
+    const s = await setup();
+    const d = s.make();
+    expect(() => d.track('not-an-id', () => null)).toThrow();
+    expect(HEX32.test(newId(s.rng))).toBe(true);
+  });
+
+  // Spec 07 §7: a resumed draft is already stored, so an editor that comes back to the stored entry deletes it.
+  it('a resumed draft counts as written: undoing back to the stored entry before any write deletes the stale draft', async () => {
+    const s = await setup();
+    const d = s.make();
+    await d.open();
+    const id = idOf(50);
+    const media = blobMedia(HASH_A, new Uint8Array([1, 2, 3]));
+    media.blobs[0]!.sha256 = toHex(sha256(media.blobs[0]!.bytes));
+    media.cites = [media.blobs[0]!.sha256];
+    d.track(id, () => body('edited', { kind: 'edit', media: [media] }));
+    await d.flush(id);
+    await d.close();
+    expect((await s.store.drafts()).length).toBe(2); // the main row and one media row
+
+    // A later session resumes it, then the person undoes every change: the editor has nothing worth keeping.
+    const later = s.make();
+    const read = await later.read(id);
+    expect(read).not.toBeNull();
+    let undone = false;
+    later.track(id, () => (undone ? null : body('edited', { kind: 'edit', media: [media] })), { resumed: { hashes: read!.body.media.flatMap((m) => m.blobs.map((b) => b.sha256)) } });
+    undone = true;
+    await later.flush(id);
+    expect(await s.store.drafts()).toEqual([]);
+    expect(s.errors).toEqual([]);
+  });
+
+  it('a draft that was not resumed, even if it was read, is not touched by an editor with nothing to keep', async () => {
+    const s = await setup();
+    const d = s.make();
+    await d.open();
+    const id = idOf(51);
+    d.track(id, () => body('x', { kind: 'edit' }));
+    await d.flush(id);
+    await d.close();
+    const later = s.make();
+    await later.open();
+    later.track(id, () => null); // not said to be resumed: nothing says the draft is this editor's
+    await later.flush(id);
+    expect((await s.store.drafts()).length).toBe(1);
+    // A draft that was read but not used (the editor was destroyed first, or the kind did not match) is not marked either.
+    const reader = s.make();
+    expect(await reader.read(id)).not.toBeNull();
+    reader.track(id, () => null);
+    await reader.flush(id);
+    expect((await s.store.drafts()).length).toBe(1);
+  });
+
+  // Spec 15 §3-§4: closing clears memory, so no loaded copy of the drafts key may outlive `close`.
+  it('erased zeroes a second loaded drafts key when open set the key during the wait', async () => {
+    const s = await setup();
+    const first = s.make();
+    await first.open(); // makes the key
+    await first.close();
+    const handed: Uint8Array[] = [];
+    const keyStore = {
+      get: async (n: string) => {
+        const v = await s.keyStore.get(n);
+        if (v) handed.push(v);
+        await Promise.resolve();
+        return v;
+      },
+      put: (n: string, v: Uint8Array) => s.keyStore.put(n, v),
+      delete: (n: string) => s.keyStore.delete(n),
+    };
+    const d = createDrafts({ store: s.store, keyStore, rng: s.rng, clock: s.clock, timers: s.clock, writable: () => true, onError: (e) => s.errors.push(e) });
+    await Promise.all([d.open(), d.erased({ events: [], blobs: [HASH_A] }, () => true)]);
+    expect(handed).toHaveLength(2);
+    expect(handed.filter((k) => k.every((b) => b === 0))).toHaveLength(1); // the copy that lost is zeroed at once
+    await d.close();
+    for (const k of handed) expect(k.every((b) => b === 0)).toBe(true);
+  });
+});
+
+
+
+it('final draft sealing uses only the owned cleanup nonce after general randomness is fenced', async () => {
+  const store = memoryStore(), keyStore = memoryKeyStore(), clock = fakeClock(), inner = insecureSeededRng('retiring-draft-nonce');
+  let live = true, nonceCalls = 0; const sizes: number[] = [];
+  const rng = { bytes(size: number) { if (!live) throw Error('fresh randomness is fenced'); sizes.push(size); return inner.bytes(size); } };
+  const drafts = createDrafts({ store, keyStore, clock, timers: clock, rng, nonce: () => { nonceCalls++; return inner.bytes(12); }, writable: () => true });
+  await drafts.open(); drafts.track(idOf(49), () => body('Seal the last unsaved text')); live = false; await drafts.close();
+  expect(sizes).toEqual([32]); expect(nonceCalls).toBe(1); expect((await store.drafts()).map(row => row.id)).toEqual([idOf(49)]);
+  live = true; const reader = createDrafts({ store, keyStore, clock, timers: clock, rng, writable: () => true });
+  expect((await reader.read(idOf(49)))?.body.fields.text).toBe('Seal the last unsaved text'); await reader.close();
+});
+it('a cleanup nonce cannot substitute for live randomness when allocating a new draft key', async () => {
+  const store = memoryStore(), keyStore = memoryKeyStore(), clock = fakeClock(); let nonces = 0;
+  const drafts = createDrafts({ store, keyStore, clock, timers: clock, rng: { bytes() { throw Error('fresh key allocation refused'); } },
+    nonce: () => { nonces++; return new Uint8Array(12); }, writable: () => true });
+  await expect(drafts.open()).rejects.toThrow('fresh key allocation refused'); expect(nonces).toBe(0); expect(await keyStore.get(DRAFTS_KEY_NAME)).toBeNull(); await drafts.close();
+});

@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "The key-wrapping vault (plan M5 task 3), and files the person chose in a native dialog plus the backup folder grant (task 9), and the reminders the shell shows while it is open, with the owner's opt-in to keep them while it is closed (task 6, desktop; no command takes a path), for the app's own page in the main window. No remote origin: a page from anywhere else gets no command. No plugin permission: the page can't call the dialog plugin, and there is no file system plugin.",
+  "local": true,
+  "windows": ["main"],
+  "permissions": ["allow-vault-status", "allow-vault-load", "allow-vault-commit", "allow-vault-destroy", "allow-files-begin-save", "allow-files-begin-open", "allow-files-write", "allow-files-read", "allow-files-finish", "allow-files-close", "allow-backup-status", "allow-backup-choose-folder", "allow-backup-set-enabled", "allow-backup-forget", "allow-backup-begin", "allow-backup-commit", "allow-backup-abort", "allow-backup-note", "allow-reminders-status", "allow-reminders-replace-all", "allow-reminders-clear", "allow-reminders-keep-only", "allow-reminders-take-open-path", "allow-background-status", "allow-background-set"]
+}

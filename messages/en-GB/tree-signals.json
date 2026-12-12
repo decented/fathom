@@ -1,0 +1,327 @@
+{
+  "priority": [
+    "difficulty",
+    "making",
+    "curiosity",
+    "social",
+    "fallback"
+  ],
+  "bands": {
+    "b7": {
+      "branches": {
+        "difficulty": {
+          "words": [
+            "hard",
+            "stuck",
+            "confused",
+            "confusing",
+            "couldn't",
+            "failed",
+            "difficult",
+            "tricky",
+            "blocked"
+          ],
+          "prefixes": [
+            "confus",
+            "fail"
+          ]
+        },
+        "making": {
+          "words": [
+            "built",
+            "made",
+            "drew",
+            "wrote",
+            "coded",
+            "cooked",
+            "fixed",
+            "making",
+            "created",
+            "shipped",
+            "delivered",
+            "code",
+            "coding"
+          ],
+          "prefixes": [
+            "build",
+            "draw",
+            "cook",
+            "fix",
+            "creat"
+          ]
+        },
+        "curiosity": {
+          "words": [
+            "found out",
+            "learned",
+            "learnt",
+            "surprised",
+            "wondered",
+            "didn't know",
+            "discovered"
+          ],
+          "prefixes": [
+            "learn",
+            "wonder",
+            "discover"
+          ]
+        },
+        "social": {
+          "words": [
+            "fun",
+            "boring",
+            "with",
+            "friends",
+            "friend",
+            "alone",
+            "excited",
+            "sad",
+            "happy",
+            "cross",
+            "playing"
+          ],
+          "prefixes": [
+            "excit"
+          ]
+        }
+      }
+    },
+    "b11": {
+      "branches": {
+        "difficulty": {
+          "words": [
+            "hard",
+            "stuck",
+            "confused",
+            "confusing",
+            "couldn't",
+            "failed",
+            "difficult",
+            "tricky",
+            "blocked"
+          ],
+          "prefixes": [
+            "confus",
+            "fail"
+          ]
+        },
+        "making": {
+          "words": [
+            "built",
+            "made",
+            "drew",
+            "wrote",
+            "coded",
+            "cooked",
+            "fixed",
+            "making",
+            "created",
+            "shipped",
+            "delivered",
+            "code",
+            "coding"
+          ],
+          "prefixes": [
+            "build",
+            "draw",
+            "cook",
+            "fix",
+            "creat"
+          ]
+        },
+        "curiosity": {
+          "words": [
+            "found out",
+            "learned",
+            "learnt",
+            "surprised",
+            "wondered",
+            "didn't know",
+            "discovered"
+          ],
+          "prefixes": [
+            "learn",
+            "wonder",
+            "discover"
+          ]
+        },
+        "social": {
+          "words": [
+            "fun",
+            "boring",
+            "with",
+            "friends",
+            "friend",
+            "alone",
+            "excited",
+            "sad",
+            "happy",
+            "cross",
+            "playing"
+          ],
+          "prefixes": [
+            "excit"
+          ]
+        }
+      }
+    },
+    "b15": {
+      "branches": {
+        "difficulty": {
+          "words": [
+            "hard",
+            "stuck",
+            "confused",
+            "confusing",
+            "couldn't",
+            "failed",
+            "difficult",
+            "tricky",
+            "blocked"
+          ],
+          "prefixes": [
+            "confus",
+            "fail"
+          ]
+        },
+        "making": {
+          "words": [
+            "built",
+            "made",
+            "drew",
+            "wrote",
+            "coded",
+            "cooked",
+            "fixed",
+            "making",
+            "created",
+            "shipped",
+            "delivered",
+            "code",
+            "coding"
+          ],
+          "prefixes": [
+            "build",
+            "draw",
+            "cook",
+            "fix",
+            "creat"
+          ]
+        },
+        "curiosity": {
+          "words": [
+            "found out",
+            "learned",
+            "learnt",
+            "surprised",
+            "wondered",
+            "didn't know",
+            "discovered"
+          ],
+          "prefixes": [
+            "learn",
+            "wonder",
+            "discover"
+          ]
+        },
+        "social": {
+          "words": [
+            "fun",
+            "boring",
+            "with",
+            "friends",
+            "friend",
+            "alone",
+            "excited",
+            "sad",
+            "happy",
+            "cross",
+            "playing"
+          ],
+          "prefixes": [
+            "excit"
+          ]
+        }
+      }
+    },
+    "adult": {
+      "branches": {
+        "difficulty": {
+          "words": [
+            "hard",
+            "stuck",
+            "confused",
+            "confusing",
+            "couldn't",
+            "failed",
+            "difficult",
+            "tricky",
+            "blocked"
+          ],
+          "prefixes": [
+            "confus",
+            "fail"
+          ]
+        },
+        "making": {
+          "words": [
+            "built",
+            "made",
+            "drew",
+            "wrote",
+            "coded",
+            "cooked",
+            "fixed",
+            "making",
+            "created",
+            "shipped",
+            "delivered",
+            "code",
+            "coding"
+          ],
+          "prefixes": [
+            "build",
+            "draw",
+            "cook",
+            "fix",
+            "creat"
+          ]
+        },
+        "curiosity": {
+          "words": [
+            "found out",
+            "learned",
+            "learnt",
+            "surprised",
+            "wondered",
+            "didn't know",
+            "discovered"
+          ],
+          "prefixes": [
+            "learn",
+            "wonder",
+            "discover"
+          ]
+        },
+        "social": {
+          "words": [
+            "fun",
+            "boring",
+            "with",
+            "friends",
+            "friend",
+            "alone",
+            "excited",
+            "sad",
+            "happy",
+            "cross",
+            "playing"
+          ],
+          "prefixes": [
+            "excit"
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,205 @@
+apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.android'
+
+// Fails the build on a setting that SignerPins would ignore, so a typo can't look like a certificate problem on the phone.
+def checkedDebugSigner(value) {
+    if (value == null) return ''
+    if (!(value.toString() ==~ /[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+:[0-9a-f]{64}/)) throw new GradleException("fathomDebugSigner must be <package>:<lowercase sha256>")
+    return value.toString()
+}
+
+// The commit the packaged web build was made from (scripts/build-identity.mjs writes it into the build marker, which Capacitor copies beside the assets). It is the source of the APK's
+// BuildConfig.FATHOM_SOURCE_COMMIT, so the web bundle About reads and the native class always name the same commit. Empty when no web build has been copied yet (a Gradle run that is not
+// a release can do without) or the build did not know its commit. A release checks it against git below.
+def fathomMarkerFile = file('src/main/assets/public/.fathom-build.json')
+def fathomSourceCommit = ''
+if (fathomMarkerFile.isFile()) {
+    def markerCommit = new groovy.json.JsonSlurper().parse(fathomMarkerFile).commit
+    if (markerCommit instanceof String && markerCommit ==~ /[0-9a-f]{40}(-dirty)?/) fathomSourceCommit = markerCommit
+}
+
+android {
+    namespace = "org.fathom.trial"
+    compileSdk = rootProject.ext.compileSdkVersion
+    testBuildType = project.findProperty('fathomTestBuildType') ?: 'debug'
+    defaultConfig {
+        applicationId "org.fathom.trial"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode = (project.findProperty('fathomVersionCode') ?: '1').toInteger()
+        versionName "0.2.0-android-trial"
+        buildConfigField 'String', 'FATHOM_SOURCE_COMMIT', "\"${fathomSourceCommit}\""
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    // Host framework tests load native support libraries; keep them in the task
+    // directory so a machine with a noexec /tmp can run the tests too.
+    testOptions {
+        unitTests.all { systemProperty "java.io.tmpdir", temporaryDir.absolutePath }
+    }
+    buildFeatures {
+        buildConfig = true
+    }
+    // The Cordova framework jar carries two test pages for its allowlist (org/apache/cordova/allowlist/index.html and index2.html, which name www.google.com and apache.org). No class
+    // loads them, and the app has no Cordova allowlist screen, so they are left out of the APK (docs/m5-release.md, "F-Droid: reproducible-build note"). Nothing else is excluded.
+    packaging {
+        resources {
+            excludes += ['org/apache/cordova/allowlist/**']
+        }
+    }
+    buildTypes {
+        // A debug build installs beside a signed trial instead of failing over it.
+        debug {
+            applicationIdSuffix ".debug"
+        }
+        debug {
+            // My Signet's debug build has its own package name and the SDK's debug key. A debug build of Fathom may be told to trust one, at build time, by -PfathomDebugSigner=<package>:<sha256> (docs/m5-nip55.md).
+            buildConfigField 'String', 'FATHOM_DEBUG_SIGNER', "\"${checkedDebugSigner(project.findProperty('fathomDebugSigner'))}\""
+        }
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            // Never takes the debug setting, whatever the build is given. SignerManifestTest reads this block, and :app:testReleaseUnitTest proves it on the built class.
+            buildConfigField 'String', 'FATHOM_DEBUG_SIGNER', '""'
+        }
+        // Explicit local TEST fixture only; ordinary debug/release keep their own source sets.
+        fathomFixture {
+            initWith debug
+            applicationIdSuffix ".fathomfixture"
+            matchingFallbacks = ['debug']
+        }
+        // Disposable recovery rehearsal; installs beside both retained adult and child targets.
+        fathomRecovery {
+            initWith debug
+            applicationIdSuffix ".recoveryfixture"
+            matchingFallbacks = ['debug']
+        }
+    }
+}
+
+// Debug builds only: a network security config that may trust one extra certificate, named at build time by -PfathomDebugCa=<PEM file> (or
+// FATHOM_DEBUG_CA), for the laptop's TLS test relays and media server reached over `adb reverse`. The certificate sits under debug-overrides, so it
+// is trusted only while the app is debuggable. Without it the config is the platform default (system anchors, no cleartext). Release builds carry none.
+def fathomDebugCa = project.findProperty('fathomDebugCa') ?: System.getenv('FATHOM_DEBUG_CA')
+def fathomDebugNetworkDir = layout.buildDirectory.dir('generated/fathom-debug-network/res')
+android.sourceSets.debug.res.srcDirs += fathomDebugNetworkDir.get().asFile
+def fathomDebugNetwork = tasks.register('fathomDebugNetworkConfig') {
+    inputs.property('ca', fathomDebugCa ? file(fathomDebugCa).text : '')
+    outputs.dir(fathomDebugNetworkDir)
+    doLast {
+        def dir = fathomDebugNetworkDir.get().asFile
+        project.delete(dir)
+        new File(dir, 'xml').mkdirs()
+        def overrides = ''
+        if (fathomDebugCa) {
+            // Only certificate blocks are copied: a file holding any private key block fails the build, and text between blocks is dropped.
+            def pem = file(fathomDebugCa).getText('ISO-8859-1')
+            if (pem.contains('PRIVATE KEY')) throw new GradleException("fathomDebugCa ${fathomDebugCa} contains a PRIVATE KEY block; name a certificate-only PEM file")
+            def certificates = (pem =~ /-----BEGIN CERTIFICATE-----[A-Za-z0-9+\/=\s]*?-----END CERTIFICATE-----/).collect { it.toString() }
+            if (certificates.isEmpty()) throw new GradleException("fathomDebugCa ${fathomDebugCa} contains no -----BEGIN CERTIFICATE----- block")
+            new File(dir, 'raw').mkdirs()
+            new File(dir, 'raw/fathom_debug_ca.pem').text = certificates.join('\n') + '\n'
+            overrides = '    <debug-overrides>\n        <trust-anchors>\n            <certificates src="@raw/fathom_debug_ca" />\n        </trust-anchors>\n    </debug-overrides>\n'
+        }
+        new File(dir, 'xml/fathom_debug_network.xml').text = '<?xml version="1.0" encoding="utf-8"?>\n<network-security-config>\n' +
+            '    <base-config cleartextTrafficPermitted="false">\n        <trust-anchors>\n            <certificates src="system" />\n        </trust-anchors>\n    </base-config>\n' +
+            overrides + '</network-security-config>\n'
+    }
+}
+tasks.named('preBuild').configure { dependsOn(fathomDebugNetwork) }
+
+repositories {
+    flatDir{
+        dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation project(':capacitor-android')
+    testImplementation "junit:junit:$junitVersion"
+    testImplementation "org.robolectric:robolectric:4.14.1"
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test:runner:1.6.2"
+    implementation project(':capacitor-cordova-android-plugins')
+}
+
+apply from: 'capacitor.build.gradle'
+
+// Release signing (docs/m5-release.md). The signing material is never in the repository: a properties file outside it, named by -PfathomSigningProperties=<absolute path>
+// (or FATHOM_SIGNING_PROPERTIES), holds storeFile (an absolute path, or one relative to that file), storePassword, keyAlias and keyPassword. The file is the secret; the build
+// prints none of its values. Naming no file leaves the release APK unsigned, as scripts/android-trial.mjs and an F-Droid build expect (they sign it, or F-Droid does, afterwards).
+// A named file that is missing, inside the repository or incomplete fails the build. A release is never signed with the debug key: the release build type takes only the
+// 'release' config made here, and the debug build type is not touched.
+def fathomSigningPath = project.findProperty('fathomSigningProperties') ?: System.getenv('FATHOM_SIGNING_PROPERTIES')
+def fathomRepoRoot = rootProject.projectDir.parentFile.canonicalFile.toPath()
+if (fathomSigningPath) {
+    def propertiesFile = new File(fathomSigningPath.toString())
+    if (!propertiesFile.isAbsolute()) throw new GradleException("fathomSigningProperties must be an absolute path: ${propertiesFile}")
+    if (!propertiesFile.isFile()) throw new GradleException("fathomSigningProperties names ${propertiesFile}, which is not a file")
+    if (propertiesFile.canonicalFile.toPath().startsWith(fathomRepoRoot)) throw new GradleException("fathomSigningProperties ${propertiesFile} is inside the repository; keep signing material outside it")
+    def signing = new Properties()
+    propertiesFile.withInputStream { signing.load(it) }
+    def absent = ['storeFile', 'storePassword', 'keyAlias', 'keyPassword'].findAll { !signing.getProperty(it)?.trim() }
+    if (!absent.isEmpty()) throw new GradleException("${propertiesFile} is missing: ${absent.join(', ')}")
+    def keystore = new File(signing.getProperty('storeFile').trim())
+    if (!keystore.isAbsolute()) keystore = new File(propertiesFile.parentFile, keystore.path)
+    if (!keystore.isFile()) throw new GradleException("storeFile in ${propertiesFile} names ${keystore}, which is not a file")
+    if (keystore.canonicalFile.toPath().startsWith(fathomRepoRoot)) throw new GradleException("storeFile ${keystore} is inside the repository; keep signing material outside it")
+    android.signingConfigs.create('release') {
+        it.storeFile = keystore
+        it.storePassword = signing.getProperty('storePassword')
+        it.keyAlias = signing.getProperty('keyAlias').trim()
+        it.keyPassword = signing.getProperty('keyPassword')
+    }
+    android.buildTypes.release.signingConfig = android.signingConfigs.release
+}
+def fathomReleaseSigning = android.buildTypes.release.signingConfig
+if (fathomReleaseSigning != null && fathomReleaseSigning.name != 'release') throw new GradleException("the release build type is signed with '${fathomReleaseSigning.name}'; only the 'release' config is allowed")
+gradle.taskGraph.whenReady { graph ->
+    if (fathomReleaseSigning == null && graph.allTasks.any { it.project == project && it.name in ['packageRelease', 'packageReleaseBundle'] }) {
+        logger.warn('Fathom: no fathomSigningProperties named, so the release will be UNSIGNED (app-release-unsigned.apk). Sign it afterwards, or name a properties file outside the repository (docs/m5-release.md).')
+    }
+}
+
+// F-Droid and any reproducing build: the dependency-metadata blob AGP adds to the APK and bundle is signed content that cannot be reproduced or checked, so it is left out. So is the
+// version-control record (META-INF/version-control-info.textproto, which names the repository and revision AGP finds in the checkout): the source commit is in BuildConfig and the
+// web bundle already, and the record would make a build differ with the checkout's remote.
+android {
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+    buildTypes.configureEach { buildType ->
+        buildType.vcsInfo.include = false
+    }
+}
+
+// A release never packages the test signer (spec 16 §9; docs/m5-release.md) or the Join diagnostics (docs/join-diagnostics.md). `capacitor copy` replaces the assets folder with the web build, marker included (aapt leaves the dotfile out
+// of the APK), so the packaged marker describes the packaged assets: it must name a releasable Android build, or a release task fails. Debug, fathomFixture and fathomRecovery builds are not checked.
+gradle.taskGraph.whenReady { graph ->
+    if (graph.allTasks.any { it.project == project && it.name in ['packageRelease', 'packageReleaseBundle'] }) {
+        def marker = file('src/main/assets/public/.fathom-build.json')
+        if (!marker.isFile()) throw new GradleException("no web build marker at ${marker}: run npm run build:android before a release")
+        def built = new groovy.json.JsonSlurper().parse(marker)
+        if (built.target != 'android' || built.testSigner != false || built.joinTrace != false) throw new GradleException("the packaged web build (${marker}) is not a releasable Android build: target ${built.target}, testSigner ${built.testSigner}, joinTrace ${built.joinTrace}. Rebuild with npm run build:android, without VITE_FATHOM_TEST_SIGNER, VITE_FATHOM_JOIN_TRACE or FATHOM_TEST_BUILD")
+        // The web bundle must be the one made at the commit this package is built at, so a stale build/ left from another commit is never packaged under a commit it is not from. A source tarball
+        // without git history names its commit in FATHOM_SOURCE_COMMIT when it builds the web bundle, and has nothing here to compare with.
+        def head = ''
+        try {
+            def git = ['git', '-C', fathomRepoRoot.toString(), 'rev-parse', 'HEAD'].execute()
+            git.consumeProcessErrorStream(new ByteArrayOutputStream())
+            head = git.text.trim()
+            git.waitFor()
+        } catch (Exception ignored) { }
+        if (!(built.commit instanceof String)) throw new GradleException("the packaged web build (${marker}) does not name its commit: rebuild with npm run build:android")
+        if (head ==~ /[0-9a-f]{40}/ && !System.getenv('FATHOM_SOURCE_COMMIT') && built.commit.replace('-dirty', '') != head) throw new GradleException("the packaged web build (${marker}) was made at commit ${built.commit}, but this checkout is at ${head}: rebuild with npm run build:android")
+    }
+}

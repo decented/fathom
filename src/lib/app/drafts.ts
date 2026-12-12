@@ -1,0 +1,460 @@
+import { gcm } from '@noble/ciphers/aes.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { type Clock, type DraftRow, type ErasedIds, fromUtf8, HEX32, HEX64, type KeyStore, type Rng, type Store, toHex, utf8 } from '../core';
+import { DRAFTS_KEY_NAME } from './key-names';
+import type { Timers } from './runtime-ports';
+
+// Drafts (spec 07 §7; M2 plan Task 16): an entry in progress is kept as a local draft, encrypted at rest, never synced, never exported.
+//
+// Format (decided here). A draft is the row `{ id, iv, data, updatedAt }` of the Store's `drafts` table, `data` being AES-256-GCM under the
+// 32-byte `drafts` KeyStore value with a fresh 12-byte `iv` and the AAD `utf8(row id)`:
+//  - the main row's id is the draft id (32 hex): the id of the entry the draft is for (its future id for a new entry), so an edit draft is
+//    found by the entry's id. Its plaintext is the JSON `DraftFile` (the editor's fields and the media references);
+//  - each media blob the draft holds sits in its own row, id `<draft id>.<sha256 of the blob>`, plaintext the blob's bytes. A blob is
+//    already ciphertext under its own file key (04 §7), but it is sealed again so that nothing in the draft table is readable without the
+//    drafts key (spec 07 §7 "encrypted at rest like everything else"). Separate rows mean a text change rewrites only the main row, never a video.
+// The AAD binds a row to its id, so a row copied under another id does not open.
+//
+// One writer (spec 05 §4): `writable()` is asked before every write; a read-only tab writes no draft and creates no key. Timing: a change
+// is written 3 seconds after the last one (the plan's debounce), when the page is hidden (`flush`), and when the session closes. Rows are sealed
+// synchronously when a write is planned; only the IndexedDB puts are waited for, so closing zeroes the key before it waits for anything.
+
+/** Plan Global Constraints: drafts are written on a 3-second debounce. */
+export const DRAFT_DEBOUNCE_MS = 3000;
+
+const FORMAT = 1;
+const KINDS = ['new', 'edit', 'calendar-new', 'calendar-edit'] as const;
+export type DraftKind = (typeof KINDS)[number];
+
+/** One piece of media in a draft. `ref` is the entry's media reference as it will be saved; `blobs` the ciphertext this draft holds for it (empty for media the entry already has). */
+export interface DraftMedia {
+  ref: unknown;
+  blobs: { sha256: string; bytes: Uint8Array }[];
+  /** Every blob hash the reference names (file and poster): the draft is dropped if one of them is erased (spec 05 §7). */
+  cites: string[];
+}
+
+/** What an editor hands over. `fields` is the editor's own state, opaque here. */
+export interface DraftBody {
+  kind: DraftKind;
+  /** The person whose entry it is. */
+  owner: string;
+  fields: Record<string, unknown>;
+  media: DraftMedia[];
+}
+
+export interface DraftSummary {
+  id: string;
+  kind: DraftKind;
+  owner: string;
+  updatedAt: number;
+  /** The editor's own fields, so a screen can show what the draft holds without opening its media. */
+  fields: Record<string, unknown>;
+}
+
+interface DraftFile {
+  v: typeof FORMAT;
+  kind: DraftKind;
+  owner: string;
+  fields: Record<string, unknown>;
+  media: { ref: unknown; hashes: string[]; cites: string[] }[];
+}
+
+export interface DraftsDeps {
+  store: Pick<Store, 'drafts' | 'putDraft' | 'deleteDraft'>;
+  keyStore: KeyStore;
+  rng: Rng;
+  /** Session-owned nonce for sealing a final draft during retirement. This is
+   * never used to allocate a draft key; key creation still uses live rng. */
+  nonce?: () => Uint8Array;
+  clock: Clock;
+  timers: Timers;
+  /** Spec 05 §4 one writer: false in a read-only tab. Asked before every write and before the key is created. */
+  writable(): boolean;
+  onError?(e: unknown): void;
+}
+
+export interface Drafts {
+  /** Loads the drafts key (creating it only in the writer tab). False when there is none and this tab may not make one. */
+  open(): Promise<boolean>;
+  /** The drafts waiting, newest first. Unreadable rows are skipped (and removed by the writer). */
+  list(): Promise<DraftSummary[]>;
+  /** One draft with its media, or null when it is missing or unreadable. `lost` counts media whose blob could not be read. */
+  read(id: string): Promise<{ body: DraftBody; lost: number } | null>;
+  /**
+   * An editor is open for `id`: `body()` is its current state (null: nothing worth keeping). Returns the function that stops tracking, after a final flush.
+   * `resumed` is given by the editor that was started from this draft (spec 07 §7): the draft, with the media rows named by `hashes`, is already in the
+   * store, so it counts as written and an editor that comes back to the stored entry deletes it. Only the editor that used the draft says so; a draft
+   * that was merely read, or read and not used, is never marked.
+   */
+  track(id: string, body: () => DraftBody | null, opts?: { resumed?: { hashes: readonly string[] } }): () => void;
+  /** True while an editor is tracked for `id`: the draft is open on this screen right now. */
+  tracking(id: string): boolean;
+  /** The tracked editor changed: write it in 3 seconds, restarting the wait. */
+  touch(id: string): void;
+  /** Writes the tracked editor now (all of them without an id). */
+  flush(id?: string): Promise<void>;
+  /** Deletes the draft and its media rows. Harmless when there is none. */
+  remove(id: string): Promise<void>;
+  /**
+   * After an erasure, and on open against the deletion barrier (spec 07 §7, 05 §7): removes the drafts of edits whose entry is gone, or that cite
+   * an erased blob. `erased.blobs` are blob hashes; `erased.events` are event ids, a separate key space that no draft names. It makes no key.
+   */
+  erased(erased: ErasedIds, itemLive: (owner: string, id: string, type?: 'entry' | 'cal.event') => boolean): Promise<void>;
+  /** Seals every tracked editor, drops the key from memory at once, then waits for the writes (and removals) in flight. */
+  close(): Promise<void>;
+}
+
+const mediaRowId = (draft: string, hash: string): string => `${draft}.${hash}`;
+const isMainId = (id: string): boolean => HEX32.test(id);
+
+const isObject = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
+
+function parseFile(text: string): DraftFile | null {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!isObject(raw) || raw.v !== FORMAT) return null;
+  if (!KINDS.includes(raw.kind as DraftKind) || typeof raw.owner !== 'string' || !HEX64.test(raw.owner) || !isObject(raw.fields) || !Array.isArray(raw.media)) return null;
+  const media: DraftFile['media'] = [];
+  for (const m of raw.media) {
+    if (!isObject(m) || !Array.isArray(m.hashes) || !Array.isArray(m.cites)) return null;
+    if (![...m.hashes, ...m.cites].every((h) => typeof h === 'string' && HEX64.test(h))) return null;
+    media.push({ ref: m.ref, hashes: m.hashes as string[], cites: m.cites as string[] });
+  }
+  return { v: FORMAT, kind: raw.kind as DraftKind, owner: raw.owner, fields: raw.fields, media };
+}
+
+export function createDrafts(deps: DraftsDeps): Drafts {
+  const { store, keyStore, rng, clock, timers } = deps;
+  let key: Uint8Array | null = null;
+  let closing = false;
+  let closed = false;
+  /** `close` has waited for everything: the store may be closed now, so nothing more can be removed. */
+  let finished = false;
+  const report = (e: unknown): void => {
+    try {
+      deps.onError?.(e);
+    } catch {
+      // The reporter's own failure never breaks a draft.
+    }
+  };
+
+  const seal = (id: string, plain: Uint8Array): DraftRow => {
+    const iv = deps.nonce ? deps.nonce() : rng.bytes(12);
+    return { id, iv, data: gcm(key!, iv, utf8(id)).encrypt(plain), updatedAt: clock.nowSeconds() };
+  };
+  const unseal = (row: DraftRow): Uint8Array | null => {
+    if (key === null) return null;
+    try {
+      return gcm(key, row.iv, utf8(row.id)).decrypt(row.data);
+    } catch {
+      return null;
+    }
+  };
+
+  /** Loads the key; with `mint`, makes it when there is none (the writer tab only). */
+  async function loadKey(mint: boolean): Promise<boolean> {
+    if (closed) return false;
+    if (key !== null) return true;
+    const have = await keyStore.get(DRAFTS_KEY_NAME);
+    if (have !== null && have.length === 32) {
+      if (closed) {
+        have.fill(0);
+        return false;
+      }
+      // Another load (`open` beside `erased`) may have set the key during the await: keep that one and zero this copy (spec 15 §3-§4).
+      if (key !== null) {
+        have.fill(0);
+        return true;
+      }
+      key = have;
+      return true;
+    }
+    have?.fill(0);
+    if (!mint) return false;
+    // Spec 05 §4 one writer: only the writer tab mints the key, so two tabs can never make two.
+    if (!deps.writable()) return false;
+    const fresh = rng.bytes(32);
+    await keyStore.put(DRAFTS_KEY_NAME, fresh);
+    if (have !== null) {
+      // A stored value of the wrong size is unusable, and so is everything sealed under it.
+      for (const r of await store.drafts()) await store.deleteDraft(r.id);
+    }
+    if (closed) {
+      fresh.fill(0);
+      return false;
+    }
+    if (key !== null) {
+      // A concurrent load read the key just stored (the same bytes): keep it and zero this one.
+      fresh.fill(0);
+      return true;
+    }
+    key = fresh;
+    return true;
+  }
+
+  // Memoised (review L4): two first opens (the list and a new editor) share one load, so they can never make two keys in this tab; across
+  // tabs only the writer makes one (above). A "no" is not kept: a read-only tab that is promoted asks again.
+  let opening: Promise<boolean> | null = null;
+  function open(): Promise<boolean> {
+    if (closed) return Promise.resolve(false);
+    if (key !== null) return Promise.resolve(true);
+    return (opening ??= loadKey(true).then(
+      (ok) => {
+        opening = null;
+        return ok;
+      },
+      (e: unknown) => {
+        opening = null;
+        throw e;
+      },
+    ));
+  }
+
+  // ---- tracked editors ---------------------------------------------------------------------------------------------------
+  interface Tracked {
+    body: () => DraftBody | null;
+    cancel: (() => void) | null;
+    /** The last main-row JSON planned for writing, so an unchanged editor writes nothing. A failed write forgets it. */
+    last: string | null;
+    /** The media rows planned (blob hashes). */
+    written: Set<string>;
+  }
+  const tracked = new Map<string, Tracked>();
+  /** Per draft id, the end of its queue of writes. It outlives the editor's tracking, so a removal can wait for the final write (review L3). */
+  const tails = new Map<string, Promise<void>>();
+  const inflight = new Set<Promise<void>>();
+
+  /**
+   * Reads the editor and seals what it needs NOW, synchronously, with the key in hand (review M1): the returned step only does the
+   * IndexedDB puts and deletes, so it needs no key and may run after the key has been zeroed. Null when there is nothing to do.
+   */
+  function plan(id: string, t: Tracked): (() => Promise<void>) | null {
+    const body = t.body();
+    if (!deps.writable() || key === null || closed) return null;
+    if (body === null) {
+      if (t.last === null && t.written.size === 0) return null;
+      t.last = null;
+      t.written.clear();
+      return () => removeRows(id);
+    }
+    const file: DraftFile = {
+      v: FORMAT,
+      kind: body.kind,
+      owner: body.owner,
+      fields: body.fields,
+      media: body.media.map((m) => ({ ref: m.ref, hashes: m.blobs.map((b) => b.sha256), cites: m.cites })),
+    };
+    const json = JSON.stringify(file);
+    const wanted = new Map<string, Uint8Array>();
+    for (const m of body.media) for (const b of m.blobs) wanted.set(b.sha256, b.bytes);
+    const puts: DraftRow[] = [];
+    // Media rows first, so a main row never names a blob that was not written.
+    for (const [hash, bytes] of wanted) if (!t.written.has(hash)) puts.push(seal(mediaRowId(id, hash), bytes));
+    if (json !== t.last) puts.push(seal(id, utf8(json)));
+    const drops = [...t.written].filter((hash) => !wanted.has(hash)).map((hash) => mediaRowId(id, hash));
+    if (puts.length === 0 && drops.length === 0) return null;
+    t.last = json;
+    t.written = new Set(wanted.keys());
+    return async () => {
+      if (!deps.writable()) return;
+      for (const row of puts) await store.putDraft(row);
+      for (const row of drops) await store.deleteDraft(row);
+    };
+  }
+
+  function enqueue(id: string, step: () => Promise<void>, onFail?: () => void): Promise<void> {
+    const p = (tails.get(id) ?? Promise.resolve()).then(step).catch((e: unknown) => {
+      onFail?.();
+      report(e);
+    });
+    tails.set(id, p);
+    inflight.add(p);
+    void p.finally(() => {
+      inflight.delete(p);
+      if (tails.get(id) === p) tails.delete(id);
+    });
+    return p;
+  }
+
+  function run(id: string, t: Tracked): Promise<void> {
+    t.cancel?.();
+    t.cancel = null;
+    const step = plan(id, t);
+    if (step === null) return tails.get(id) ?? Promise.resolve();
+    // A write that failed means the store may not hold what the bookkeeping says: the next one writes everything again.
+    return enqueue(id, step, () => {
+      t.last = null;
+      t.written = new Set();
+    });
+  }
+
+  async function removeRows(id: string): Promise<void> {
+    const rows = await store.drafts();
+    for (const r of rows) if (r.id === id || r.id.startsWith(`${id}.`)) await store.deleteDraft(r.id);
+  }
+
+  // ---- reading -----------------------------------------------------------------------------------------------------------
+  async function readFile(row: DraftRow): Promise<DraftFile | null> {
+    const plain = unseal(row);
+    if (plain === null) return null;
+    try {
+      return parseFile(fromUtf8(plain));
+    } catch {
+      return null;
+    }
+  }
+
+  return {
+    open,
+
+    async list() {
+      if (!(await open())) return [];
+      const out: DraftSummary[] = [];
+      for (const row of await store.drafts()) {
+        if (!isMainId(row.id)) continue;
+        const file = await readFile(row);
+        if (file === null) {
+          if (deps.writable()) await removeRows(row.id).catch(report);
+          continue;
+        }
+        out.push({ id: row.id, kind: file.kind, owner: file.owner, updatedAt: row.updatedAt, fields: file.fields });
+      }
+      return out.sort((a, b) => b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : 1));
+    },
+
+    async read(id) {
+      if (!isMainId(id) || !(await open())) return null;
+      const rows = new Map((await store.drafts()).map((r) => [r.id, r] as const));
+      const main = rows.get(id);
+      if (main === undefined) return null;
+      const file = await readFile(main);
+      if (file === null) return null;
+      let lost = 0;
+      const media: DraftMedia[] = [];
+      for (const m of file.media) {
+        const blobs: DraftMedia['blobs'] = [];
+        let ok = true;
+        for (const hash of m.hashes) {
+          const row = rows.get(mediaRowId(id, hash));
+          const bytes = row ? unseal(row) : null;
+          // The row's id names the blob's hash: bytes that do not hash to it are not the blob.
+          if (bytes === null || toHex(sha256(bytes)) !== hash) {
+            ok = false;
+            break;
+          }
+          blobs.push({ sha256: hash, bytes });
+        }
+        if (ok) media.push({ ref: m.ref, blobs, cites: m.cites });
+        else lost++;
+      }
+      return { body: { kind: file.kind, owner: file.owner, fields: file.fields, media }, lost };
+    },
+
+    track(id, body, opts) {
+      if (!isMainId(id)) throw new Error('drafts: a draft id is 32 lowercase hex');
+      const t: Tracked = { body, cancel: null, last: null, written: new Set() };
+      // Spec 07 §7: a resumed draft is already in the store. Counted as written (a `last` no JSON equals), an editor that comes
+      // back to the stored entry (nothing worth keeping) deletes the stale draft instead of leaving it to be offered again.
+      if (opts?.resumed !== undefined) {
+        t.last = '';
+        t.written = new Set(opts.resumed.hashes);
+      }
+      tracked.set(id, t);
+      return () => {
+        if (tracked.get(id) !== t) return;
+        tracked.delete(id);
+        // The editor is going away (navigated off, switched user): what it holds is written now, not lost.
+        if (!closing) void run(id, t);
+        else t.cancel?.();
+      };
+    },
+
+    tracking(id) {
+      return tracked.has(id);
+    },
+
+    touch(id) {
+      const t = tracked.get(id);
+      if (t === undefined || closing) return;
+      t.cancel?.();
+      t.cancel = timers.schedule(DRAFT_DEBOUNCE_MS, () => {
+        t.cancel = null;
+        void run(id, t);
+      });
+    },
+
+    async flush(id) {
+      const ids = id === undefined ? [...tracked.keys()] : tracked.has(id) ? [id] : [];
+      await Promise.all(ids.map((i) => run(i, tracked.get(i)!)));
+    },
+
+    async remove(id) {
+      // Review L2 (M2 final): a save that committed just before the session closed still removes its draft. While the session is closing the store is open until `close` has
+      // waited for everything, this removal included, so no "new" draft is left for an entry that exists (a second `create` of its item would be refused).
+      if (finished) return;
+      const t = tracked.get(id);
+      if (t !== undefined) {
+        // A pending write must not bring the draft back.
+        t.cancel?.();
+        t.cancel = null;
+        tracked.delete(id);
+      }
+      if (!isMainId(id)) return;
+      // Review L3: deletion is queued behind the id's own writes (also the final one an untracking started) and is finished even if the
+      // session closes meanwhile: `close` waits for it, and the store is still open then.
+      await enqueue(id, async () => {
+        if (!deps.writable()) return;
+        await removeRows(id);
+      });
+    },
+
+    async erased(erased, itemLive) {
+      if (closed || !deps.writable() || !(await loadKey(false))) return;
+      const gone = new Set(erased.blobs);
+      const p = (async () => {
+        for (const row of await store.drafts()) {
+          if (!isMainId(row.id)) continue;
+          const file = await readFile(row);
+          if (file === null || (file.kind !== 'edit' && file.kind !== 'calendar-edit')) continue;
+          // A decryptable but malformed calendar target is retained for explicit review/discard.
+          if (file.kind === 'calendar-edit' && (typeof file.fields.item !== 'string' || !HEX32.test(file.fields.item))) continue;
+          // Spec 05 §7: a draft for an item that has been erased, or that cites an erased blob, goes with it.
+          if (!itemLive(file.owner, file.kind === 'calendar-edit' ? file.fields.item as string : row.id, file.kind === 'calendar-edit' ? 'cal.event' : 'entry') || file.media.some((m) => m.cites.some((h) => gone.has(h)))) {
+            const t = tracked.get(row.id);
+            if (t !== undefined) {
+              t.cancel?.();
+              t.cancel = null;
+              tracked.delete(row.id);
+            }
+            await enqueue(row.id, () => removeRows(row.id));
+          }
+        }
+      })();
+      const q = p.catch(report);
+      inflight.add(q);
+      void q.finally(() => inflight.delete(q));
+      await p;
+    },
+
+    async close() {
+      if (closing) return;
+      closing = true;
+      // Review M1, spec 15 §3 "closing clears memory": every tracked editor is read and sealed now, synchronously, so state a teardown is
+      // about to drop is still captured; then the key is zeroed; only then are the writes waited for, so a stalled IndexedDB can hold up
+      // the close but never keeps the key in memory.
+      const writes = [...tracked].map(([id, t]) => run(id, t));
+      tracked.clear();
+      closed = true;
+      key?.fill(0);
+      key = null;
+      await Promise.all(writes);
+      while (inflight.size > 0) await Promise.all([...inflight]);
+      finished = true;
+    },
+  };
+}

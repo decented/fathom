@@ -1,0 +1,90 @@
+# 08 — Projects and to-dos
+
+Projects and to-dos are the planning half of Fathom. The log (07) is where they meet the record: an entry links to projects, and saying "I did X" ticks a to-do.
+
+## 1. Deadlines (shared by both)
+
+A deadline is one of:
+
+| `deadline.kind` | Meaning | Calendar (09) | Reminders |
+|---|---|---|---|
+| `hard` | Must be done by then | Drawn prominently | The day before and the morning of the day |
+| `soft` | Aim for then | Drawn faintly | The morning of the day |
+| `none` | No date | Not drawn | None |
+
+A dated deadline is `{ kind, date }` with an optional `time` and IANA `tz`. Without a time it means "by the end of that day" in the owner's zone. Overdue items are shown as overdue, never with shaming language or colour alarms.
+
+## 2. Projects
+
+A project is something a person is working on over time: a model bridge, a novel, a certification.
+
+**Fields** (`project` fact, 06):
+
+| Field | Notes |
+|---|---|
+| `project_id` | Random id |
+| `title` | Required, ≤ 120 characters |
+| `description` | Optional |
+| `owner` | The person whose project it is (their pubkey) |
+| `deadline` | §1 |
+| `status` | `active`, `done` or `archived` |
+| `shared` | Adults only: `true` shares the project with the family (§4) |
+
+`created_by` and the change history come from the facts themselves (06), not from fields.
+
+**Who may do what:**
+- A child or a guardian can create a project for the child. A child can run several at once.
+- An adult creates their own projects.
+- The owner and the owner's guardians may edit, mark done, archive or reopen it. A guardian may delete a child's project (05 §7); deleting a project never deletes its linked entries, which simply lose the link.
+
+**Screens:**
+- Project list: active first (nearest deadline first, then most recent activity), then done, then archived. Each card shows title, deadline, linked-entry count and last activity. On Plan, in the person's own space, a "Shared with you" list follows it: other members' projects with `shared: true`, each showing who shared it, in the same order and groups, opening the read-only project page; hidden when empty (decided 2026-11-10; a two-adult phone run found no way to reach a shared project).
+- Project detail: description and deadline at the top, then the project's open to-dos, then a reverse-chronological list of linked log entries. It's a record of work, not a task board.
+- "Mark done" asks for nothing; the next log session may ask how it went (11).
+
+**Not in v1:** fork and merge, automatic dormancy, skill roll-ups, AI-proposed projects from recurring topics, collaborators.
+
+## 3. To-dos
+
+A to-do is one thing to do, owned by one person.
+
+**Fields** (`todo` fact, 06):
+
+| Field | Notes |
+|---|---|
+| `todo_id` | Random id |
+| `title` | Required, ≤ 200 characters |
+| `notes` | Optional |
+| `owner` | The owner's pubkey |
+| `project_id` | Optional link to one of the owner's projects |
+| `deadline` | §1 |
+
+Done state is not a field; it is folded from `tick` and `untick` ops on the to-do (06 §4), each optionally citing the log entry that caused it. The later by fact order (05 §3) wins.
+
+**Who may do what:**
+- A person adds to-dos to their own list.
+- **A guardian may add to a child's list.** The to-do shows "Added by {guardian's name}".
+- The owner may tick and untick any to-do on their list.
+- Edit and delete: the creator and the owner's guardians. A child may edit and delete to-dos they created, but not ones a guardian added (decided here). Once a guardian has written a `create` for a child's to-do (including re-issuing it), it counts as a guardian's to-do from then on.
+
+**List screen** (decided here): groups Overdue, Today, This week, Later, No deadline; within a group, by deadline then by creation. A quick-add field at the top (title, then optional deadline and project). "This week" is the calendar week starting on Monday, or on the day the device setting names (decided here). Done items stay visible under a collapsed "Done" section for 7 days from the tick's time (its `at` if present, else its signed time), then move to history (still stored, still on the timeline; never purged).
+
+An open to-do edit form survives its row moving to another group, and closes on a successful save even when the save itself moves the row (decided 2026-11-10, review round; as built after an independent review in November 2026). Project and to-do edits write only the fields the person changed since the form opened (07 §6).
+
+**Not in v1:** recurring to-dos, habits and streaks, manual priority, a "today's focus" list.
+
+## 4. Visibility
+
+- A child's projects and to-dos live in the child's vault: the child and all their guardians can read them.
+- An adult's projects and to-dos are private by default (their personal tier, 04).
+- An adult may set `shared: true` on a project. The project, its to-dos, and the entries linked to it are then written under the adult's `family` tier, so the family can read them. Sharing moves each existing item: a fresh `create` with its current fields under `family`, then a purge of its old events (05 §7). Unsharing moves them back to `private` the same way; family members keep what they already had. A done to-do moved this way gets a fresh `tick` signed now that carries the original tick's time in its `at` field (06 §4), so its done window and timeline date don't change. A re-issued project `create` (share or unshare) likewise carries the original start and the newest 100 status times, as a re-issued tick carries `at` (06 §4; decided 2026-11-10, review round). Its `created_at` is never backdated, because relays may refuse old events (decided here). An entry linked to both a shared and a private project lives under `family`.
+
+## 5. Ticking and linking from the log
+
+- **Linking an entry to projects:** the person picks projects on the entry (a picker with "New project"). The question tree or the AI may *suggest* links; suggestions are shown unticked and need a tap. Nothing links silently.
+- **Ticking a to-do from the log:** when the person says they did something (answering the tree's "Did you get to …?" with yes, or the AI's `suggest_ticks`), Fathom ticks it at once and shows an undo toast for 10 seconds, plus a "Ticked: …" line on the entry's done screen that can be unticked until the entry is saved. The tick fact cites the entry.
+- **Context for the log:** the tree and the AI see the titles of the person's active projects and open to-dos (12 §7). They never see a sibling's.
+
+## 6. Reminders and calendar
+
+Deadlines of projects and to-dos are drawn on the calendar (09 §1) and remind as in §1. A child's device reminds the child; a guardian's device also reminds the guardian about each child's **hard** deadlines (decided here: soft deadlines of children don't remind guardians).

@@ -1,0 +1,69 @@
+<script lang="ts">
+  import { projects, sharedWithYou, todos } from '$lib/views';
+  import { FAMILY_VIEW } from '../shell/controller';
+  import { shell } from '../shell/shell.svelte';
+  import { liveSnapshot } from '../log/live.svelte';
+  import { t } from '../t';
+  import { createPlanActions } from './actions.svelte';
+  import { liveClock } from './clock.svelte';
+  import './plan.css';
+  import ProjectList from './ProjectList.svelte';
+  import SharedProjects from './SharedProjects.svelte';
+  import TodoList from './TodoList.svelte';
+  import UndoToast from './UndoToast.svelte';
+
+  // Plan (spec 15 §1, 08): the to-dos and the projects of the person being viewed - the viewer's own, or a child's for a guardian. Derived when
+  // the snapshot or the minute changes, never per keystroke. In the viewer's own space a "Shared with you" list follows the projects (spec 08 §4).
+  const live = liveSnapshot();
+  const actions = createPlanActions();
+  const viewer = $derived(shell.snap.profile?.person ?? '');
+  // Spec 15 §1: Plan has no Family view; the switcher only offers the viewer and, for a guardian, each child.
+  const viewing = $derived(shell.snap.viewing === null || shell.snap.viewing === FAMILY_VIEW ? viewer : shell.snap.viewing);
+  const own = $derived(viewing === viewer);
+  const who = $derived(shell.snap.people.find((m) => m.pubkey === viewing));
+  const readOnly = $derived(shell.editsHeld);
+
+  const ticking = liveClock();
+  const clock = $derived(ticking.value);
+
+  const list = $derived(live.value ? todos(live.value, viewing, clock, viewer, shell.weekStart) : null);
+  const rows = $derived(live.value ? projects(live.value, viewing, viewer) : []);
+  const shared = $derived(live.value && own ? sharedWithYou(live.value, viewer) : []);
+  const nameOf = (owner: string): string | null => shell.snap.people.find((m) => m.pubkey === owner)?.name ?? null;
+</script>
+
+<div class="plan">
+  <h1>{#if own || !who}{t('plan.title')}{:else}{t('plan.titleFor', { name: who.name })}{/if}</h1>
+
+  {#if list === null}
+    <p role="status">{t('common.loading')}</p>
+  {:else}
+    <div class="columns">
+      <TodoList {list} owner={viewing} {actions} {clock} projects={rows} {readOnly} canAdd={viewing !== ''} />
+      <div class="projects-column">
+        <ProjectList solo={shell.snap.profile?.role === 'adult'} {rows} {clock} {readOnly} canAdd={viewing !== ''} />
+        <SharedProjects solo={shell.snap.profile?.role === 'adult'} rows={shared} {clock} {nameOf} />
+      </div>
+    </div>
+  {/if}
+  <UndoToast {actions} />
+</div>
+
+<style>
+  .plan {
+    max-width: 70rem;
+  }
+  .projects-column {
+    min-width: 0;
+  }
+  .columns {
+    display: grid;
+    gap: calc(var(--gap) * 2);
+    align-items: start;
+  }
+  @media (min-width: 56rem) {
+    .columns {
+      grid-template-columns: minmax(0, 3fr) minmax(16rem, 2fr);
+    }
+  }
+</style>

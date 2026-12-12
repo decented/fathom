@@ -1,0 +1,36 @@
+/*
+ * The print view of a portfolio (spec 10 §3, output 1): the shell's chrome, the buttons and anything marked `data-noprint` do not print; the document prints
+ * as plain black on white, one item after another, and an item is not split across pages when it can be helped. Imported by the document screen, so these
+ * rules exist only once a portfolio has been opened.
+ */
+@media print {
+  header.top,
+  nav.nav,
+  .banner,
+  .skip,
+  [data-noprint] {
+    display: none !important;
+  }
+  .frame {
+    display: block !important;
+  }
+  main {
+    padding: 0 !important;
+  }
+  body {
+    background: #fff;
+    color: #000;
+  }
+  .portfolio-doc {
+    max-width: none !important;
+  }
+  .portfolio-doc .doc-item {
+    break-inside: avoid;
+    border: 0 !important;
+    border-top: 1px solid #999 !important;
+    background: none !important;
+  }
+  .portfolio-doc img {
+    max-width: 100%;
+  }
+}

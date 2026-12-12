@@ -1,0 +1,3 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`fact cipher > frozen vector 1`] = `"AQtlMS0wMmQ0NDlhM1Y3ENtpKscyb4I4ygINlkU5UjN+05b6DWjB47+Kt1bb+7KZLlEjefiOkZyM2yCfS4lu8ksLBQxA6RqgZqSHpI/dsoYrDOuMEwbNT4Sy0Ptyz3JQ5KN4yKJ437Q4iHwpKWcFhd8/5W3TCZho1O1dKtmjnTgRSH7ATSPjv8gipKLqFYOK7H32TGLKK56h6OUU5QGtDJ9K43ykbzxzdmpx+md3wX3ITA199hnfJ4xawMC7fFVcQuiGKaE+ChNZGyvzfuS4"`;

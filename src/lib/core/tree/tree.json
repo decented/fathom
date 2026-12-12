@@ -1,0 +1,868 @@
+{
+  "b7": {
+    "stages": [
+      "opening",
+      "branch",
+      "todos",
+      "final"
+    ],
+    "openings": [
+      "openingOne",
+      "openingTwo",
+      "openingThree"
+    ],
+    "connections": [
+      "connectionOne",
+      "connectionTwo"
+    ],
+    "branches": {
+      "difficulty": {
+        "signal": "difficulty",
+        "nodes": [
+          "difficultyOne"
+        ]
+      },
+      "making": {
+        "signal": "making",
+        "nodes": [
+          "makingOne"
+        ]
+      },
+      "curiosity": {
+        "signal": "curiosity",
+        "nodes": [
+          "curiosityOne"
+        ]
+      },
+      "social": {
+        "signal": "social",
+        "nodes": [
+          "socialOne"
+        ]
+      },
+      "fallback": {
+        "signal": "fallback",
+        "nodes": [
+          "fallbackOne"
+        ]
+      }
+    },
+    "calendarLimit": 0,
+    "todoLimit": 1,
+    "final": "final",
+    "finalFollowup": null,
+    "nodes": {
+      "openingOne": {
+        "kind": "text",
+        "params": [
+          "subject"
+        ],
+        "choices": [
+          "making",
+          "playing",
+          "outside",
+          "friends",
+          "happy",
+          "sad",
+          "cross"
+        ]
+      },
+      "openingTwo": {
+        "kind": "text",
+        "params": [
+          "subject"
+        ],
+        "choices": [
+          "making",
+          "playing",
+          "outside",
+          "friends",
+          "happy",
+          "sad",
+          "cross"
+        ]
+      },
+      "openingThree": {
+        "kind": "text",
+        "params": [
+          "subject"
+        ],
+        "choices": [
+          "making",
+          "playing",
+          "outside",
+          "friends",
+          "happy",
+          "sad",
+          "cross"
+        ]
+      },
+      "connectionOne": {
+        "kind": "text",
+        "params": [
+          "subject"
+        ],
+        "choices": [
+          "making",
+          "playing",
+          "outside",
+          "friends",
+          "happy",
+          "sad",
+          "cross"
+        ]
+      },
+      "connectionTwo": {
+        "kind": "text",
+        "params": [
+          "subject"
+        ],
+        "choices": [
+          "making",
+          "playing",
+          "outside",
+          "friends",
+          "happy",
+          "sad",
+          "cross"
+        ]
+      },
+      "difficultyOne": {
+        "kind": "text",
+        "params": [
+          "subject"
+        ],
+        "choices": []
+      },
+      "makingOne": {
+        "kind": "text",
+        "params": [
+          "subject"
+        ],
+        "choices": []
+      },
+      "curiosityOne": {
+        "kind": "text",
+        "params": [
+          "subject"
+        ],
+        "choices": []
+      },
+      "socialOne": {
+        "kind": "text",
+        "params": [
+          "subject"
+        ],
+        "choices": []
+      },
+      "fallbackOne": {
+        "kind": "text",
+        "params": [
+          "subject"
+        ],
+        "choices": []
+      },
+      "todo": {
+        "kind": "todo",
+        "params": [
+          "subject",
+          "todo"
+        ],
+        "choices": [
+          "yes",
+          "notYet"
+        ]
+      },
+      "final": {
+        "kind": "text",
+        "params": [
+          "subject"
+        ],
+        "choices": []
+      }
+    }
+  },
+  "b11": {
+    "stages": [
+      "opening",
+      "branch",
+      "calendar",
+      "todos",
+      "projects",
+      "wrap",
+      "final"
+    ],
+    "openings": [
+      "openingOne",
+      "openingTwo",
+      "openingThree"
+    ],
+    "connections": [
+      "connectionOne",
+      "connectionTwo"
+    ],
+    "branches": {
+      "difficulty": {
+        "signal": "difficulty",
+        "nodes": [
+          "difficultyOne",
+          "difficultyTwo"
+        ],
+        "wrap": "difficultyWrap"
+      },
+      "making": {
+        "signal": "making",
+        "nodes": [
+          "makingOne",
+          "makingTwo"
+        ],
+        "wrap": "makingWrap"
+      },
+      "curiosity": {
+        "signal": "curiosity",
+        "nodes": [
+          "curiosityOne",
+          "curiosityTwo"
+        ],
+        "wrap": "curiosityWrap"
+      },
+      "social": {
+        "signal": "social",
+        "nodes": [
+          "socialOne",
+          "socialTwo"
+        ],
+        "wrap": "socialWrap"
+      },
+      "fallback": {
+        "signal": "fallback",
+        "nodes": [
+          "fallbackOne",
+          "fallbackTwo"
+        ],
+        "wrap": "fallbackWrap"
+      }
+    },
+    "calendarLimit": 2,
+    "todoLimit": 3,
+    "final": "final",
+    "finalFollowup": "finalFollowup",
+    "nodes": {
+      "openingOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "openingTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "openingThree": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "connectionOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "connectionTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "difficultyOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "difficultyTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "makingOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "makingTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "curiosityOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "curiosityTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": [
+          "yes",
+          "notYet"
+        ]
+      },
+      "socialOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "socialTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "fallbackOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "fallbackTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "calendar": {
+        "kind": "text",
+        "params": [
+          "event"
+        ],
+        "choices": []
+      },
+      "todo": {
+        "kind": "todo",
+        "params": [
+          "todo"
+        ],
+        "choices": [
+          "yes",
+          "notYet"
+        ]
+      },
+      "projects": {
+        "kind": "projects",
+        "params": [],
+        "choices": [
+          "newProject"
+        ]
+      },
+      "difficultyWrap": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "makingWrap": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "curiosityWrap": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "socialWrap": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "fallbackWrap": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "final": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "finalFollowup": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      }
+    }
+  },
+  "b15": {
+    "stages": [
+      "opening",
+      "branch",
+      "calendar",
+      "todos",
+      "projects",
+      "wrap",
+      "final"
+    ],
+    "openings": [
+      "openingOne",
+      "openingTwo",
+      "openingThree"
+    ],
+    "connections": [
+      "connectionOne",
+      "connectionTwo"
+    ],
+    "branches": {
+      "difficulty": {
+        "signal": "difficulty",
+        "nodes": [
+          "difficultyOne",
+          "difficultyTwo",
+          "difficultyThree"
+        ],
+        "wrap": "difficultyWrap"
+      },
+      "making": {
+        "signal": "making",
+        "nodes": [
+          "makingOne",
+          "makingTwo",
+          "makingThree"
+        ],
+        "wrap": "makingWrap"
+      },
+      "curiosity": {
+        "signal": "curiosity",
+        "nodes": [
+          "curiosityOne",
+          "curiosityTwo",
+          "curiosityThree"
+        ],
+        "wrap": "curiosityWrap"
+      },
+      "social": {
+        "signal": "social",
+        "nodes": [
+          "socialOne",
+          "socialTwo",
+          "socialThree"
+        ],
+        "wrap": "socialWrap"
+      },
+      "fallback": {
+        "signal": "fallback",
+        "nodes": [
+          "fallbackOne",
+          "fallbackTwo",
+          "fallbackThree"
+        ],
+        "wrap": "fallbackWrap"
+      }
+    },
+    "calendarLimit": 2,
+    "todoLimit": 3,
+    "final": "final",
+    "finalFollowup": "finalFollowup",
+    "nodes": {
+      "openingOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "openingTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "openingThree": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "connectionOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "connectionTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "difficultyOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "difficultyTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "difficultyThree": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "makingOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "makingTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "makingThree": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "curiosityOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "curiosityTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": [
+          "yes",
+          "notYet"
+        ]
+      },
+      "curiosityThree": {
+        "kind": "text",
+        "params": [],
+        "choices": [],
+        "onlyAfter": {
+          "node": "curiosityTwo",
+          "choice": "yes"
+        }
+      },
+      "socialOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "socialTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "socialThree": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "fallbackOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "fallbackTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "fallbackThree": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "calendar": {
+        "kind": "text",
+        "params": [
+          "event"
+        ],
+        "choices": []
+      },
+      "todo": {
+        "kind": "todo",
+        "params": [
+          "todo"
+        ],
+        "choices": [
+          "yes",
+          "notYet"
+        ]
+      },
+      "projects": {
+        "kind": "projects",
+        "params": [],
+        "choices": [
+          "newProject"
+        ]
+      },
+      "difficultyWrap": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "makingWrap": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "curiosityWrap": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "socialWrap": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "fallbackWrap": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "final": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "finalFollowup": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      }
+    }
+  },
+  "adult": {
+    "stages": [
+      "opening",
+      "branch",
+      "calendar",
+      "todos",
+      "projects",
+      "wrap",
+      "final"
+    ],
+    "openings": [
+      "openingOne",
+      "openingTwo",
+      "openingThree"
+    ],
+    "connections": [
+      "connectionOne",
+      "connectionTwo"
+    ],
+    "branches": {
+      "blocker": {
+        "signal": "difficulty",
+        "nodes": [
+          "blockerOne",
+          "blockerTwo",
+          "blockerThree"
+        ],
+        "wrap": "blockerWrap"
+      },
+      "shipped": {
+        "signal": "making",
+        "nodes": [
+          "shippedOne",
+          "shippedTwo",
+          "shippedThree"
+        ],
+        "wrap": "shippedWrap"
+      },
+      "learned": {
+        "signal": "curiosity",
+        "nodes": [
+          "learnedOne",
+          "learnedTwo",
+          "learnedThree"
+        ],
+        "wrap": "learnedWrap"
+      },
+      "people": {
+        "signal": "social",
+        "nodes": [
+          "peopleOne",
+          "peopleTwo",
+          "peopleThree"
+        ],
+        "wrap": "peopleWrap"
+      },
+      "fallback": {
+        "signal": "fallback",
+        "nodes": [
+          "fallbackOne",
+          "fallbackTwo",
+          "fallbackThree"
+        ],
+        "wrap": "fallbackWrap"
+      }
+    },
+    "calendarLimit": 2,
+    "todoLimit": 3,
+    "final": "final",
+    "finalFollowup": "finalFollowup",
+    "nodes": {
+      "openingOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "openingTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "openingThree": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "connectionOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "connectionTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "blockerOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "blockerTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "blockerThree": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "shippedOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "shippedTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "shippedThree": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "learnedOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "learnedTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": [
+          "yes",
+          "notYet"
+        ]
+      },
+      "learnedThree": {
+        "kind": "text",
+        "params": [],
+        "choices": [],
+        "onlyAfter": {
+          "node": "learnedTwo",
+          "choice": "yes"
+        }
+      },
+      "peopleOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "peopleTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "peopleThree": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "fallbackOne": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "fallbackTwo": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "fallbackThree": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "calendar": {
+        "kind": "text",
+        "params": [
+          "event"
+        ],
+        "choices": []
+      },
+      "todo": {
+        "kind": "todo",
+        "params": [
+          "todo"
+        ],
+        "choices": [
+          "yes",
+          "notYet"
+        ]
+      },
+      "projects": {
+        "kind": "projects",
+        "params": [],
+        "choices": [
+          "newProject"
+        ]
+      },
+      "blockerWrap": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "shippedWrap": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "learnedWrap": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "peopleWrap": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "fallbackWrap": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "final": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      },
+      "finalFollowup": {
+        "kind": "text",
+        "params": [],
+        "choices": []
+      }
+    }
+  }
+}

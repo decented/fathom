@@ -1,0 +1,89 @@
+{
+  "provenance": "Independent Python3 int.from_bytes/little modulo2**256 and hashlib.sha256; hand-specified integer inputs; generated2026-10-19. No production imports.",
+  "integers": [
+    {
+      "value": "0",
+      "hex": "00"
+    },
+    {
+      "value": "1",
+      "hex": "01"
+    },
+    {
+      "value": "127",
+      "hex": "7f"
+    },
+    {
+      "value": "128",
+      "hex": "8100"
+    },
+    {
+      "value": "16383",
+      "hex": "ff7f"
+    },
+    {
+      "value": "16384",
+      "hex": "818000"
+    },
+    {
+      "value": "2147483648",
+      "hex": "8880808000"
+    },
+    {
+      "value": "4294967296",
+      "hex": "9080808000"
+    },
+    {
+      "value": "4294967297",
+      "hex": "9080808001"
+    },
+    {
+      "value": "9007199254740991",
+      "hex": "8fffffffffffff7f"
+    },
+    {
+      "value": "18446744073709551615",
+      "hex": "81ffffffffffffffff7f"
+    }
+  ],
+  "fingerprints": [
+    {
+      "ids": [],
+      "fingerprint": "7f9c9e31ac8256ca2f258583df262dbc"
+    },
+    {
+      "ids": [
+        "0000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "fingerprint": "1fd4247443c9440cb3c48c2885193719"
+    },
+    {
+      "ids": [
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      ],
+      "fingerprint": "8f04045cb5b643a45a2df62d82153528"
+    },
+    {
+      "ids": [
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "0100000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "fingerprint": "58cc2f44d3a27866874701fbad573da9"
+    },
+    {
+      "ids": [
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "0200000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "fingerprint": "055ec405febfad804c1c5638d7369361"
+    },
+    {
+      "ids": [
+        "abababababababababababababababababababababababababababababababab",
+        "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"
+      ],
+      "fingerprint": "9cc55667c43fbbe281b59e56b5810ef5"
+    }
+  ]
+}

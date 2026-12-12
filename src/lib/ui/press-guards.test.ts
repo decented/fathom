@@ -1,0 +1,53 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+
+// A press that awaits the core must free its button again when the core throws (spec 01 §4 / 15 §5: a problem is a message and a way on, never a dead screen). The repository has no DOM test environment, so these read each handler's body from the source.
+const read = (path: string): string => readFileSync(new URL(path, import.meta.url), 'utf8');
+/** The text of the first function whose head starts with `head`, up to the next function head at the same indent. */
+function body(source: string, head: string): string {
+  const at = source.indexOf(head);
+  expect(at, `${head} is in the source`).toBeGreaterThan(-1);
+  const rest = source.slice(at + head.length);
+  const end = rest.search(/\n {2}(?:async )?function |\n {2}\/\*\*|\n {2}\/\/ |\n<\/script>/);
+  return source.slice(at, at + head.length + (end === -1 ? rest.length : end));
+}
+const frees = (fn: string): boolean => /finally \{[^}]*busy = false/.test(fn);
+
+describe('sign-in presses free the screen when the work throws', () => {
+  const src = read('./setup/SignIn.svelte');
+  it('Try again', () => { const fn = body(src, 'async function retry()'); expect(frees(fn)).toBe(true); expect(fn).toContain("kind: 'failed'"); });
+  it('Cancel', () => { const fn = body(src, 'async function cancel()'); expect(frees(fn)).toBe(true); expect(fn).toContain("kind: 'failed'"); });
+  it('a sign-in that throws leaves a message and Try again, never the old code', () => {
+    const fn = body(src, 'async function run(');
+    expect(fn).toMatch(/try \{ await work; \} catch/);
+    expect(fn).toContain("kind: 'failed'");
+  });
+});
+
+describe('family and lock forms free the form when the begin throws', () => {
+  it.each([
+    ['./settings/AddGuardian.svelte', 'async function onsubmit(', 'family.begin.generic'],
+    ['./settings/AddChildForm.svelte', 'async function go(', 'family.begin.generic'],
+    ['./settings/AddChildToDevice.svelte', 'async function start(', 'family.begin.generic'],
+    ['./settings/RemoveChildProfile.svelte', 'async function start(', 'family.begin.generic'],
+    ['./settings/LockForm.svelte', 'async function onsubmit(', 'lock.form.error'],
+  ])('%s', (file, head, message) => {
+    const fn = body(read(file), head);
+    expect(frees(fn)).toBe(true);
+    expect(fn).toContain(`'${message}'`);
+  });
+});
+
+describe('the give-up press on the restore banner frees itself when the core throws', () => {
+  it('AppFrame', () => expect(body(read('./shell/AppFrame.svelte'), 'async function giveUp()')).toMatch(/try \{ const \{ familyHost \} = await import\('[^']+'\); r = await familyHost\.giveUpFinishingRestore\(\); \} catch/));
+});
+
+describe('Me → Save takes one press at a time (review R8-09: a double press made two settings items)', () => {
+  const src = read('./settings/MeSection.svelte');
+  it('a press while a save is out does nothing, and the save frees the button whatever happens', () => {
+    const fn = body(src, 'async function onsubmit(');
+    expect(fn).toMatch(/if \(saving\) return;[^]*saving = true;/);
+    expect(fn).toMatch(/finally \{[^}]*saving = false/);
+  });
+  it('the button is disabled while saving', () => expect(src).toMatch(/<button type="submit" class="primary" disabled=\{saving \|\|/));
+});

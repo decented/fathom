@@ -1,0 +1,32 @@
+{
+  "calendars": [
+    {
+      "submit": "https://a.pool.opentimestamps.org",
+      "upgrade": [
+        "https://alice.btc.calendar.opentimestamps.org"
+      ]
+    },
+    {
+      "submit": "https://a.pool.eternitywall.com",
+      "upgrade": [
+        "https://finney.calendar.eternitywall.com"
+      ]
+    },
+    {
+      "submit": "https://b.pool.opentimestamps.org",
+      "upgrade": [
+        "https://bob.btc.calendar.opentimestamps.org"
+      ]
+    }
+  ],
+  "explorers": [
+    {
+      "host": "mempool.space",
+      "api": "https://mempool.space/api"
+    },
+    {
+      "host": "blockstream.info",
+      "api": "https://blockstream.info/api"
+    }
+  ]
+}

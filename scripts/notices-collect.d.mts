@@ -1,0 +1,17 @@
+import type { Plugin } from 'vite';
+import type { Component, LicenceText } from './notices.mjs';
+export const ROOT: string;
+export function licenceFilesIn(dir: string): LicenceText[];
+export function npmPackageDir(id: string, root?: string): string | null;
+export function npmComponent(packageDir: string, root?: string): Component & { path: string };
+export function handoffFile(buildDir?: string, root?: string): string;
+export function fathomClosure(options: { main: boolean; root?: string; file?: string }): Plugin;
+export function recordedNpmComponents(file: string, root?: string): (Component & { path: string })[];
+export function writeNotices(dir: string, components: (Component & { path?: string })[], root?: string): void;
+export function writeJsNotices(dir: string, file?: string, root?: string): void;
+export function addNativeNotices(dir: string, ecosystem: 'gradle' | 'cargo', native: Component[], root?: string): void;
+export function cargoClosure(metadata: unknown, textsOf?: (manifestPath: string) => LicenceText[]): Component[];
+export function cargoComponents(manifest?: string): Component[];
+export function gradleClosure(printed: { modules: { group: string; name: string; version: string; licences: { name: string; url: string }[] }[]; projects: string[] }, root?: string): Component[];
+export function gradleComponents(androidDir?: string, init?: string): Component[];
+export function gradleLibsProblems(androidDir?: string): string[];

@@ -1,0 +1,39 @@
+// Prints the Gradle components that ship in the Android app, for the third-party notices (scripts/notices.mjs, spec 14 §10): every external module the app's release runtime classpath resolves,
+// with the licences its POM declares. Run by `npm run notices:android` as
+//   ./gradlew --offline -q -I scripts/gradle-closure.init.gradle :app:fathomClosure
+// and read back from the line prefixed FATHOM-CLOSURE: {modules: [...], projects: [...]}. A project dependency is a directory of this checkout; Capacitor's Android library is one, inside node_modules, and the notices
+// take its licence from that npm package (scripts/notices-collect.mjs).
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+import org.gradle.maven.MavenModule
+import org.gradle.maven.MavenPomArtifact
+
+allprojects {
+    if (path != ':app') return
+    afterEvaluate { project ->
+        project.tasks.register('fathomClosure') {
+            doLast {
+                def configuration = project.configurations.getByName('releaseRuntimeClasspath')
+                def ids = configuration.incoming.resolutionResult.allComponents.collect { it.id }.findAll { it instanceof ModuleComponentIdentifier }
+                def poms = [:]
+                project.dependencies.createArtifactResolutionQuery().forComponents(ids).withArtifacts(MavenModule, MavenPomArtifact).execute().resolvedComponents.each { component ->
+                    component.getArtifacts(MavenPomArtifact).each { artifact ->
+                        if (artifact instanceof org.gradle.api.artifacts.result.ResolvedArtifactResult) poms[component.id.displayName] = artifact.file
+                    }
+                }
+                def projectDirs = configuration.incoming.resolutionResult.allComponents.collect { it.id }.findAll { it instanceof ProjectComponentIdentifier }.collect { project.rootProject.project(it.projectPath).projectDir.absolutePath }
+                def out = []
+                ids.each { id ->
+                    def licences = []
+                    def pom = poms[id.displayName]
+                    if (pom != null) {
+                        def xml = new XmlSlurper(false, false).parse(pom)
+                        xml.licenses.license.each { licences << [name: it.name.text().trim(), url: it.url.text().trim()] }
+                    }
+                    out << [group: id.group, name: id.module, version: id.version, licences: licences]
+                }
+                println 'FATHOM-CLOSURE ' + groovy.json.JsonOutput.toJson([modules: out.sort { a, b -> "${a.group}:${a.name}:${a.version}".toString() <=> "${b.group}:${b.name}:${b.version}".toString() }, projects: projectDirs.sort()])
+            }
+        }
+    }
+}

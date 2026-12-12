@@ -1,0 +1,9 @@
+{
+	auto_https disable_redirects
+	local_certs
+	skip_install_trust
+}
+https://localhost:443 {
+	tls internal
+	reverse_proxy fathom-12b-strfry:7777
+}

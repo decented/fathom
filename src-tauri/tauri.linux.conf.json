@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "targets": ["deb"],
+    "linux": {
+      "deb": { "files": { "/usr/share/doc/fathom/copyright": "gen/copyright" } }
+    }
+  }
+}

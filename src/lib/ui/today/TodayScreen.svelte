@@ -1,0 +1,286 @@
+<script lang="ts">
+  import { dateIn, localParts, projects, syncPanel, today } from '$lib/views';
+  import { liveSnapshot } from '../log/live.svelte';
+  import { copyLinks } from '../calendar/copy-links.svelte';
+  import { clockLabel, dayHeading, longDate } from '../log/format';
+  import { createPlanActions } from '../plan/actions.svelte';
+  import { liveClock } from '../plan/clock.svelte';
+  import { deadlineText } from '../plan/format';
+  import '../plan/plan.css';
+  import TodoItem from '../plan/TodoItem.svelte';
+  import UndoToast from '../plan/UndoToast.svelte';
+  import { FAMILY_VIEW } from '../shell/controller';
+  import { BACKUP_HREF, SYNC_PANEL_HREF } from '../shell/nav';
+  import { shell } from '../shell/shell.svelte';
+  import { t } from '../t';
+  import { dismissReminder, type ExportState, exportReminderDue, readExportState, setReminderOff } from './export-reminder';
+  import { calendarView } from '../../views/calendar';
+  import { calendarAccess } from '../../app/audience-access';
+  import { dayPlan } from '../../views/today';
+  import DayRuler from './DayRuler.svelte';
+  import { personNames } from '../person-names';
+  import CalendarRowItem from '../calendar/CalendarRowItem.svelte';
+  import { calendarHref } from '../calendar/navigation';
+
+  // Today (spec 15 §1-§2): start a log entry; the to-dos due or overdue; the active projects; the sync state, which in storage mode 1 is "on this
+  // device only" with the last export and what is not yet confirmed (05 §1); and the export reminder. Calm by design: no streaks, no totals, no alarm
+  // colours. Derived when the snapshot or the minute changes, never per keystroke.
+  const live = liveSnapshot();
+  const actions = createPlanActions();
+  const ticking = liveClock();
+  const clock = $derived(ticking.value);
+  const profile = $derived(shell.snap.profile);
+  const viewer = $derived(profile?.person ?? '');
+  // Spec 15 §1: Today has no Family view; the switcher offers the viewer and, for a guardian, each child.
+  const viewing = $derived(shell.snap.viewing === null || shell.snap.viewing === FAMILY_VIEW ? viewer : shell.snap.viewing);
+  const own = $derived(viewing === viewer);
+  const who = $derived(shell.snap.people.find((m) => m.pubkey === viewing));
+  const readOnly = $derived(shell.editsHeld);
+
+  const view = $derived(live.value ? today(live.value, viewing, clock, viewer) : null);
+  const allProjects = $derived(live.value ? projects(live.value, viewing, viewer) : []);
+  const panel = $derived(live.value && profile ? syncPanel(live.value, profile.device, clock.nowSec, null) : null);
+  const dueRows = $derived(view ? [...view.overdue, ...view.dueToday] : []);
+  const calendar = $derived.by(() => {
+    const snap = live.value;
+    const session = shell.snap.session;
+    void copyLinks.version; // drawn again when the copy links arrive: a copy then spends its follow's allowance
+    if (!snap || !session || session.closed) return null;
+    try {
+      return calendarView(snap, viewer, { view: 'day', date: dateIn(clock.nowSec, clock.tz), tz: clock.tz,
+        filters: { types: ['event'] },
+      }, calendarAccess(snap, session.fathom(), session.profile.id));
+    } catch { return null; }
+  });
+
+  const plan = $derived(dayPlan(calendar?.events ?? [], viewing, clock.nowSec));
+  const guardians = $derived(personNames(live.value?.ledger.record.guardians ?? []));
+
+  // The last export and the reminder's state are device settings (05 §4); read once when the screen opens and again after a choice.
+  let saved = $state<ExportState | null>(null);
+  $effect(() => {
+    let alive = true;
+    void shell.snap.session; // read again when the open profile changes
+    if (profile === null) return;
+    saved = null; // another profile has its own reminder
+    // Which followed calendar each copy came from (device-local copy links), so the day's copies spend their follow's walk allowance and not the shared one.
+    void import('../../app/communities').then(({ readCommunities }) => readCommunities(shell, profile.id)).catch(() => undefined);
+    readExportState(shell, profile.id).then(
+      (s) => {
+        if (alive) saved = s;
+      },
+      () => undefined,
+    );
+    return () => {
+      alive = false;
+    };
+  });
+  const reminder = $derived(
+    own && saved !== null && panel !== null && view !== null && profile !== null
+      ? exportReminderDue({ ...saved, nowSec: clock.nowSec, firstEntryAt: view.firstEntryAt, mode: panel.storageMode, role: profile.role })
+      : false,
+  );
+
+  let heading = $state<HTMLHeadingElement>();
+  // The reminder leaves the page when answered: focus goes to the page's h1 rather than to nowhere (WCAG 2.4.3).
+  const moveFocus = (): void => queueMicrotask(() => heading?.focus());
+
+  async function later(): Promise<void> {
+    if (profile === null) return;
+    await dismissReminder(shell, profile.id, clock.nowSec);
+    saved = await readExportState(shell, profile.id);
+    moveFocus();
+  }
+  async function stop(): Promise<void> {
+    if (profile === null) return;
+    await setReminderOff(shell, profile.id, true);
+    saved = await readExportState(shell, profile.id);
+    moveFocus();
+  }
+</script>
+
+<div class="today columns">
+  <header class="day-head">
+    <h1 tabindex="-1" bind:this={heading}>{own || !who ? t('nav.today') : t('today.titleFor', { name: who.name })}</h1>
+    {#if view}
+      <h2 class="date">{dayHeading(view.date)}</h2>
+      {#if calendar && !calendar.issues.length}
+        <DayRuler events={plan.events} written={view.writtenToday} {clock} date={view.date} name={!own ? who?.name : undefined} />
+      {/if}
+    {/if}
+  </header>
+
+  <section class="slip paper" aria-labelledby="slip-h">
+    <h2 id="slip-h">{t('log.name')}</h2>
+    {#if own && !readOnly}
+      <a class="write" href="/log/new">{t('log.write')}</a>
+      <div class="secondary"><a href="/log/new?guided=1">{t('log.guided')}</a><a href="/log/new?voice=1">{t('log.voice')}</a></div>
+    {/if}
+    {#if view?.latestEntry}
+      {@const entry = view.latestEntry}
+      {@const instant = new Date(entry.createdAt * 1000)}
+      {@const when = Number.isFinite(instant.getTime()) ? localParts(entry.createdAt, clock.tz) : null}
+      <a class="latest" href={`/log/${entry.id}?owner=${viewing}`}>
+        {#if when}<time datetime={instant.toISOString()}>{when.date === view.date ? '' : longDate(when.date)} {clockLabel(when.time)}</time>{/if}
+        <span>{entry.line || t('entry.untitled')}</span>
+      </a>
+    {/if}
+    {#if profile?.role === 'child' && guardians}
+      <p>{t('writing.childReaders', { guardians })}</p>
+    {:else if own && live.value && view?.latestEntry}
+      {#await import('../log/WritingReaders.svelte') then readers}
+        <readers.default snap={live.value} owner={viewer} child={false} savedId={view.latestEntry.id} />
+      {/await}
+    {/if}
+    {#if !own && who?.role === 'child' && profile?.role === 'guardian' && view?.latestEntry}
+      <p>{t('family.childWrote', { child: who.name })}</p>
+    {/if}
+    <a href="/log">{t('entry.all')}</a>
+  </section>
+
+  {#if !view || !panel}<p role="status">{t('common.loading')}</p>
+  {:else}
+    <div class="plans">
+      <section aria-labelledby="events-h">
+        <h2 id="events-h">{t('today.stillToCome')}</h2>
+        {#if !calendar}<p role="status">{t('calendar.unavailable')}</p>
+        {:else if calendar.issues.length > 0}<p role="status">{t('calendar.someUnavailable')}</p>{/if}
+        {#each calendar?.cutShort ?? [] as series (`${series.owner}:${series.id}`)}<p role="note">{t('calendar.lastDatesHidden', { title: series.summary })}</p>{/each}
+        {#if plan.stillToCome.length}
+          <ul class="upcoming">{#each plan.stillToCome as row (row.key)}<CalendarRowItem {row} />{/each}</ul>
+        {:else if calendar && !calendar.issues.length}
+          <p>{!plan.events.length && own && profile?.role === 'guardian' ? t('today.emptyOwn') : t('today.emptyPlans')}</p>
+        {/if}
+      </section>
+      {#if plan.soFar.length}
+        <section class="so-far" aria-labelledby="so-far-h">
+          <h2 id="so-far-h">{t('today.soFar')}</h2>
+          <ul>{#each plan.soFar as row (row.key)}<CalendarRowItem {row} />{/each}</ul>
+        </section>
+      {/if}
+      <a href={calendarHref('day', view.date)}>{t('nav.calendar')}</a>
+    </div>
+    <div class="tasks">
+      <section aria-labelledby="due-h">
+        <h2 id="due-h">{t('plan.todos')}</h2>
+        {#if dueRows.length === 0}
+          <p class="empty">{t('today.nothingDue')}</p>
+        {:else}
+          <ul>
+            {#each dueRows as row (row.id)}<TodoItem {row} {actions} {clock} projects={allProjects} {readOnly} />{/each}
+          </ul>
+        {/if}
+        <a href="/plan">{t('today.allTodos')}</a>
+      </section>
+
+      <section aria-labelledby="projects-h">
+        <h2 id="projects-h">{t('plan.projects')}</h2>
+        {#if view.activeProjects.length === 0}
+          <p class="empty">{t('plan.emptyProjects')}</p>
+        {:else}
+          <ul>
+            {#each view.activeProjects as p (p.id)}
+              <li>
+                <a class="card" href={`/plan/project/${p.id}`}>
+                  <span class="title">{p.title}</span>
+                  {#if p.deadline.kind !== 'none'}<span class="meta">{deadlineText(p.deadline)}</span>{/if}
+                </a>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+        <a href="/plan">{t('today.allProjects')}</a>
+      </section>
+
+    </div>
+    <footer>
+      {#if reminder}
+        <aside class="reminder" aria-labelledby="export-h">
+          <h2 id="export-h">{t('today.exportTitle')}</h2>
+          <p>{t(shell.snap.profile?.role === 'adult' ? 'solo.exportBody' : 'today.exportBody')}</p>
+          <div class="plan-actions">
+            <a class="button primary plan-link-button" href={BACKUP_HREF}>{t('backup.exportNow')}</a>
+            <button type="button" onclick={() => void later()}>{t('today.exportLater')}</button>
+            <button type="button" onclick={() => void stop()}>{t('today.exportOff')}</button>
+          </div>
+        </aside>
+      {/if}
+
+      <section class="sync" aria-labelledby="sync-h">
+        <h2 id="sync-h">{t('sync.title')}</h2>
+        <ul>
+          {#if panel.storageMode === 1}<li>{t('today.syncMode1')}</li>{/if}
+          <li>{saved?.lastExportAt != null ? t('backup.lastExport', { date: longDate(dateIn(saved.lastExportAt, clock.tz)) }) : t('backup.never')}</li>
+          <li>{panel.unconfirmed === 0 ? t('today.allConfirmed') : t('today.unconfirmed', { count: panel.unconfirmed })}</li>
+        </ul>
+        <a href={SYNC_PANEL_HREF}>{t('today.syncDetails')}</a>
+      </section>
+      {#if own && profile?.role === 'guardian' && live.value}
+        {#await import('./FamilyPanel.svelte') then family}
+          <family.default record={live.value.ledger.record} events={calendar?.events ?? []} {clock} />
+        {/await}
+      {/if}
+    </footer>
+  {/if}
+  <UndoToast {actions} />
+</div>
+
+<style>
+  .today {
+    display: grid;
+    gap: 1.2rem 2rem;
+    max-width: 75rem;
+    margin-inline: auto;
+    color: var(--table-ink);
+    overflow-wrap: anywhere;
+  }
+  .today > *, section { min-width: 0; }
+  h1 { font-size: 1.1rem; margin: 0; }
+  h2 { font-weight: 750; }
+  .date { font: 800 clamp(2.1rem, 5vw, 3.5rem)/1.05 var(--display); margin: .1em 0 .3em; }
+  .slip { align-self: start; padding: 1rem 1.25rem; box-shadow: 0 .25rem 0 rgb(0 0 0 / .25); }
+  .slip h2 { font-size: 1.75rem; }
+  a { display: inline-flex; align-items: center; min-height: var(--target); color: inherit; }
+  .write { width: 100%; justify-content: center; background: var(--paper-ink); color: var(--paper); font-weight: 700; padding: .65rem; border-radius: var(--cut); }
+  .secondary { display: flex; flex-wrap: wrap; gap: 0 1rem; }
+  .latest { display: grid; border-top: 1px solid var(--paper-edge); padding-block: .5rem; }
+  .latest time, .sync { font-size: .9rem; }
+  .latest span { display: -webkit-box; line-clamp: 2; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  .plans section, .tasks section { border-top: 2px solid var(--table-edge); padding-top: .75rem; margin-bottom: 1rem; }
+  .plans :global(.calendar-row > a), .card {
+    color: inherit; background: transparent; border-bottom: 1px solid var(--table-edge);
+    border-radius: 0; width: 100%; padding: .55rem 0; text-decoration: none;
+  }
+  .plans :global(.when), .plans :global(.until) { color: inherit; }
+  .plans :global(.row-title) { font-weight: 700; }
+  .upcoming :global(li:first-child .row-title) { font: 750 1.8rem/1.1 var(--display); }
+  .card { display: grid; gap: .15em; }
+  .card:hover .title { text-decoration: underline; }
+  .title { font-weight: 700; }
+  .meta { font-size: .9rem; }
+  .so-far :global(.row-title) { font-weight: 500; }
+  .tasks :global(.todo:not(:has(form))) {
+    background: transparent; border: 0; border-bottom: 1px solid var(--table-edge);
+    border-radius: 0; color: inherit; padding-inline: 0;
+  }
+  .tasks :global(.todo .meta), .tasks :global(.todo .notes) { color: inherit; }
+  .tasks :global(.todo .overdue) { background: none; color: inherit; border-color: currentColor; }
+  .tasks :global(.todo:has(form)) { color: var(--text); }
+  footer { border-top: 1px solid var(--table-edge); padding-top: .85rem; }
+  .reminder { color: var(--text); background: var(--surface); border-radius: var(--cut); padding: 1rem; margin-bottom: 1rem; }
+  @media (min-width: 56rem) {
+    @container today-page (min-width: 32rem) {
+      .today {
+        grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+        grid-template-areas: 'head slip' 'plans tasks' 'footer footer';
+        align-items: start;
+      }
+      .day-head { grid-area: head; }
+      .slip { grid-area: slip; }
+      .plans { grid-area: plans; }
+      .tasks { grid-area: tasks; }
+      footer { grid-area: footer; }
+    }
+  }
+</style>

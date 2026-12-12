@@ -1,0 +1,12 @@
+export const REPO_ROOT: string;
+export const PROJECT_RUN_RELAY_HASHES: string[];
+export const INERT_REFERENCES: string[];
+export const SIGNET_APP_ORIGIN: string;
+export const SOURCE_LINK: string;
+export const DOCUMENT_FILES: string[];
+export const SUGGESTED_RELAYS: string[];
+export const SUGGESTED_MEDIA: string[];
+export function namesProjectRunRelay(text: string, hashes?: readonly string[]): boolean;
+export function signerRelayProblems(dir: string, signerRelays: readonly string[], suggestedRelays?: readonly string[], target?: 'web' | 'android' | 'desktop', suggestedMedia?: readonly string[], projectRunRelayHashes?: readonly string[]): string[];
+export function markedSignerRelays(dir: string): string[];
+export function checkSignerRelays(dir: string, signerRelays: readonly string[], target?: 'web' | 'android' | 'desktop'): { ok: boolean; message: string };

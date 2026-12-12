@@ -1,0 +1,114 @@
+[
+  {
+    "id": "openai",
+    "name": "OpenAI",
+    "host": "api.openai.com",
+    "path": "/v1",
+    "minors": "allowed_with_safeguards",
+    "under_13": "needs_zdr"
+  },
+  {
+    "id": "anthropic",
+    "name": "Anthropic",
+    "host": "api.anthropic.com",
+    "path": "/v1",
+    "minors": "allowed_with_safeguards",
+    "under_13": "allowed"
+  },
+  {
+    "id": "google",
+    "name": "Google Gemini",
+    "host": "generativelanguage.googleapis.com",
+    "path": "/v1beta/openai",
+    "minors": "barred",
+    "under_13": "barred"
+  },
+  {
+    "id": "groq",
+    "name": "GroqCloud",
+    "host": "api.groq.com",
+    "path": "/openai/v1",
+    "minors": "barred",
+    "under_13": "barred"
+  },
+  {
+    "id": "mistral",
+    "name": "Mistral",
+    "host": "api.mistral.ai",
+    "path": "/v1",
+    "minors": "conditional",
+    "under_13": "barred"
+  },
+  {
+    "id": "huggingface",
+    "name": "Hugging Face",
+    "host": "router.huggingface.co",
+    "path": "/v1",
+    "minors": "allowed_with_safeguards",
+    "under_13": "barred"
+  },
+  {
+    "id": "openrouter",
+    "name": "OpenRouter",
+    "host": "openrouter.ai",
+    "path": "/api/v1",
+    "minors": "barred",
+    "under_13": "barred"
+  },
+  {
+    "id": "xai",
+    "name": "xAI",
+    "host": "api.x.ai",
+    "path": "/v1",
+    "minors": "barred",
+    "under_13": "barred"
+  },
+  {
+    "id": "deepseek",
+    "name": "DeepSeek",
+    "host": "api.deepseek.com",
+    "path": "/v1",
+    "minors": "barred",
+    "under_13": "barred"
+  },
+  {
+    "id": "deepinfra",
+    "name": "DeepInfra",
+    "host": "api.deepinfra.com",
+    "path": "/v1/openai",
+    "minors": "allowed_with_safeguards",
+    "under_13": "allowed"
+  },
+  {
+    "id": "together",
+    "name": "Together AI",
+    "host": "api.together.xyz",
+    "path": "/v1",
+    "minors": "barred",
+    "under_13": "barred"
+  },
+  {
+    "id": "fireworks",
+    "name": "Fireworks AI",
+    "host": "api.fireworks.ai",
+    "path": "/inference/v1",
+    "minors": "barred",
+    "under_13": "barred"
+  },
+  {
+    "id": "cerebras",
+    "name": "Cerebras",
+    "host": "api.cerebras.ai",
+    "path": "/v1",
+    "minors": "barred",
+    "under_13": "barred"
+  },
+  {
+    "id": "cohere",
+    "name": "Cohere",
+    "host": "api.cohere.ai",
+    "path": "/compatibility/v1",
+    "minors": "barred",
+    "under_13": "barred"
+  }
+]

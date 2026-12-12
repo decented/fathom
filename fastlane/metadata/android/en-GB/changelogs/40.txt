@@ -1,0 +1,1 @@
+Android build prepared for F-Droid: the package is built reproducibly from the source and names the commit it was built from (About shows it). Version 0.2.0.

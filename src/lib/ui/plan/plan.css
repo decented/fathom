@@ -1,0 +1,79 @@
+/*
+ * Shared look of the Plan screens (spec 15 §1; M2 plan Task 17). Theme tokens only. "Overdue" is a quiet label, never an alarm colour (spec 08 §1).
+ */
+.plan-form {
+  display: grid;
+  gap: var(--gap);
+  max-width: 40rem;
+}
+.plan-field {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+.plan-field label,
+.plan-field legend {
+  margin: 0;
+}
+.plan-form input[type='date'],
+.plan-form input[type='time'],
+.plan-form select,
+.plan-form textarea {
+  min-height: var(--target);
+  width: 100%;
+  max-width: 100%;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.plan-form textarea {
+  min-height: 7rem;
+  resize: vertical;
+}
+.plan-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: end;
+}
+.plan-inline > .plan-field {
+  flex: 1 1 10rem;
+}
+.plan-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+.plan-error {
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--danger);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+}
+.plan-note {
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--text);
+}
+.plan-chip {
+  display: inline-block;
+  padding: 0 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 0.875rem;
+  color: var(--text-muted);
+  background: var(--surface);
+}
+.plan-link-button {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}

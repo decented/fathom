@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds only: see fathomDebugNetworkConfig in app/build.gradle. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:networkSecurityConfig="@xml/fathom_debug_network" />
+    <!-- My Signet's debug build, which only a debug build of Fathom can be told to trust (SignerPins, docs/m5-nip55.md). -->
+    <queries>
+        <package android:name="app.mysignet.debug" />
+    </queries>
+</manifest>

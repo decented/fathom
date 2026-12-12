@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Disposable TEST recovery only; no network-security override. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries>
+        <package android:name="app.mysignet.debug" />
+        <package android:name="app.mysignet.fathomfixture" />
+    </queries>
+</manifest>

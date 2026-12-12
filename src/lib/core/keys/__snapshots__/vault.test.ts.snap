@@ -1,0 +1,3 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`tierKey > frozen tier key vector 1`] = `"42ffa431a90dba15b6da639733f7ff33a8fc51ca19e4bf4f4b26f999b69725f4"`;

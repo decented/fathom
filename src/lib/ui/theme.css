@@ -1,0 +1,384 @@
+/*
+ * Theme tokens and base styles (spec 14 §8 accessibility; M2 plan Task 13). Plain CSS, no framework.
+ * Light by default, dark by the system setting. test/theme-contrast.test.ts checks every pair below against WCAG 2.2 AA:
+ * text 4.5:1, borders and the focus ring 3:1 (1.4.11).
+ */
+@font-face {
+  font-family: 'Bricolage Grotesque';
+  src: url('/fonts/BricolageGrotesque-var.woff2') format('woff2');
+  font-weight: 500 800;
+  font-stretch: 75% 100%;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Atkinson Hyperlegible Next';
+  src: url('/fonts/AtkinsonHyperlegibleNext-var.woff2') format('woff2');
+  font-weight: 200 800;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: light dark;
+
+  --frame-pink: #a11d4e;
+  --frame-ink-pink: #ffffff;
+  --frame-edge-pink: #f7f1e7;
+  --frame-deep-pink: #74123a;
+  --frame-teal: #0a6468;
+  --frame-ink-teal: #ffffff;
+  --frame-edge-teal: #f7f1e7;
+  --frame-deep-teal: #07474a;
+  --frame-blue: #1d52c4;
+  --frame-ink-blue: #ffffff;
+  --frame-edge-blue: #f7f1e7;
+  --frame-deep-blue: #143a8f;
+  --frame-purple: #7436ae;
+  --frame-ink-purple: #ffffff;
+  --frame-edge-purple: #f7f1e7;
+  --frame-deep-purple: #52247f;
+  --frame-orange: #b8450a;
+  --frame-ink-orange: #ffffff;
+  --frame-edge-orange: #f7f1e7;
+  --frame-deep-orange: #86320a;
+  --frame-green: #28673e;
+  --frame-ink-green: #ffffff;
+  --frame-edge-green: #f7f1e7;
+  --frame-deep-green: #1c4c2e;
+  --frame-red: #a12f39;
+  --frame-ink-red: #ffffff;
+  --frame-edge-red: #f7f1e7;
+  --frame-deep-red: #73232d;
+  --frame-yellow: #e8bf46;
+  --frame-ink-yellow: #17191d;
+  --frame-edge-yellow: #302813;
+  --frame-deep-yellow: #d7ac37;
+  --paper: #fcfaf4;
+  --paper-ink: #17191d;
+  --paper-edge: #6d7077;
+  --sticker: #ffd644;
+  --sticker-on-yellow: #ffffff;
+  --sticker-ink: #17191d;
+  --display: 'Bricolage Grotesque', 'Arial Narrow', system-ui, sans-serif;
+  --cut: 1.8rem 0.5rem 0.5rem 0.5rem;
+  --bg: #fbfaf7;
+  --surface: #ffffff;
+  --surface-2: #eef1f4;
+  --text: #1b1f23;
+  --text-muted: #4f5963;
+  --border: #76808a;
+  --accent: #0a56a3;
+  --on-accent: #ffffff;
+  --link: #0a56a3;
+  --focus: #0a56a3;
+  --danger: #a8001d;
+  --ok: #1a5c2e;
+  --warn-bg: #fff1c2;
+  --warn-text: #4a3500;
+
+  --person-blue: #1a5fb4;
+  --person-green: #2a7a3b;
+  --person-purple: #7a3fb5;
+  --person-orange: #b04a00;
+  --person-pink: #b0306e;
+  --person-red: #b01e2e;
+  --person-teal: #0b6e73;
+  --person-yellow: #856600;
+
+  --font: 'Atkinson Hyperlegible Next', system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --radius: 0.5rem;
+  --gap: 1rem;
+  --target: 2.75rem; /* comfortable touch target; the floor is 24px (WCAG 2.5.8) */
+  --nav-height: 3.5rem;
+  --ring-room: 8px;
+  --side-width: 15rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --frame-pink: #3a0a1e;
+    --frame-ink-pink: #ffffff;
+    --frame-edge-pink: #f7f1e7;
+    --frame-deep-pink: #3a0a1e;
+    --frame-teal: #06302f;
+    --frame-ink-teal: #ffffff;
+    --frame-edge-teal: #f7f1e7;
+    --frame-deep-teal: #06302f;
+    --frame-blue: #0c2157;
+    --frame-ink-blue: #ffffff;
+    --frame-edge-blue: #f7f1e7;
+    --frame-deep-blue: #0c2157;
+    --frame-purple: #2b1247;
+    --frame-ink-purple: #ffffff;
+    --frame-edge-purple: #f7f1e7;
+    --frame-deep-purple: #2b1247;
+    --frame-orange: #43200f;
+    --frame-ink-orange: #ffffff;
+    --frame-edge-orange: #f7f1e7;
+    --frame-deep-orange: #43200f;
+    --frame-green: #102e20;
+    --frame-ink-green: #ffffff;
+    --frame-edge-green: #f7f1e7;
+    --frame-deep-green: #102e20;
+    --frame-red: #410e1b;
+    --frame-ink-red: #ffffff;
+    --frame-edge-red: #f7f1e7;
+    --frame-deep-red: #410e1b;
+    --frame-yellow: #b49b4f;
+    --frame-ink-yellow: #17191d;
+    --frame-edge-yellow: #302813;
+    --frame-deep-yellow: #d7ac37;
+    --paper: #23272e;
+    --paper-ink: #f3efe6;
+    --paper-edge: #afb3ba;
+    --bg: #14171a;
+    --surface: #1c2024;
+    --surface-2: #252a2f;
+    --text: #e8ebee;
+    --text-muted: #aab3bc;
+    --border: #7d8892;
+    --accent: #8cbcf2;
+    --on-accent: #0a1a2b;
+    --link: #8cbcf2;
+    --focus: #8cbcf2;
+    --danger: #ff8a98;
+    --ok: #8fd9a0;
+    --warn-bg: #3a2e08;
+    --warn-text: #ffe08a;
+
+    --person-blue: #6ea6ee;
+    --person-green: #5cc474;
+    --person-purple: #b88af0;
+    --person-orange: #f09a50;
+    --person-pink: #ee7fb2;
+    --person-red: #f2808c;
+    --person-teal: #4fc3c9;
+    --person-yellow: #e6c04a;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 1rem/1.5 var(--font);
+}
+
+h1,
+h2,
+h3 {
+  font-family: var(--display);
+  font-stretch: 82%;
+  line-height: 1.25;
+  margin: 0 0 0.5em;
+}
+
+h1 {
+  font-size: 1.5rem;
+}
+
+a {
+  color: var(--link);
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+/* Visible focus on everything that takes it (WCAG 2.4.7, 2.4.11); outlines survive forced-colours mode. */
+:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+/* The picker button inside a date or time field takes the keyboard focus on its own; it gets the same ring as everything else. */
+input::-webkit-calendar-picker-indicator:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
+button,
+.button {
+  min-height: var(--target);
+  min-width: var(--target);
+  padding: 0.5rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  cursor: pointer;
+}
+
+button.primary,
+.button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+/* A button held while its press is out says so with aria-disabled (it keeps focus); it looks the same as a disabled one (review R8-10). */
+button:disabled,
+button[aria-disabled='true'] {
+  opacity: 0.6;
+  cursor: default;
+}
+
+input[type='text'],
+input[type='password'],
+input[type='search'] {
+  min-height: var(--target);
+  width: 100%;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+/* A select takes the surface and text colours of the theme, so it reads in dark as well as light (axe color-contrast). */
+select {
+  min-height: var(--target);
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+}
+
+label {
+  display: block;
+  margin-bottom: 0.25rem;
+  font-weight: 600;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* A person's colour, as a dot beside their name (the name carries the meaning; the dot is decoration). */
+[data-colour='blue'] {
+  --person: var(--person-blue);
+  --table: var(--frame-blue);
+  --table-ink: var(--frame-ink-blue);
+  --table-edge: var(--frame-edge-blue);
+  --table-deep: var(--frame-deep-blue);
+}
+[data-colour='green'] {
+  --person: var(--person-green);
+  --table: var(--frame-green);
+  --table-ink: var(--frame-ink-green);
+  --table-edge: var(--frame-edge-green);
+  --table-deep: var(--frame-deep-green);
+}
+[data-colour='purple'] {
+  --person: var(--person-purple);
+  --table: var(--frame-purple);
+  --table-ink: var(--frame-ink-purple);
+  --table-edge: var(--frame-edge-purple);
+  --table-deep: var(--frame-deep-purple);
+}
+[data-colour='orange'] {
+  --person: var(--person-orange);
+  --table: var(--frame-orange);
+  --table-ink: var(--frame-ink-orange);
+  --table-edge: var(--frame-edge-orange);
+  --table-deep: var(--frame-deep-orange);
+}
+[data-colour='pink'] {
+  --person: var(--person-pink);
+  --table: var(--frame-pink);
+  --table-ink: var(--frame-ink-pink);
+  --table-edge: var(--frame-edge-pink);
+  --table-deep: var(--frame-deep-pink);
+}
+[data-colour='red'] {
+  --person: var(--person-red);
+  --table: var(--frame-red);
+  --table-ink: var(--frame-ink-red);
+  --table-edge: var(--frame-edge-red);
+  --table-deep: var(--frame-deep-red);
+}
+[data-colour='teal'] {
+  --person: var(--person-teal);
+  --table: var(--frame-teal);
+  --table-ink: var(--frame-ink-teal);
+  --table-edge: var(--frame-edge-teal);
+  --table-deep: var(--frame-deep-teal);
+}
+[data-colour='yellow'] {
+  --person: var(--person-yellow);
+  --table: var(--frame-yellow);
+  --table-ink: var(--frame-ink-yellow);
+  --table-edge: var(--frame-edge-yellow);
+  --table-deep: var(--frame-deep-yellow);
+}
+
+.paper {
+  color: var(--paper-ink);
+  background-color: var(--paper);
+  background-image: repeating-linear-gradient(112deg, transparent 0 3px, rgb(120 114 99 / 0.035) 3px 4px);
+  border: 1px solid var(--paper-edge);
+  border-radius: var(--cut);
+}
+
+.frame[data-colour='yellow'] { --sticker: var(--sticker-on-yellow); }
+
+/* List and detail side by side on wide screens (spec 15 §1): a screen puts the list and the detail in this container. */
+.split {
+  display: block;
+}
+
+@media (min-width: 56rem) {
+  .split {
+    display: grid;
+    grid-template-columns: minmax(18rem, 24rem) minmax(0, 1fr);
+    gap: var(--gap);
+    align-items: start;
+  }
+}
+
+/* The signed-in frame's masthead (and, on a phone, its bottom bar) stay in view over the scrolling page; a control in the page that the keyboard reaches is scrolled clear of them
+   (WCAG 2.4.11), the whole focus ring clear, not just the control's box: the margin is the bar's measured height (AppFrame writes it into these two properties) plus the room the
+   ring takes outside the box (--ring-room: the 7px shadow the frame draws, and a pixel). The margin is on the controls of the page, not a scroll padding on the whole document,
+   so the bars' own links are not treated as being out of view. A very tall bar (enlarged text) is allowed for up to 45% of the window each. */
+main :is(a, button, input, select, textarea, summary, [tabindex]) {
+  scroll-margin-top: min(var(--bar-top, 0px) + var(--ring-room), 45vh);
+}
+@media (max-width: 55.999rem) {
+  main :is(a, button, input, select, textarea, summary, [tabindex]) {
+    scroll-margin-bottom: min(var(--bar-bottom, 0px) + var(--ring-room), 45vh);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+}
+
+.change-sticker {
+  display: inline-block;
+  color: var(--sticker-ink);
+  background: var(--sticker);
+  padding: .18em .55em;
+  border: 1px solid var(--sticker-ink);
+  border-radius: .25rem .08rem .08rem .08rem;
+  font-weight: 700;
+}

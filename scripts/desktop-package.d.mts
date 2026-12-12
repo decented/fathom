@@ -1,0 +1,11 @@
+export const COPYRIGHT_SOURCE: string;
+export const COPYRIGHT_CONFIG_SOURCE: string;
+export const COPYRIGHT_INSTALLED: string;
+export const PACKAGE_CATEGORY: string;
+export const FIRST_IDENTIFIER: string;
+export function legacyIdentifiers(tauriDir: string): string[];
+export function copyrightText(noticesText: string): string;
+export function writeCopyright(dir: string, root?: string): string;
+export function configuredVersion(configured: string, configDir: string): string;
+export function desktopPackageProblems(dir: string, root?: string): string[];
+export function macosStoreMigrated(tauriDir: string): boolean;

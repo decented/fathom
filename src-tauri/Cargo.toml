@@ -1,0 +1,78 @@
+[package]
+name = "fathom-desktop"
+version = "0.2.0"
+description = "Fathom desktop app: a family organiser and journal"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+serde_json = "1"
+
+[dependencies]
+# tray-icon: the opt-in "Remind me when Fathom is closed" shows a tray icon (src/background.rs); libappindicator is loaded at run time, so no -dev package is needed to build.
+tauri = { version = "2", features = ["tray-icon"] }
+# Opens https links in the system browser from Rust (main.rs); no capability lets the page call it.
+tauri-plugin-opener = "2"
+percent-encoding = "2"
+# The native file dialogs, called from Rust only (src/main.rs): no capability lets the page call the plugin, so the page never sees or names a path it was not given.
+tauri-plugin-dialog = "2"
+# One running app per user (src/main.rs): a second start brings the window forward.
+tauri-plugin-single-instance = "2"
+base64 = "0.22"
+sha2 = "0.10"
+tiny_http = { version = "0.12", optional = true }
+getrandom = "0.3"
+# The key-wrapping vault (src/vault.rs): AES-256-GCM over the sealed image, the wrap key held by the OS keychain through keyring-core and one platform store each.
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+# Not used directly: turns on the zeroing of the AES key schedule inside aes-gcm (its own `zeroize` feature covers only the GHASH key).
+aes = { version = "0.8", features = ["zeroize"] }
+zeroize = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+keyring-core = "1"
+# The same version tauri uses (one in the lock); only for the platform data folders the first-run migration reads (src/migrate.rs), which are the ones Tauri's app_data_dir and app_local_data_dir build from.
+dirs = "7"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The same version tauri uses; only to reach WebKitGTK settings (media capture is off in WebKitGTK until asked for).
+webkit2gtk = { version = "2", features = ["v2_40"] }
+# The same version, and the same v2_34 feature webkit2gtk's v2_40 already turns on; only for webkit_user_media_permission_is_for_display_device, which the safe binding does not wrap (src/media_permission.rs).
+webkit2gtk-sys = { version = "2", features = ["v2_34"] }
+# The same version tauri uses; only for the camera and microphone dialog (src/media_permission.rs) and the message box of the identifier migration (src/migrate.rs).
+gtk = "0.18"
+# The Secret Service over zbus (pure Rust D-Bus: no libsecret), its own async-io runtime so it never nests in Tauri's tokio runtime.
+zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"] }
+# The same crate the store uses; only to ask whether a default collection exists (keychain.rs `default_collection`).
+secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
+# The same crate (one version in the lock); only for the desktop notifications over org.freedesktop.Notifications (src/reminders/notify.rs), called from Rust only.
+zbus = "5"
+# The same version libappindicator-sys uses (one version in the lock); only to ask whether the appindicator library loads before the tray crate, which panics if it does not (src/background.rs).
+libloading = "0.7"
+
+[target.'cfg(unix)'.dependencies]
+# Already in the lock (one version); the web processes the previous image of this process left (src/handover.rs: waitpid and kill) and the free disk space before a copy (src/migrate.rs: statvfs).
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+# The message box that says the identifier migration could not finish (src/migrate.rs), shown before the app exists, so the dialog plugin cannot be used. On Linux it is the gtk message dialog (gtk is above). The same version the dialog plugin builds (one in the lock).
+rfd = { version = "0.17", default-features = false }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = { version = "1", default-features = false }
+# The same version rfd uses (0.61.2 in the lock); only GetDiskFreeSpaceExW for the free-space check before a copy (src/migrate.rs).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+# The same version the dialog plugin builds; only for the message box of src/migrate.rs.
+rfd = { version = "0.17", default-features = false, features = ["common-controls-v6"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+
+[dev-dependencies]
+serde_json = "1"
+
+[features]
+# Development tooling, never in a release (main.rs refuses a release build with it): a loopback control socket lets a script file be run in the page and its results posted back (src/probe.rs).
+probe = ["dep:tiny_http"]

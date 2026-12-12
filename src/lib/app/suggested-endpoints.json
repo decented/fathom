@@ -1,0 +1,11 @@
+{
+  "relays": [
+    "wss://relay.primal.net",
+    "wss://relay.ditto.pub",
+    "wss://relay.illuminodes.com"
+  ],
+  "media": [
+    "https://blossom.ditto.pub",
+    "https://blossom.yakihonne.com"
+  ]
+}

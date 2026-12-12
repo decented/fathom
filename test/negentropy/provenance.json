@@ -1,0 +1,340 @@
+{
+  "revision": "b3687652922785c6f3b6c00684f51c6977965784",
+  "source": "https://github.com/hoytech/negentropy",
+  "license": "MIT; see REFERENCE-LICENSE.txt",
+  "files": {
+    "cpp/negentropy.h": "8515f87b6c662d70fe55ada8f10b3883293020747d487d830948d64cb7c0b1a2",
+    "cpp/negentropy/encoding.h": "9c1f12b7831fb5aed466dbaa2560d36b91d7afdd988ac126409050c313a0cf3a",
+    "cpp/negentropy/types.h": "6d15fd876a173c6fa7d3f0dd9bb67738f60250e9cd3ac043b40053a21b277874",
+    "cpp/negentropy/storage/base.h": "6a57bde748287bb912fb130562351b6fd5f6a32d7cf13ead9a56fa9bbc9f3817",
+    "cpp/negentropy/storage/Vector.h": "705b5c8aeb5fb82b9a419aee7962a1e21160fec7c713a23ff32571b638339059"
+  },
+  "transcriptSha256": "ddd5b7f8a9ef5d8943f25b6392c781d21742764fc1b76a69ce7f0c83c50d3509",
+  "packedSha256": "a7bf86e5202f8831f5c3f0d76455ddbc2f17bc9053f52f0133dd0ef773f8194c",
+  "cases": [
+    {
+      "name": "empty",
+      "turns": 1,
+      "progress": {
+        "turns": 1,
+        "bytes": 10,
+        "work": 1,
+        "idOccurrences": 0,
+        "have": 0,
+        "need": 0
+      }
+    },
+    {
+      "name": "empty-client",
+      "turns": 1,
+      "progress": {
+        "turns": 1,
+        "bytes": 42,
+        "work": 2,
+        "idOccurrences": 1,
+        "have": 0,
+        "need": 1
+      }
+    },
+    {
+      "name": "empty-server",
+      "turns": 1,
+      "progress": {
+        "turns": 1,
+        "bytes": 42,
+        "work": 4,
+        "idOccurrences": 1,
+        "have": 1,
+        "need": 0
+      }
+    },
+    {
+      "name": "single-disjoint",
+      "turns": 1,
+      "progress": {
+        "turns": 1,
+        "bytes": 74,
+        "work": 5,
+        "idOccurrences": 2,
+        "have": 1,
+        "need": 1
+      }
+    },
+    {
+      "name": "timestamp-127",
+      "turns": 2,
+      "progress": {
+        "turns": 2,
+        "bytes": 4073,
+        "work": 795,
+        "idOccurrences": 34,
+        "have": 32,
+        "need": 32
+      }
+    },
+    {
+      "name": "timestamp-128",
+      "turns": 2,
+      "progress": {
+        "turns": 2,
+        "bytes": 4073,
+        "work": 795,
+        "idOccurrences": 34,
+        "have": 32,
+        "need": 32
+      }
+    },
+    {
+      "name": "timestamp-2147483647",
+      "turns": 2,
+      "progress": {
+        "turns": 2,
+        "bytes": 4085,
+        "work": 795,
+        "idOccurrences": 34,
+        "have": 32,
+        "need": 32
+      }
+    },
+    {
+      "name": "timestamp-2147483648",
+      "turns": 2,
+      "progress": {
+        "turns": 2,
+        "bytes": 4085,
+        "work": 795,
+        "idOccurrences": 34,
+        "have": 32,
+        "need": 32
+      }
+    },
+    {
+      "name": "timestamp-4294967295",
+      "turns": 2,
+      "progress": {
+        "turns": 2,
+        "bytes": 4085,
+        "work": 795,
+        "idOccurrences": 34,
+        "have": 32,
+        "need": 32
+      }
+    },
+    {
+      "name": "timestamp-4294967296",
+      "turns": 2,
+      "progress": {
+        "turns": 2,
+        "bytes": 4085,
+        "work": 795,
+        "idOccurrences": 34,
+        "have": 32,
+        "need": 32
+      }
+    },
+    {
+      "name": "timestamp-9007199254740991",
+      "turns": 2,
+      "progress": {
+        "turns": 2,
+        "bytes": 4097,
+        "work": 795,
+        "idOccurrences": 34,
+        "have": 32,
+        "need": 32
+      }
+    },
+    {
+      "name": "identical-ties",
+      "turns": 1,
+      "progress": {
+        "turns": 1,
+        "bytes": 786,
+        "work": 1006,
+        "idOccurrences": 0,
+        "have": 0,
+        "need": 0
+      }
+    },
+    {
+      "name": "prefix-disjoint",
+      "turns": 3,
+      "progress": {
+        "turns": 3,
+        "bytes": 11919,
+        "work": 3147,
+        "idOccurrences": 256,
+        "have": 256,
+        "need": 256
+      }
+    },
+    {
+      "name": "spread-overlap",
+      "turns": 6,
+      "progress": {
+        "turns": 6,
+        "bytes": 19478,
+        "work": 3414,
+        "idOccurrences": 568,
+        "have": 512,
+        "need": 512
+      }
+    },
+    {
+      "name": "fragment-empty-client",
+      "turns": 34,
+      "progress": {
+        "turns": 34,
+        "bytes": 135405,
+        "work": 4196,
+        "idOccurrences": 4096,
+        "have": 0,
+        "need": 4096
+      }
+    },
+    {
+      "name": "4096-ties-overlap",
+      "turns": 19,
+      "progress": {
+        "turns": 19,
+        "bytes": 72954,
+        "work": 14090,
+        "idOccurrences": 2050,
+        "have": 2048,
+        "need": 2048
+      }
+    },
+    {
+      "name": "16384-ties-identical",
+      "turns": 1,
+      "progress": {
+        "turns": 1,
+        "bytes": 771,
+        "work": 33247,
+        "idOccurrences": 0,
+        "have": 0,
+        "need": 0
+      }
+    },
+    {
+      "name": "16384-ties-disjoint",
+      "turns": 32,
+      "progress": {
+        "turns": 32,
+        "bytes": 897348,
+        "work": 760378,
+        "idOccurrences": 20964,
+        "have": 16384,
+        "need": 16384
+      }
+    },
+    {
+      "name": "bounded-fragmented-16384",
+      "turns": 64,
+      "progress": {
+        "turns": 64,
+        "bytes": 258170,
+        "work": 7999,
+        "idOccurrences": 7808,
+        "have": 0,
+        "need": 7686
+      }
+    },
+    {
+      "name": "hashed-overlap-0",
+      "turns": 2,
+      "progress": {
+        "turns": 2,
+        "bytes": 5959,
+        "work": 2143,
+        "idOccurrences": 160,
+        "have": 133,
+        "need": 93
+      }
+    },
+    {
+      "name": "hashed-overlap-1",
+      "turns": 2,
+      "progress": {
+        "turns": 2,
+        "bytes": 7259,
+        "work": 2559,
+        "idOccurrences": 201,
+        "have": 157,
+        "need": 127
+      }
+    },
+    {
+      "name": "hashed-overlap-2",
+      "turns": 3,
+      "progress": {
+        "turns": 3,
+        "bytes": 9169,
+        "work": 3023,
+        "idOccurrences": 260,
+        "have": 180,
+        "need": 160
+      }
+    },
+    {
+      "name": "hashed-overlap-3",
+      "turns": 3,
+      "progress": {
+        "turns": 3,
+        "bytes": 10280,
+        "work": 3669,
+        "idOccurrences": 283,
+        "have": 204,
+        "need": 194
+      }
+    },
+    {
+      "name": "hashed-overlap-4",
+      "turns": 3,
+      "progress": {
+        "turns": 3,
+        "bytes": 11585,
+        "work": 4143,
+        "idOccurrences": 324,
+        "have": 227,
+        "need": 227
+      }
+    },
+    {
+      "name": "hashed-overlap-5",
+      "turns": 4,
+      "progress": {
+        "turns": 4,
+        "bytes": 14491,
+        "work": 5295,
+        "idOccurrences": 387,
+        "have": 251,
+        "need": 261
+      }
+    },
+    {
+      "name": "hashed-overlap-6",
+      "turns": 4,
+      "progress": {
+        "turns": 4,
+        "bytes": 15928,
+        "work": 5702,
+        "idOccurrences": 431,
+        "have": 274,
+        "need": 294
+      }
+    },
+    {
+      "name": "hashed-overlap-7",
+      "turns": 5,
+      "progress": {
+        "turns": 5,
+        "bytes": 16160,
+        "work": 5989,
+        "idOccurrences": 453,
+        "have": 298,
+        "need": 328
+      }
+    }
+  ]
+}

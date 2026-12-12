@@ -1,0 +1,103 @@
+<script lang="ts">
+  import { cryptoRng, systemClock } from '../../core';
+  import { exportFileName } from '../../platform/browser/files';
+  import { beginDeviceExport, type DeviceExport, type SavedFile } from '../device-files';
+  import { dateIn } from '../../views';
+  import { deviceClock } from '../plan/browser';
+  import { shell } from '../shell/shell.svelte';
+  import type { MessageId } from '../t';
+  import { t } from '../t';
+  import { APP_VERSION } from '../settings/about';
+  import { exportProblem, keepsFileWhole, sizeParts } from './outcomes';
+
+  // Export now (spec 05 §9, 15 §5; plan Task 20). The file is written a chunk at a time from the open profile, read back and checked before anyone is told it is saved, then saved
+  // as `fathom-<date>.fathom` (a browser's download, or the save the app's dialog chose), and the time is noted for the reminder. The export code is loaded when the button is pressed, not with the page.
+  // Above 500 MB (a guess from what the browser says this site stores, and then from the file itself) the person is warned where the file is kept whole until it is saved.
+  let { onsaved }: { onsaved?: () => void } = $props();
+
+  const WARN_BYTES = 500 * 1024 * 1024;
+
+  type View = { kind: 'idle' } | { kind: 'busy' } | { kind: 'warn'; bytes: number } | { kind: 'saved'; name: string | null; bytes: number; large: boolean; damaged: number } | { kind: 'problem'; why: MessageId };
+  let view = $state.raw<View>({ kind: 'idle' });
+
+  const size = (bytes: number): string => {
+    const p = sizeParts(bytes);
+    return t(p.id, { n: p.n });
+  };
+
+  async function exportNow(confirmed: boolean): Promise<void> {
+    const session = shell.snap.session;
+    const profile = shell.snap.profile;
+    if (view.kind === 'busy' || !session || !profile) return;
+    // Spec 01 §4 "Resuming, in detail": a restored profile is not bound to the person until its recovery has finished, so a file made now would name an unbound device.
+    if (shell.finishingRestore) {
+      view = { kind: 'problem', why: 'backup.problem.finishing' };
+      return;
+    }
+    view = { kind: 'busy' };
+    try {
+      const backup = await import('../../app/backup');
+      if (!confirmed && keepsFileWhole(import.meta.env.VITE_FATHOM_TARGET)) {
+        // What the browser says the whole site stores is only an upper bound (it counts every profile on this device and the exchange), so it decides nothing alone: this profile's own
+        // contents are measured when the bound is over the limit, and the warning is about those.
+        const used = (await window.navigator.storage?.estimate?.())?.usage ?? 0;
+        if (used > WARN_BYTES) {
+          const own = await session.withHost((host) => backup.measureContents(host.store));
+          if (own > WARN_BYTES) {
+            view = { kind: 'warn', bytes: own };
+            return;
+          }
+        }
+      }
+      let file: DeviceExport | null = null;
+      const fileName = exportFileName(dateIn(deviceClock().nowSec, deviceClock().tz));
+      let saved: SavedFile | null = null;
+      let made: Awaited<ReturnType<typeof backup.makeExportTo>>;
+      try {
+        made = await session.withHost((host) => backup.makeExportTo(host, { clock: systemClock, rng: cryptoRng, app: `fathom ${APP_VERSION}` }, async () => (file = await beginDeviceExport(window, fileName))));
+        if (!made.ok) {
+          view = made.reason === 'cancelled' ? { kind: 'idle' } : { kind: 'problem', why: exportProblem(made.reason) };
+          return;
+        }
+        saved = await (file as DeviceExport | null)!.finish();
+        if (saved === null) { view = { kind: 'idle' }; return; }
+      } finally {
+        if (saved === null) await (file as DeviceExport | null)?.abort().catch(() => undefined);
+      }
+      await backup.noteExported(shell.db!, systemClock, profile.id);
+      view = { kind: 'saved', name: saved.name, bytes: made.bytes, large: made.large, damaged: made.written.damaged };
+      onsaved?.();
+    } catch (e) {
+      console.error(e);
+      view = { kind: 'problem', why: 'backup.problem.failed' };
+    }
+  }
+</script>
+
+<p>{t(shell.snap.profile?.role === 'adult' ? 'solo.backupHelp' : 'backup.exportHelp')}</p>
+{#if view.kind === 'warn'}
+  <p class="warn" role="alert">{t('backup.largeWarn', { size: size(view.bytes) })}</p>
+{/if}
+<div class="actions">
+  <button type="button" class="primary" aria-disabled={view.kind === 'busy'} onclick={() => void exportNow(view.kind === 'warn')}>
+    {view.kind === 'warn' ? t('backup.exportAnyway') : t('backup.exportNow')}
+  </button>
+</div>
+<p role="status" class="ok">
+  {#if view.kind === 'busy'}
+    {t('backup.exporting')}
+  {:else if view.kind === 'saved'}
+    {#if view.name !== null}
+      {t('backup.saved', { name: view.name, size: size(view.bytes) })}
+    {:else}
+      {t('backup.savedWithoutName', { size: size(view.bytes) })}
+    {/if}
+    {#if view.large}<span class="warn">{t('backup.savedLarge')}</span>{/if}
+  {/if}
+</p>
+{#if view.kind === 'saved' && view.damaged > 0}
+  <p class="problem" role="alert">{t('backup.savedDamaged', { count: view.damaged })}</p>
+{/if}
+{#if view.kind === 'problem'}
+  <p class="problem" role="alert">{t(view.why)}</p>
+{/if}
