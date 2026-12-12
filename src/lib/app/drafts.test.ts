@@ -612,3 +612,39 @@ it('overlapping successful edits put each photo once and remove old media after 
   expect(s.errors).toHaveLength(0);
   expect((await s.make().read(id))?.lost).toBe(0);
 });
+
+it('pauses between attachment, text and cleanup writes when this tab stops being the writer', async () => {
+  const s = await setup(), d = s.make(), id = idOf(61);
+  await d.open();
+  const photo = (n: number) => {
+    const bytes = new Uint8Array([n]);
+    return blobMedia(toHex(sha256(bytes)), bytes);
+  };
+  const old = photo(1), fresh = photo(2);
+  let draft = body('original', { media: [old] });
+  d.track(id, () => draft);
+  await d.flush(id);
+
+  const put = s.store.putDraft.bind(s.store);
+  const writes: string[] = [];
+  s.store.putDraft = async (row) => {
+    writes.push(row.id);
+    await put(row);
+    s.setWritable(false);
+  };
+  draft = body('new text', { media: [fresh] });
+  await d.flush(id);
+  expect(writes).toEqual([`${id}.${fresh.ref.sha256}`]);
+  expect(await d.read(id)).toMatchObject({ body: { fields: { text: 'original' } }, lost: 0 });
+
+  s.setWritable(true);
+  await d.flush(id);
+  expect(writes).toEqual([`${id}.${fresh.ref.sha256}`, id]);
+  expect((await s.store.drafts()).map((row) => row.id)).toContain(`${id}.${old.ref.sha256}`);
+  s.setWritable(true);
+  await d.flush(id);
+  expect((await s.store.drafts()).map((row) => row.id).sort()).toEqual([id, `${id}.${fresh.ref.sha256}`]);
+  expect(await d.read(id)).toMatchObject({ body: { fields: { text: 'new text' } }, lost: 0 });
+  expect(writes).toHaveLength(2);
+  expect(s.errors).toEqual([]);
+});

@@ -287,6 +287,8 @@ export function createDrafts(deps: DraftsDeps): Drafts {
       }
       for (const [rowId, change] of steps) {
         if (change.done) continue;
+        // The last storage request may have outlived this tab's writer permission.
+        if (!deps.writable()) return;
         if (change.row) await store.putDraft(change.row);
         else await store.deleteDraft(rowId);
         change.done = true;
