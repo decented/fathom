@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { PNG } from 'pngjs';
 import jsQR from 'jsqr';
 import { policyProblems } from '../../scripts/csp.mjs';
+import { cameraPolicy, restrictToFixture } from '../camera/policy.mjs';
 import { drainAutomaticHello } from './automatic-hello.mjs';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const temporary = await mkdtemp(join(tmpdir(), 'fathom-camera-root-browser-')), outDir = join(temporary, 'build');
@@ -23,7 +24,7 @@ const waitFor = (page, predicate, arg, options = { timeout: 30000 }) => expect.p
 const version = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version;
 let server, browser; const reports = [];
 try {
-  await build({ configFile: false, root, plugins: [fathomMessageRegistry(), svelte()], logLevel: 'warn', worker: { format: 'iife' },
+  await build({ configFile: false, root, publicDir: 'static', plugins: [cameraPolicy(), fathomMessageRegistry(), svelte()], logLevel: 'warn', worker: { format: 'iife' },
     resolve: { alias: { '$lib': join(root, 'src/lib'), '$app/navigation': join(root, 'test/camera-root/navigation.ts'), '$app/state': join(root, 'test/camera-root/page.svelte.ts') } },
     define: { 'import.meta.env.VITE_FATHOM_TARGET': JSON.stringify('web'), 'import.meta.env.VITE_FATHOM_TEST_SIGNER': '""', __APP_VERSION__: JSON.stringify(version), __SYNC_BUILD__: JSON.stringify('root-browser-fixture') },
     build: { outDir, emptyOutDir: true, rollupOptions: { input: join(root, 'test/camera-root/index.html') } } });
@@ -37,7 +38,7 @@ try {
     for (const [label, page] of [['source', source], ['target', target]]) {
       page.on('pageerror', error => errors.push(label + ': ' + (error.stack ?? String(error))));
       page.on('console', message => { if (message.type() === 'error') errors.push(label + ': ' + message.text()); });
-      page.on('request', request => { if (!request.url().startsWith(origin + '/')) externalRequests.push(request.url()); });
+      await restrictToFixture(page, origin, externalRequests);
     }
     const state = page => page.evaluate(() => window.rootWitness.state());
     const back = async page => { await page.getByRole('button', { name: 'Back', exact: true }).click(); await waitFor(page, async () => { const state = await window.rootWitness.state(); return state.mode === 'ordinary' && !state.owner; }, {}, { timeout: 30000 }); };

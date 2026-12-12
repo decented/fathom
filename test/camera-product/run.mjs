@@ -10,6 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { policyProblems } from '../../scripts/csp.mjs';
+import { cameraPolicy, restrictToFixture } from '../camera/policy.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const temporary = await mkdtemp(join(tmpdir(), 'fathom-camera-product-browser-'));
@@ -18,7 +19,7 @@ const evidence = process.env['FATHOM_CAMERA_EVIDENCE'] ?? join(tmpdir(), 'fathom
 const reports = [];
 let server, browser;
 try {
-  await build({ configFile: false, root, plugins: [fathomMessageRegistry(), svelte()], logLevel: 'warn', build: {
+  await build({ configFile: false, root, publicDir: 'static', plugins: [cameraPolicy(), fathomMessageRegistry(), svelte()], logLevel: 'warn', build: {
     outDir, emptyOutDir: true, rollupOptions: { input: join(root, 'test/camera-product/index.html') },
   } });
   assert.deepEqual(policyProblems(await readFile(join(outDir, 'test/camera-product/index.html'), 'utf8')), []);
@@ -31,7 +32,7 @@ try {
     const context = await browser.newContext();
     const page = await context.newPage(), errors = [], externalRequests = [];
     page.on('pageerror', error => errors.push(String(error)));
-    page.on('request', request => { if (!request.url().startsWith(origin + '/')) externalRequests.push(request.url()); });
+    await restrictToFixture(page, origin, externalRequests);
     try {
       await page.goto(`${origin}/test/camera-product/index.html?mode=${mode}`);
       await page.waitForFunction(() => window.cameraWitness?.phase === 'ready', {}, { timeout: 15000 });

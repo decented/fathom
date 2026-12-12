@@ -1,7 +1,5 @@
-// The content security policy (spec 14 §2, M2 final review F5), and the check that a build carries it.
-//   node scripts/csp.mjs     fails if build/200.html and build/index.html do not carry the policy (no unsafe-eval, no unsafe-inline for scripts, connections only to this
-//                            origin and the build's signer relays: src/lib/app/signer-relays.json, or the list VITE_FATHOM_SIGNER_RELAYS gives a private build)
-// Fathom talks to one place besides its own origin: the signer relays, resolved by scripts/signer-relays.mjs, the resolver that also pins the list in the code, so the list is never written twice. This is a static SPA, so
+// The content security policy (spec 14 §2). Check both fallback pages, including the signer relays of this build
+// and the fixed origins for optional timestamps and proof checks. The build and the checker use the same lists.
 // Kit writes the policy as a `<meta http-equiv>` tag in the fallback page (svelte.config.js `kit.csp`), with a hash for its one inline script. Styles: the stylesheet files are
 // 'self'; inline `style` attributes (Svelte's `style:` directive and the shell's own `display: contents`) are the one thing allowed inline.
 import { existsSync, readFileSync } from 'node:fs';
@@ -100,7 +98,7 @@ export function checkCsp(dir) {
     if (!existsSync(file)) return { ok: false, message: `csp check: ${file} does not exist (run npm run build first)` };
     for (const p of policyProblems(readFileSync(file, 'utf8'))) problems.push(`${page}: ${p}`);
   }
-  return problems.length === 0 ? { ok: true, message: `csp check: 200.html and index.html carry the policy (connections: this origin and ${SIGNER_RELAYS.join(', ')})` } : { ok: false, message: `csp check: ${problems.join('; ')}` };
+  return problems.length === 0 ? { ok: true, message: `csp check: 200.html and index.html carry the policy (permitted connections: this origin, ${[...SIGNER_RELAYS, ...PROOF_ORIGINS].join(', ')})` } : { ok: false, message: `csp check: ${problems.join('; ')}` };
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
