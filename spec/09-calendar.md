@@ -107,7 +107,7 @@ Field names follow iCalendar so ICS export loses nothing.
 - Times use `TZID` with the stored IANA zone; all-day events use `VALUE=DATE`.
 - A control character in event or deadline text is written as a space (decided 2026-11-10, review round; as built after an independent review in November 2026); a tab is kept and a line break is escaped. One such character no longer fails the whole export.
 - Fathom's calendar facts are Fathom's own private, encrypted fact type, not NIP-52 calendar events (those are public).
-- A series too long to tell in full (§11, "Bounded expansion") is left out of the file whole, and the screen names it: "<its name> was left out of the file: its last dates can't be worked out." One such series never stops the rest of the calendar being exported. Cancelling the file picker does not report omissions from a file that was never saved.
+- A series too long to tell in full (§11, "Bounded expansion") is left out of the file whole, and the screen names it: "<its name> was left out of the file: its last dates can't be worked out." One such series never stops the rest of the calendar being exported. The notice names only series still visible on this screen. If a series is hidden or no longer in view, report the omission without its title, even if the layer changed after the save. Cancelling the file picker does not report omissions from a file that was never saved.
 - **ICS import** comes in with capture (§12), as a one-off file import: there is no subscription and no sync. An imported repeat rule that goes beyond the v1 subset is simplified where that keeps the same dates, and refused with an explanation where it does not (decided 2026-11-26, owner; was "not in v1").
 
 ## 10. The log is calendar-aware

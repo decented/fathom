@@ -9,10 +9,10 @@
   import { getLocale } from '../../paraglide/runtime.js';
   import { calendarAccess } from '../../app/audience-access';
   import { canCreateCalendarEvents } from '../../app/calendar-audience';
-  import { dateNumber } from '../../core/calendar';
+  import { dateNumber, type CalendarExport } from '../../core/calendar';
   import { saveCalendarView } from './export';
   import { calendarView, namedCalendars, type CalendarDay, type CalendarRowType } from '../../views/calendar';
-  import { hiddenCalendars, setCalendarShown, withoutHidden } from '../../app/calendar-layers';
+  import { exportOmissions, hiddenCalendars, setCalendarShown, withoutHidden } from '../../app/calendar-layers';
   import { dateIn } from '../../views';
   import { liveSnapshot } from '../log/live.svelte';
   import { liveClock } from '../plan/clock.svelte';
@@ -47,7 +47,7 @@
   let selectedTypes = $state<CalendarRowType[]>(['event', 'deadline', 'log']);
   let exporting = $state(false);
   let exportFailed = $state(false);
-  let exportLeftOut = $state<readonly string[]>([]);
+  let exportLeftOut = $state.raw<CalendarExport['skipped']>([]);
   let drafts = $state<DraftSummary[]>([]), discarding = $state<DraftSummary|null>(null);
   let stopTier = $state<string | null>(null);
   let stopFailed = $state(false);
@@ -142,6 +142,7 @@
   const waitingForLayers = $derived(calendars.length > 0 && layerLoad !== 'ready');
   // A missing read must not show hidden events or allow an unexplained export.
   const displayHidden = $derived(waitingForLayers ? new Set(calendars.map((c) => c.id)) : hidden);
+  const omissions = $derived(view && !waitingForLayers ? exportOmissions(view, exportLeftOut, hidden) : null);
   let layerRevision = 0;
   const exportingHidden = $derived(view?.events.some((row) => row.calendar && hidden.has(row.calendar.id)) ?? false);
   $effect(() => {
@@ -208,6 +209,11 @@
       <button type="button" onclick={download} aria-describedby={exportingHidden ? 'export-hidden' : undefined} aria-busy={exporting} disabled={view === null || waitingForLayers || exporting}>{t('calendar.export')}</button>
     </div>
   </header>
+  {#if exportFailed}<p role="alert">{t('calendar.exportFailed')}</p>{/if}
+  {#if omissions}
+    {#each omissions.titles as title, i (i)}<p class="export-report" role="status">{t('calendar.exportLeftOut', { title })}</p>{/each}
+    {#if omissions.unnamed}<p class="export-report" role="status">{t('calendar.exportLeftOutUnnamed')}</p>{/if}
+  {/if}
   {#if exportingHidden}<p id="export-hidden" role="note">{t('calendar.exportHidden')}</p>{/if}
 
   {#if !shell.editsHeld && familyHost.audiencePending?.owner === viewer}
@@ -270,8 +276,6 @@
     {#if community}{@const host = community}{#await import('./community/CommunityLayerControls.svelte') then controls}<controls.default {host} />{/await}{/if}
   {/snippet}
   {#if community?.follows.length}{@render communityControls()}{/if}
-  {#if exportFailed}<p role="alert">{t('calendar.exportFailed')}</p>{/if}
-  {#each exportLeftOut as title, i (i)}<p role="status">{t('calendar.exportLeftOut', { title })}</p>{/each}
   {#if view === null}
     <p role="status">{live.value ? t('calendar.unavailable') : t('common.loading')}</p>
   {:else}
@@ -297,6 +301,7 @@
 {#if discarding}<ConfirmDialog message={t('calendar.draft.discard')} note={draftTitle(discarding)} confirmLabel={t('calendar.discard')} onconfirm={() => void discardDraft()} oncancel={() => (discarding = null)} />{/if}
 
 <style>
+  .export-report { overflow-wrap:anywhere; }
   .draft-title { overflow-wrap:anywhere; font-weight:600; }
   .draft { border:1px solid var(--border); padding:.75rem; border-radius:var(--radius); margin-block:1rem; }
   .calendar-screen { max-width:90rem; }

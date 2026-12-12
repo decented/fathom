@@ -3747,7 +3747,7 @@
     }
   ],
   "calendar.newEvent": "New event",
-  "calendar.exportHidden": "The file includes events from calendars you’ve hidden. Hiding a calendar only changes what you see here.",
+  "calendar.exportHidden": "Export includes events from calendars you’ve hidden. Hiding a calendar only changes what you see here.",
   "drafts.loadFailed": "Couldn’t load unfinished work. Try reopening this page.",
   "drafts.discardFailed": "Couldn’t discard this draft. Try again.",
   "calendar.export": "Export this view",
@@ -3806,6 +3806,7 @@
   "calendar.unavailable": "These calendar dates could not be shown. Choose another date.",
   "calendar.someUnavailable": "Some calendar items could not be shown. Check their dates, time zones or repeat settings.",
   "calendar.exportFailed": "This calendar could not be exported. Check the dates and time zones, then try again.",
+  "calendar.exportLeftOutUnnamed": "The file leaves out some repeating events you can’t see here. Their last dates couldn’t be worked out.",
   "calendar.exportLeftOut": "{title} was left out of the file: its last dates can't be worked out.",
   "calendar.lastDatesHidden": "Can't show the last dates of {title} here.",
   "capture.openShare": "Review shared calendar item",

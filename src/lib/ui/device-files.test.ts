@@ -97,7 +97,7 @@ describe('completed device file saves', () => {
     expect(invoke).toHaveBeenCalledTimes(1);
   });
 
-  it('names omitted series after saving a calendar file, but gives no file report if the picker was cancelled', async () => {
+  it('keeps each omitted series ID for layer checks after saving, and reports nothing after cancellation', async () => {
     vi.stubEnv('VITE_FATHOM_TARGET', 'desktop');
     const date = '2026-10-18';
     const view = { events: [{ eventId: 'series', summary: 'Swimming', start: { date } }], deadlines: [], cut: new Set(['series']) };
@@ -107,7 +107,7 @@ describe('completed device file saves', () => {
     const saved = vi.fn(async (command: string) => command === 'files_begin_save'
       ? { ticket: 'test-ics-ticket', name: 'suggested.ics' }
       : command === 'files_finish' ? 'chosen.ics' : null);
-    expect(await saveCalendarView(nativeWindow(saved), view, date)).toEqual(['Swimming']);
+    expect(await saveCalendarView(nativeWindow(saved), view, date)).toEqual([{ eventId: 'series', summary: 'Swimming' }]);
     expect(saved.mock.calls.map(([command]) => command)).toEqual(['files_begin_save', 'files_write', 'files_finish']);
   });
 

@@ -1,4 +1,6 @@
 import { HEX32 } from '../core';
+import type { CalendarExport } from '../core/calendar';
+import type { CalendarView } from '../views/calendar';
 import { calendarLayersKey, type DeviceDb } from './device-db';
 
 // Which named calendars the Calendar screen of one profile shows (spec 09 §14). A view choice only: it is device-local and never synced, sent or exported, and nothing but
@@ -62,4 +64,15 @@ export function withoutHidden<T extends object>(rows: readonly T[], hidden: Read
     const calendar = (row as { calendar?: { id: string } | null }).calendar;
     return !(calendar && hidden.has(calendar.id));
   });
+}
+
+/** Keep the file's omissions, but name only series still visible when the picker closes or a layer changes.
+ * A cut copy may have no drawn dates. An override may be visible when its master is filtered out. */
+export function exportOmissions(view: CalendarView, skipped: CalendarExport['skipped'], hidden: ReadonlySet<string>): { titles: string[]; unnamed: boolean } {
+  if (!skipped.length) return { titles: [], unnamed: false };
+  const shown = new Set(withoutHidden(view.events, hidden).map((row) => row.seriesId));
+  for (const cut of withoutHidden(view.cutShort, hidden)) shown.add(`${cut.owner}:${cut.id}`);
+  const current = new Map(view.exportView.events.map((event) => [event.eventId, event.summary]));
+  const titles = skipped.filter(({ eventId, summary }) => shown.has(eventId) && current.get(eventId) === summary).map((event) => event.summary);
+  return { titles, unnamed: titles.length < skipped.length };
 }

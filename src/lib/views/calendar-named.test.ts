@@ -3,10 +3,10 @@ import { scenario } from '../../../test/fixtures/scenario';
 import { itemId, withCreatedAt, withL } from '../../../test/fixtures/views';
 import { shuffled } from '../../../test/shuffle';
 import { buildLedger, buildModel, epochId, tierKey, type Snapshot, type VerifiedEvent } from '../core';
-import { addDays, exportCalendar } from '../core/calendar';
+import { addDays, exportCalendar, exportCalendarFile } from '../core/calendar';
 import { calendarEventDetail, calendarSources, calendarView, namedCalendars, type CalendarAccess, type CalendarViewOptions } from './calendar';
 import { reminderPlan, DEFAULT_REMINDER_PREFERENCES } from '../app/reminders';
-import { withoutHidden } from '../app/calendar-layers';
+import { exportOmissions, withoutHidden } from '../app/calendar-layers';
 
 const MUM_AUD = 'a1'.repeat(16);
 const DAD_AUD = 'a2'.repeat(16);
@@ -53,6 +53,38 @@ describe('named calendars in the calendar view (spec 09 §14)', () => {
     expect(withoutHidden(view.events, new Set([CAL]))).toEqual([]);
     expect(withoutHidden(view.cutShort, new Set([CAL]))).toEqual([]);
     expect(withoutHidden(view.cutShort, new Set([OTHER_CAL]))).toHaveLength(1);
+  });
+
+  it('reports a skipped copy with no drawn dates without revealing its hidden title', () => {
+    const w = setup();
+    calendar(w, 'mum');
+    w.event('mum', itemId(1), {
+      calendar: CAL, summary: 'Private lesson', source: itemId(8),
+      start: { date: '2026-01-01', time: '01:30', tz: 'Europe/London' }, rrule: 'FREQ=DAILY;COUNT=401',
+    });
+    const view = calendarView(w.snapshot(), w.mum, { view: 'day', date: '2027-02-06', tz: 'Europe/London' },
+      { ...w.access, copyWalkAllowance: () => ({ remaining: 0 }) });
+    expect(view.events).toHaveLength(0);
+    const { skipped, ics } = exportCalendarFile(view.exportView, stamp);
+    expect(skipped).toEqual([{ eventId: `${w.mum}:${itemId(1)}`, summary: 'Private lesson' }]);
+    expect(ics).not.toContain('Private lesson');
+    expect(exportOmissions(view, skipped, new Set())).toEqual({ titles: ['Private lesson'], unnamed: false });
+    expect(exportOmissions(view, skipped, new Set([CAL]))).toEqual({ titles: [], unnamed: true });
+    expect(exportOmissions(view, [], new Set([CAL]))).toEqual({ titles: [], unnamed: false });
+  });
+
+  it('checks the owner, layer and current master title again for each omission after saving', () => {
+    const w = setup();
+    calendar(w, 'mum');
+    w.event('mum', itemId(1), { calendar: CAL, summary: 'Lesson' });
+    w.event('dad', itemId(1), { summary: 'Lesson' });
+    const view = calendarView(w.snapshot(), w.mum, DAY, w.access);
+    const skipped = view.exportView.events.map(({ eventId, summary }) => ({ eventId, summary }));
+    expect(exportOmissions(view, skipped, new Set([CAL]))).toEqual({ titles: ['Lesson'], unnamed: true });
+    expect(exportOmissions(view, skipped, new Set())).toEqual({ titles: ['Lesson', 'Lesson'], unnamed: false });
+    const stale = [{ eventId: skipped[0]!.eventId, summary: 'Previous title' }];
+    expect(exportOmissions(view, stale, new Set())).toEqual({ titles: [], unnamed: true });
+    expect(exportOmissions({ ...view, exportView: { events: [], deadlines: [] } }, skipped, new Set())).toEqual({ titles: [], unnamed: true });
   });
 
   it('labels a row with the calendar it is in, and the row and the detail agree', () => {

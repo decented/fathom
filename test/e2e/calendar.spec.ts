@@ -463,3 +463,28 @@ test('single-entry and grouped journal markers return to the chosen calendar vie
     await expect(page).toHaveURL(calendarUrl);
   }
 });
+
+test('a failed calendar download is visible beside Export on a small phone and clears on retry', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 540 });
+  await firstRun(page, { name: 'Rowan' });
+  await nav(page, '/calendar');
+  const save = page.getByRole('button', { name: 'Export this view', exact: true });
+  await expect(save).toBeEnabled();
+  await page.evaluate(() => {
+    const makeUrl = URL.createObjectURL;
+    URL.createObjectURL = (file) => {
+      if (file instanceof Blob && file.type.startsWith('text/calendar')) {
+        URL.createObjectURL = makeUrl;
+        throw new DOMException('Download unavailable', 'UnknownError');
+      }
+      return makeUrl.call(URL, file);
+    };
+  });
+  await save.click();
+  const alert = page.getByRole('alert').filter({ hasText: /calendar could not be exported/ });
+  await expect(alert).toBeVisible();
+  await expect(alert).toBeInViewport({ ratio: 1 });
+  const [download] = await Promise.all([page.waitForEvent('download'), save.click()]);
+  expect(download.suggestedFilename()).toMatch(/^fathom-calendar-.*\.ics$/);
+  await expect(alert).toHaveCount(0);
+});
