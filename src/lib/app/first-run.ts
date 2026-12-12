@@ -865,11 +865,12 @@ async function drive(host: FirstRunHost, deps: FirstRunDeps, signal: AbortSignal
           await persist({ v: 1, state: 'usedBefore' });
           return { status: 'refused', detail: 'family-exists' };
         }
-        // spec 05 §4: ask the browser for persistent storage before there is anything worth keeping; the answer changes nothing here.
+        // Ask before creating the vault (05 §4). A browser prompt can stay open indefinitely.
+        // The decision is optional and does not own the profile or block setup or lock.
         try {
-          await deps.persistStorage?.();
+          void deps.persistStorage?.().catch(() => undefined);
         } catch {
-          // best effort
+          // A platform may throw before returning a promise.
         }
         // The ids first, on disk; the root only after (04 §3: the vault is made here, once).
         s = await enter({ v: 1, state: 'vaultCreated', answers: a, vault: { vaultId: newId(rng), tiers: { private: newId(rng), family: newId(rng) } } });

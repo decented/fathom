@@ -945,6 +945,39 @@ describe('the answers (spec 01 §4 steps 2-3, 15 §2)', () => {
 });
 
 describe('a clean run (spec 01 §4, 02 §2, 06 §4, 06 §6, 13 §3)', () => {
+  it('finishes and can close while the persistent storage prompt is still open', async () => {
+    const w = world();
+    const p = await readyToWork(w);
+    let decline!: () => void;
+    const pending = new Promise<boolean>((resolve) => { decline = () => resolve(false); });
+    const request = vi.fn(() => pending);
+    w.ports.persistStorage = request;
+    const session = await open(w, p);
+    try {
+      await finish(w, session, p);
+      expect(request).toHaveBeenCalledOnce();
+      await session.close();
+      expect(w.errors).toEqual([]);
+    } finally {
+      decline();
+      if (!session.closed) await session.close();
+    }
+  });
+
+  it.each(['throw', 'reject'])('ignores an optional persistent storage failure (%s)', async (failure) => {
+    const w = world();
+    const p = await readyToWork(w);
+    w.ports.persistStorage = () => {
+      if (failure === 'reject') return Promise.reject(new Error('unavailable'));
+      throw new Error('unavailable');
+    };
+    const session = await open(w, p);
+    try {
+      await finish(w, session, p);
+      expect(w.errors).toEqual([]);
+    } finally { await session.close(); }
+  });
+
   it('ends with one vault, the record chain v1-v2, a self-bound device, the three facts and a root lock; and asks the signer for exactly 2 record signatures, 1 NIP-44 check and the batches', async () => {
     const w = world();
     const p = await readyToWork(w);

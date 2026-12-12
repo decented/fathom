@@ -15,6 +15,27 @@ async function tabTo(page: Page, target: Locator, limit = 60): Promise<void> {
 
 // Plan Task 21 flows: first run solo with the keyboard alone (spec 16 §9), and first run as a family with a child and the child's profile (spec 01 §5).
 
+test('an unanswered persistent storage prompt leaves first run and writing available', async ({ page }) => {
+  const errors: Error[] = [];
+  page.on('pageerror', (error) => { errors.push(error); });
+  // Firefox may hold this promise while a browser prompt awaits a choice.
+  await page.addInitScript(() => {
+    navigator.storage.persist = () => new Promise<boolean>((_resolve, reject) => {
+      document.documentElement.dataset['asked'] = 'yes';
+      window.addEventListener('decline-persistence', () => reject(new DOMException('Declined', 'NotAllowedError')), { once: true });
+    });
+  });
+  await firstRun(page, { name: 'Alex' });
+  await expect(page.locator('html')).toHaveAttribute('data-asked', 'yes');
+  await writeEntry(page, { title: 'Beach', text: 'Found a shell.' });
+  await page.evaluate(() => { window.dispatchEvent(new Event('decline-persistence')); });
+  await nav(page, '/log');
+  await expect(page.getByRole('link', { name: /Beach/ })).toBeVisible();
+  expect(errors).toHaveLength(0);
+  await page.reload();
+  await expect(page.getByRole('link', { name: /Beach/ })).toBeVisible();
+});
+
 test('first run, solo, by keyboard alone', async ({ page }) => {
   // Tab, the arrow keys, Enter and Space only (spec 16 §9). Wherever the keyboard lands, the focus must be drawn (WCAG 2.4.7, 2.4.11).
   const press = async (key: string): Promise<void> => {
