@@ -102,9 +102,15 @@ fn the_entry_is_written_whole_with_no_temporary_left_and_removed_cleanly() {
     let path = dir.0.join("config/autostart/org.fathom.test.desktop");
     write_autostart(&path, "first\n").unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), "first\n");
-    assert_eq!(mode(&path), 0o644);
+    // The login entry requests 0644. Observe this directory's creation mask without
+    // changing the process-wide umask under other tests (e.g. 0077 yields 0600).
+    let reference = dir.0.join("ordinary-file");
+    fs::write(&reference, b"").unwrap();
+    let expected = 0o644 & mode(&reference);
+    assert_eq!(mode(&path), expected);
     write_autostart(&path, "second\n").unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), "second\n");
+    assert_eq!(mode(&path), expected);
     assert_eq!(names(path.parent().unwrap()), vec!["org.fathom.test.desktop".to_string()]);
     remove_autostart(&path).unwrap();
     assert!(!path.exists());
