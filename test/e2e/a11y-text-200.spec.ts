@@ -23,6 +23,23 @@ async function setText(page: Page, percent: number): Promise<void> {
   await page.evaluate((value) => { document.documentElement.style.fontSize = `${value}%`; }, percent);
 }
 
+for (const [path, title, first] of [
+  ['/setup', 'Welcome to Fathom', 'Set up Fathom'],
+  ['/setup/restore', 'Restore from a file', 'Sign in with Signet'],
+] as const) {
+  test(`direct entry at ${path} keeps the heading focused after the first render`, async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto(path);
+    const heading = page.getByRole('heading', { level: 1, name: title });
+    await expect(heading).toBeVisible();
+    // On a direct visit the router can reset focus after the heading first takes it.
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await expect(heading).toBeFocused({ timeout: 2500 });
+    await page.keyboard.press('Tab');
+    await expect(page.getByRole('link', { name: first, exact: true })).toBeFocused();
+  });
+}
+
 test('a welcome screen with the first choice below the fold offers a keyboard shortcut without starting setup', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 568 });
   await page.goto('/setup');
