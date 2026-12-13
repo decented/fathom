@@ -135,10 +135,10 @@ export function checkInitialChunks(dir) {
 
 // The desktop shell's vault bridge and KeyStore (plan M5 task 3) are loaded only by the desktop build (root.ts compares the build target inline), and so are the
 // desktop app's own sentences (ui/desktop/DesktopNote.svelte, imported inside branches that compare the build target alone): no other target's output may
-// contain them, and the desktop build must (so the check cannot pass by looking in the wrong place). Five of them are fragments of those messages: the keychain ones, "not available in the desktop app"
+// contain them, and the desktop build must (so the check cannot pass by looking in the wrong place). Six of them are fragments of those messages: the automatic backup retention note, the keychain ones, "not available in the desktop app"
 // (what a child's device set-up says there: it is still refused, adult set-up is open) and "on Windows or macOS yet" (the new-device note where the shell has no camera to give).
 // The last two are the desktop WAV voice recorder (platform/browser/wav-recorder.ts, loaded only by the desktop build): its worklet's processor name and one of its errors.
-export const DESKTOP_MARKERS = ['vault_commit', '__TAURI_INTERNALS__', 'fathom-desktop-handle-v1', 'files_begin_save', 'backup_commit', 'keeps the newest 7',
+export const DESKTOP_MARKERS = ['vault_commit', '__TAURI_INTERNALS__', 'fathom-desktop-handle-v1', 'files_begin_save', 'backup_commit', 'keeps the seven newest files',
   "keychain, which did not answer", "found both in this computer's keychain", 'No keychain was available on this computer', 'not available in the desktop app', 'on Windows or macOS yet',
   'fathom-wav-tap', 'wav: already started'];
 

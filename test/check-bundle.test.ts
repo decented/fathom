@@ -65,6 +65,17 @@ describe('checkInitialChunks', () => {
 });
 
 describe('checkTargetCode', () => {
+  it('recognises the actual desktop backup instructions even after wording changes', async () => {
+    const { readFileSync } = await import('node:fs');
+    const catalogue = JSON.parse(readFileSync(new URL('../messages/en-GB.json', import.meta.url), 'utf8'));
+    const help = catalogue['backup.auto.help'];
+    expect(help).toBeTypeOf('string');
+    const dir = build({ '_app/immutable/backup.js': JSON.stringify(help) });
+    expect(checkTargetCode(dir, 'web').ok).toBe(false);
+    expect(checkTargetCode(dir, 'android').ok).toBe(false);
+  });
+
+
   it('fails a web or Android build holding desktop vault code, and a desktop build without it', () => {
     const clean = build({ '_app/immutable/a.js': 'export const x = 1;' });
     const desktop = build({ '_app/immutable/a.js': DESKTOP_MARKERS.join(' ') });
