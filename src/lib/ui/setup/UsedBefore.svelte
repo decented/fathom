@@ -11,6 +11,8 @@
   let failed = $state(false);
 
   const focus = $derived(setupFlow.focused(shell.snap));
+  // Keep the action the person chose on Welcome first, without answering the question for them.
+  const restoring = $derived(focus !== null && setupFlow.restoreId === focus.profileId);
 
   async function answer(usedBefore: boolean): Promise<void> {
     const f = focus;
@@ -40,13 +42,16 @@
 
 <main class="setup-page">
   <h1 tabindex="-1" use:focusOnMount>{t('setup.usedBefore')}</h1>
-  <p>{t('setup.usedBefore.body')}</p>
+  <p>{t(restoring ? 'setup.usedBefore.restoring' : 'setup.usedBefore.body')}</p>
   <p class="lede">{t('setup.usedBefore.final')}</p>
   {#if failed}
     <p class="problem" role="alert">{t('errors.saveFailed')}</p>
   {/if}
   <div class="actions">
-    <button type="button" class="primary" aria-disabled={busy} onclick={() => void answer(false)}>{t('setup.usedBefore.no')}</button>
-    <button type="button" aria-disabled={busy} onclick={() => void answer(true)}>{t('setup.usedBefore.yes')}</button>
+    {#each restoring ? [true, false] : [false, true] as usedBefore (usedBefore)}
+      <button type="button" class:primary={usedBefore === restoring} aria-disabled={busy} onclick={() => void answer(usedBefore)}>
+        {t(usedBefore ? 'setup.usedBefore.yes' : 'setup.usedBefore.no')}
+      </button>
+    {/each}
   </div>
 </main>

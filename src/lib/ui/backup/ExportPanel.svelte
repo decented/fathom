@@ -81,6 +81,7 @@
   }
 </script>
 
+<p>{t('backup.scope')}</p>
 <p>{t(shell.snap.profile?.role === 'adult' ? 'solo.backupHelp' : 'backup.exportHelp')}</p>
 {#if view.kind === 'warn'}
   <ConfirmDialog title={t('backup.largeTitle')} message={t('backup.largeWarn', { size: size(view.bytes) })}

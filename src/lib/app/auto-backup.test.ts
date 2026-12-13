@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { familyWorld, type FamilyWorld, GUARDIAN_ANSWERS } from '../../../test/fakes/family-world';
-import { bytesSource, openExport } from '../core';
+import { bytesSource, openExport, wireJson } from '../core';
+import { beginCalendarAudience, runCalendarAudience } from './calendar-audience';
 import { BACKUP_INTERVAL_SEC, type BackupDeps, type BackupGrant, type BackupRun, type BackupShell, runBackup } from './auto-backup';
 import { lastExportKey } from './device-db';
 import type { SessionHost } from './runtime-ports';
@@ -86,6 +87,36 @@ describe('runBackup (spec 05 §9, 14 §5)', () => {
     const out = await openExport(f.files[0]!, w.guardianSigner);
     expect(out !== null && !('signerError' in out)).toBe(true);
     await s.close();
+  });
+
+  it('includes the saved calendar event inside the encrypted backup', async () => {
+    const w = familyWorld();
+    const { g, s } = await opened(w);
+    try {
+      const begun = await s.withHost((h) => beginCalendarAudience(h, w.familyPorts, { children: [] }));
+      if (!begun.ok) throw new Error(begun.reason);
+      if (begun.pending) {
+        const result = await s.withHost((h) => runCalendarAudience(h, w.familyPorts, new AbortController().signal));
+        expect(result.status).toBe('done');
+      }
+      const saved = await s.fathom().save({
+        vaultOwner: g.person, tierName: 'audience', tierId: begun.tierId,
+        content: {
+          type: 'cal.event', item: '3'.repeat(32), op: 'create',
+          set: { summary: 'Garden walk', start: { date: '2026-12-15' }, status: 'confirmed', audience: begun.tierId, participants: [] },
+        },
+      });
+      if (!saved.ok) throw new Error(saved.reason);
+      await s.settled();
+      const f = fakeShell();
+      expect(await s.withHost((h) => runBackup(h, deps(w, f.shell)))).toBe('done');
+      expect(f.files).toHaveLength(1);
+      const out = await openExport(f.files[0]!, w.guardianSigner);
+      if (!out || 'signerError' in out) throw new Error('Could not open the automatic backup');
+      expect(out.events).toContain(wireJson(saved.event));
+    } finally {
+      await s.close();
+    }
   });
 
   it('does nothing while off or with no folder', async () => {

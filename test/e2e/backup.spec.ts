@@ -221,6 +221,74 @@ test('restore a file whose managing guardian is someone else: the anchor questio
   await writeEntry(page, { title: 'After the restore', text: 'Written after trusting Casey.' });
 });
 
+test('the backup explains its scope and restores the saved entry without the local draft', async ({ page, browser, baseURL }) => {
+  await firstRun(page, { name: 'Alex' });
+  await writeEntry(page, { title: 'Saved walk', text: 'We found a small bridge.' });
+  await nav(page, '/log');
+  await page.locator('a[href="/log/new"]').first().click();
+  await page.locator('#entry-title').fill('Unfinished picnic');
+  await page.locator('#entry-text').fill('We stopped here.');
+  await nav(page, '/plan');
+  await nav(page, '/log');
+  const draft = page.getByRole('group').filter({ hasText: 'Unfinished picnic' });
+  await expect(draft.getByRole('link', { name: 'Carry on from your draft' })).toBeVisible();
+
+  const file = await exportToFile(page, tempDir('scope'));
+  const actions = page.locator('#backup-actions');
+  await expect.soft(actions).toContainText('Drafts and other profiles are left out.');
+  await expect.soft(actions).not.toContainText(/everything on this device/i);
+  await expect.soft(actions).not.toContainText(/your family|guardians/i);
+  await nav(page, '/log');
+  await expect(draft).toBeVisible();
+
+  const other = await browser.newContext({ baseURL });
+  try {
+    const restored = await other.newPage();
+    await restoreFile(restored, file);
+    await nav(restored, '/log');
+    const entry = restored.getByRole('link', { name: /Saved walk/ });
+    await expect(entry).toBeVisible();
+    await expect(restored.getByRole('link', { name: 'Carry on from your draft' })).toHaveCount(0);
+    await expect(restored.getByText('Unfinished picnic', { exact: true })).toHaveCount(0);
+    await entry.click();
+    await expect(restored.getByText('We found a small bridge.', { exact: true })).toBeVisible();
+  } finally {
+    await other.close();
+  }
+});
+
+test('a guardian sees who can open the backup and which work stays on this device', async ({ page }) => {
+  await firstRun(page, { name: 'Alex', family: true });
+  await nav(page, '/settings');
+  await page.locator('a[href="/settings/backup"]').first().click();
+  const actions = page.locator('#backup-actions');
+  await expect(actions).toContainText('Drafts and other profiles are left out.');
+  await expect(actions).toContainText(/guardians.*Signet/);
+  await expect(actions).not.toContainText(/only you|everything on this device/i);
+});
+
+test('Restore from Welcome keeps the existing account choice first and still waits for an answer', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.goto('/');
+  await page.getByRole('link', { name: 'Restore from a file', exact: true }).click();
+  const back = page.getByRole('link', { name: 'Back', exact: true });
+  await expect(back).toBeVisible();
+  await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
+  await expect.soft(back).toBeInViewport({ ratio: 1, timeout: 2000 });
+  await expect.soft(page.locator('main')).not.toContainText(/family/i);
+  await page.getByRole('link', { name: 'Sign in with Signet' }).click();
+  await expect(page.getByRole('heading', { name: 'Have you used Fathom before?' })).toBeFocused();
+  const yes = page.getByRole('button', { name: 'Yes, I have' });
+  await expect(page.getByRole('button', { name: 'No, this is new' })).toBeVisible();
+  await expect(page.getByText(/If you answer yes/)).toBeVisible();
+  await page.keyboard.press('Tab');
+  await expect.soft(yes).toBeFocused({ timeout: 1500 });
+  await yes.click();
+  await expect(page.getByRole('button', { name: 'Choose your file' })).toBeVisible();
+  await expect(page.locator('main')).not.toContainText(/If you answer yes|your family/i);
+  await expectNoSeriousViolations(page, 'Restore, ready to choose the backup');
+});
+
 for (const failure of ['refuses', 'never answers'] as const) {
   test(`export still saves and restores the entry if the browser storage estimate ${failure}`, async ({ page, browser, baseURL }) => {
     await firstRun(page, { name: 'Alex' });

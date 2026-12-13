@@ -8,6 +8,8 @@ class SetupFlow {
   style = $state<StyleId | null>(null);
   name = $state('');
   colour = $state<string | null>(null);
+  /** Presentation only. A restore sign-in still needs an explicit answer from this person. */
+  restoreId = $state<string | null>(null);
   /** The setup the person chose to continue, or just signed in. Without one, the only unfinished setup is the one in focus. */
   focusId = $state<string | null>(null);
 
@@ -19,6 +21,7 @@ class SetupFlow {
 
   /** Starts the answers over (a new sign-in, or a removed setup). */
   reset(): void {
+    this.restoreId = null;
     this.style = null;
     this.name = '';
     this.colour = null;

@@ -18,7 +18,7 @@
   import { npubShort } from '../../views';
 
   // `invite`: signing in from a guardian invitation (spec 01 §6, M4 task 11c): once signed in, the setup becomes a join (`beginJoin`) and goes to its screen.
-  let { invite = null }: { invite?: GuardianInvite | null } = $props();
+  let { invite = null, restoring = false }: { invite?: GuardianInvite | null; restoring?: boolean } = $props();
 
   // Sign in with Signet (spec 01 §2, 15 §2): a QR for another device, "Open with Signet" for the same phone (Android only), the Android signer on this phone (NIP-55, when the trusted My Signet is installed), a pasted bunker link under Advanced,
   // the requirements in plain words, and the "Allow always" check with its fix. The sign-in function does the work (first-run.ts `signIn`); this
@@ -121,6 +121,7 @@
       finished = true;
       setupFlow.reset();
       setupFlow.focusId = r.profile.id;
+      if (restoring && invite === null) setupFlow.restoreId = r.profile.id;
       if (invite !== null && shell.setup) await shell.setup.beginJoin(r.profile.id, invite);
       await shell.refreshSetups();
       const next = setupFlow.focused(shell.snap)?.next;

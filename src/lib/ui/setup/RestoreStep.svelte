@@ -230,10 +230,9 @@
   {:else}
     <h1 tabindex="-1" use:focusOnMount>{t('setup.restore.title')}</h1>
     {#if focus === null}
-      <p class="lede">{t('setup.restore.intro')}</p>
-      <p>{t('setup.restore.signInFirst')}</p>
+      <p class="lede">{t('setup.restore.signInFirst')}</p>
       <div class="actions">
-        <a class="button primary" href="/setup/sign-in">{t('setup.restore.signIn')}</a>
+        <a class="button primary" href="/setup/sign-in?from=restore">{t('setup.restore.signIn')}</a>
         <a class="button" href="/setup">{t('common.back')}</a>
       </div>
     {:else if rekey}
@@ -248,7 +247,6 @@
       </div>
     {:else}
       <p class="lede">{t('setup.restore.intro')}</p>
-      <p class="lede">{t('setup.usedBefore.final')}</p>
       {#if savedPhase === 'imported'}
         <p class="notice">{t('setup.restore.importedNote')}</p>
       {:else if savedPhase === 'importing'}
