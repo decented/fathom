@@ -194,6 +194,39 @@ test('large text keeps journal search, deadlines, settings and evidence files wi
   }
 });
 
+test('Tab shows a tall Settings link from the start when its first lines are already visible', async ({ page }) => {
+  await page.setViewportSize({ width: 412, height: 915 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await firstRun(page, { name: 'Alex', family: true });
+  await nav(page, '/settings');
+  await setText(page, 200);
+  const previous = page.locator('main a[href="/settings/reminders"]');
+  const models = page.locator('main a[href="/settings/models"]');
+  await expect(models).toBeVisible();
+  await previous.focus();
+  // Firefox can leave a tall link where it is if its first few lines are visible above the dock.
+  const initial = await models.evaluate((link) => {
+    const dock = document.querySelector('.frame > .nav')!;
+    window.scrollBy({ top: link.getBoundingClientRect().top - dock.getBoundingClientRect().top + 150, behavior: 'instant' });
+    return dock.getBoundingClientRect().top - link.getBoundingClientRect().top;
+  });
+  expect(Math.abs(initial - 150)).toBeLessThanOrEqual(1);
+  await expect(previous).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(models).toBeFocused();
+  const ring = await expectFocusRingClearOfBars(page, 'tall Model connections link');
+  expect(ring.tall).toBe(true);
+  const offset = await models.evaluate((link) => {
+    const header = document.querySelector('.frame > .masthead')!;
+    return link.getBoundingClientRect().top - header.getBoundingClientRect().bottom;
+  });
+  expect(offset).toBeGreaterThanOrEqual(0);
+  expect(offset).toBeLessThanOrEqual(16);
+  await page.keyboard.press('Shift+Tab');
+  await expect(previous).toBeFocused();
+  await expectFocusRingClearOfBars(page, 'return to Reminders');
+});
+
 // A long Plan (nine to-dos, four ticked), as the trial had it: "Done (4)" and "New project" sit at the end of the page.
 async function seedPlan(page: Page): Promise<void> {
   await nav(page, '/plan');

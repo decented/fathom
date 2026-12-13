@@ -97,11 +97,10 @@
       root.removeProperty('--bar-bottom');
     };
   });
-  // A text box or a date field that takes the keyboard focus is scrolled by the browser to show the caret or the part of the field, not the whole control with its ring, so a tall
-  // textarea can be left with its bottom (and the ring) under the bottom bar, or the whole of it behind the bar. When the keyboard (not a tap or click, which the phone's own keyboard
-  // handling moves) brings the focus into the page, the control is scrolled the way a Tab to a button is, honouring the margin theme.css gives it for the bars and the ring: to the
-  // nearest edge when it fits the room between the bars with the full margin, centred between the bars when it fits only with the ring's own width (5px on paper, the room is 8), and,
-  // when it is taller than that, to its start edge only if that edge is outside the clear part of the window.
+  // Browsers can scroll just the caret into view, leaving the field or its ring behind the dock.
+  // Allow the full scroll margin if possible, then centre a control that only just fits with its ring.
+  // A taller link needs to start at the top to show its title and as much of its description as fits.
+  // For other tall controls, leave a visible start alone so the browser can keep the caret in view.
   const RING_ROOM = 8; // theme.css --ring-room
   const RING_LEAST = 5; // the outline on paper: 3px and its 2px offset
   let byKeyboard = false;
@@ -127,7 +126,8 @@
       const bottom = parseFloat(style.scrollMarginBottom) || 0;
       const box = el.getBoundingClientRect();
       const room = innerHeight - Math.max(0, top - RING_ROOM) - Math.max(0, bottom - RING_ROOM) - box.height;
-      const block = room >= 2 * RING_ROOM ? 'nearest' : room >= 2 * RING_LEAST ? 'center' : box.top < top || box.top >= innerHeight - bottom ? 'start' : null;
+      const alignStart = el instanceof HTMLAnchorElement || box.top < top || box.top >= innerHeight - bottom;
+      const block = room >= 2 * RING_ROOM ? 'nearest' : room >= 2 * RING_LEAST ? 'center' : alignStart ? 'start' : null;
       if (block) el.scrollIntoView({ block, inline: 'nearest' });
     }));
   }
