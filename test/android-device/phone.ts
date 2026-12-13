@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -21,6 +22,7 @@ interface Reply { result?: { result?: { value?: unknown }; exceptionDetails?: { 
 export class Phone {
   private socket: WebSocket | null = null;
   private forward = '';
+  private hierarchy = '';
   private next = 1;
   private readonly pending = new Map<number, (message: Reply) => void>();
   readonly console: string[] = [];
@@ -36,31 +38,64 @@ export class Phone {
   }
 
   async attach(): Promise<void> {
-    this.socket?.close();
+    this.disconnect();
     let pid = '';
     for (let i = 0; i < 100 && !pid; i++) { try { pid = adb('shell', 'pidof', PACKAGE).trim(); } catch { await sleep(100); } }
     if (!pid) throw new Error('the app did not start');
     if (this.forward) adb('forward', '--remove', `tcp:${this.forward}`);
     this.forward = adb('forward', 'tcp:0', `localabstract:webview_devtools_remote_${pid}`).trim();
-    let url = '';
-    for (let i = 0; i < 100 && !url; i++) {
+    // The first WebView can be replaced while it starts. Retry discovery and enabling
+    // the debugger only. Never replay a command that could already have saved a change.
+    let attempts = 0;
+    const until = Date.now() + 20_000;
+    do {
+      let url: string | undefined;
       try {
-        const pages = await (await fetch(`http://127.0.0.1:${this.forward}/json/list`)).json() as { type: string; url: string; webSocketDebuggerUrl: string }[];
-        url = pages.find((p) => p.type === 'page' && p.url.startsWith('https://localhost'))?.webSocketDebuggerUrl ?? '';
+        const response = await fetch(`http://127.0.0.1:${this.forward}/json/list`, { signal: AbortSignal.timeout(2000) });
+        const pages = await response.json() as { type: string; url: string; webSocketDebuggerUrl: string }[];
+        url = pages.find((p) => p.type === 'page' && p.url.startsWith('https://localhost'))?.webSocketDebuggerUrl;
       } catch { /* not listening yet */ }
-      if (!url) await sleep(200);
-    }
-    if (!url) throw new Error('no inspectable page');
+      if (url) {
+        try {
+          await this.connect(url);
+          return;
+        } catch (error) {
+          this.disconnect();
+          if (++attempts === 3) throw error;
+        }
+      }
+      await sleep(200);
+    } while (Date.now() < until);
+    throw new Error('no inspectable page');
+  }
+
+  private disconnect(): void {
+    const socket = this.socket;
+    this.socket = null;
+    for (const resolve of this.pending.values()) resolve({ error: { message: 'The WebView connection closed' } });
+    socket?.close();
+  }
+
+  private async connect(url: string): Promise<void> {
     const socket = new WebSocket(url);
-    await new Promise((done, fail) => { socket.onopen = done; socket.onerror = fail; });
+    this.socket = socket;
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out connecting to the WebView')), 5000);
+      socket.onopen = () => { clearTimeout(timer); resolve(); };
+      socket.onclose = socket.onerror = () => {
+        clearTimeout(timer);
+        if (this.socket === socket) this.disconnect();
+        reject(new Error('The WebView connection closed'));
+      };
+    });
     socket.onmessage = (event) => {
+      if (this.socket !== socket) return;
       const message = JSON.parse(String(event.data));
-      if (message.id) { this.pending.get(message.id)?.(message); this.pending.delete(message.id); }
+      if (message.id) this.pending.get(message.id)?.(message);
       else if (message.method === 'Runtime.exceptionThrown') { const d = message.params.exceptionDetails; this.console.push(`exception: ${d?.exception?.description ?? d?.text ?? 'unknown'}`); }
       else if (message.method === 'Runtime.consoleAPICalled') this.console.push(`${message.params.type}: ${message.params.args.map((a: { value?: unknown; description?: string }) => a.value ?? a.description).join(' ')}`);
     };
-    this.socket = socket;
-    await this.send('Runtime.enable', {});
+    await this.cdp('Runtime.enable');
   }
 
   /** A DevTools command on the page (the device set-up trial bypasses the page policy and adds a start-up script before a reload). */
@@ -70,16 +105,27 @@ export class Phone {
     return reply.result as T;
   }
 
-  private send(method: string, params: object): Promise<Reply> {
+  private send(method: string, params: object, timeoutMs = 10_000): Promise<Reply> {
+    const socket = this.socket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error('No WebView connection'));
     const id = this.next++;
-    return new Promise((done) => { this.pending.set(id, done); this.socket!.send(JSON.stringify({ id, method, params })); });
+    return new Promise<Reply>((resolve) => {
+      const finish = (reply: Reply): void => {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        resolve(reply);
+      };
+      const timer = setTimeout(() => finish({ error: { message: `Timed out waiting for ${method}` } }), timeoutMs);
+      this.pending.set(id, finish);
+      try { socket.send(JSON.stringify({ id, method, params })); }
+      catch { finish({ error: { message: `Could not send ${method} to the WebView` } }); }
+    });
   }
 
   /** Runs an async function body in the page with `desk` helpers defined, and returns its JSON value. */
   async run<T = unknown>(body: string, timeoutMs = 120_000): Promise<T> {
     const expression = `(async () => { ${HELPERS}\n ${body} })()`;
-    const reply = await Promise.race([this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }),
-      sleep(timeoutMs).then(() => { throw new Error(`phone step timed out: ${body.slice(0, 120)}`); })]);
+    const reply = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, timeoutMs);
     if (reply.error) throw new Error(reply.error.message);
     const details = reply.result?.exceptionDetails;
     if (details) throw new Error(details.exception?.description ?? details.text ?? 'page exception');
@@ -95,9 +141,20 @@ export class Phone {
   /** Taps the first on-screen node whose text or description matches, from a UI Automator dump (the system document picker). */
   async tap(match: RegExp, what: string, timeoutMs = 20_000): Promise<void> {
     const end = Date.now() + timeoutMs;
+    const file = this.hierarchy ||= `/data/local/tmp/fathom-ui-${randomUUID()}.xml`;
     for (;;) {
-      adb('shell', 'uiautomator', 'dump', '/sdcard/fathom-ui.xml');
-      const xml = adb('shell', 'cat', '/sdcard/fathom-ui.xml');
+      // Android may still be replacing the activity. Retry reading the hierarchy,
+      // never the tap itself, which may already have reached the current screen.
+      let xml: string;
+      try {
+        const report = adb('shell', 'uiautomator', 'dump', file);
+        if (!report.includes(file) || /error|failed/i.test(report)) throw new Error('Android could not capture the screen hierarchy');
+        xml = adb('shell', 'cat', file);
+      } catch (error) {
+        if (Date.now() >= end) throw error;
+        await sleep(500);
+        continue;
+      }
       for (const node of xml.match(/<node [^>]*>/g) ?? []) {
         const text = /\btext="([^"]*)"/.exec(node)?.[1] ?? '', desc = /\bcontent-desc="([^"]*)"/.exec(node)?.[1] ?? '';
         const bounds = /\bbounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/.exec(node);
@@ -120,8 +177,12 @@ export class Phone {
   }
 
   async stop(): Promise<void> {
-    this.socket?.close();
+    this.disconnect();
     if (this.forward) { try { adb('forward', '--remove', `tcp:${this.forward}`); } catch { /* already gone */ } }
-    try { adb('shell', 'rm', '-f', '/sdcard/fathom-ui.xml'); } catch { /* none */ }
+    this.forward = '';
+    if (this.hierarchy) {
+      try { adb('shell', 'rm', this.hierarchy); } catch { /* no dump */ }
+      this.hierarchy = '';
+    }
   }
 }
