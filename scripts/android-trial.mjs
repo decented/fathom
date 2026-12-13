@@ -102,7 +102,7 @@ export function buildTrial(env = process.env, rootPath = checkoutRoot, toolRunne
       const output = resolve(root, `android/app/build/outputs/apk/release/fathom-android-trial-${version}.apk`);
       if (lstatSync(output, { throwIfNoEntry: false })) throw new Error(`Android trial output already exists: ${output}`);
       const config = JSON.parse(readFileSync(join(root, 'capacitor.config.json'), 'utf8'));
-      if (config.appId !== 'org.fathom.trial' || config.webDir !== 'build' || config.loggingBehavior !== 'none' || config.android?.loggingBehavior !== 'none' || config.android?.webContentsDebuggingEnabled !== false || config.android?.allowMixedContent !== false || config.server?.androidScheme !== 'https' || config.server?.cleartext !== false || config.server?.url !== undefined || config.server?.allowNavigation?.length !== 0 || config.plugins?.CapacitorHttp?.enabled !== false) throw new Error('Unexpected native trial host policy');
+      if (config.appId !== 'org.decented.fathom' || config.webDir !== 'build' || config.loggingBehavior !== 'none' || config.android?.loggingBehavior !== 'none' || config.android?.webContentsDebuggingEnabled !== false || config.android?.allowMixedContent !== false || config.server?.androidScheme !== 'https' || config.server?.cleartext !== false || config.server?.url !== undefined || config.server?.allowNavigation?.length !== 0 || config.plugins?.CapacitorHttp?.enabled !== false) throw new Error('Unexpected native trial host policy');
       run('npm', ['run', 'build:android']);
       run('node', ['scripts/check-bundle.mjs']);
       run('npm', ['run', 'size']);

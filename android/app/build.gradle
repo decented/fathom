@@ -23,11 +23,11 @@ android {
     compileSdk = rootProject.ext.compileSdkVersion
     testBuildType = project.findProperty('fathomTestBuildType') ?: 'debug'
     defaultConfig {
-        applicationId "org.fathom.trial"
+        applicationId "org.decented.fathom"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode = (project.findProperty('fathomVersionCode') ?: '1').toInteger()
-        versionName "0.2.0-android-trial"
+        versionName "0.2.0"
         buildConfigField 'String', 'FATHOM_SOURCE_COMMIT', "\"${fathomSourceCommit}\""
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {

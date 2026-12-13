@@ -13,4 +13,4 @@ In this version:
 
 Network use: besides the signer relays used to sign in, the app contacts only the family relays and media servers that are set up in it, the pages and AI services a guardian asks it to read or send to, and, only if an adult turns timestamping on, public timestamp calendars and block explorers. It has no analytics, advertising, crash reporting or update check, and it uses no Google Play services or Firebase.
 
-This is an early trial build and its name and application id are provisional. Fathom is free software under the MIT licence.
+This is an early version. Fathom is free software under the MIT licence.

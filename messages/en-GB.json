@@ -239,7 +239,7 @@
   "setup.signin.confirm.yes": "Yes, that’s me",
   "setup.signin.confirm.no": "No",
   "setup.signin.declined.title": "Not signed in",
-  "setup.signin.declined.body": "If this isn’t you, open My Signet, go to Connections and forget Fathom Trial, then try again.",
+  "setup.signin.declined.body": "If this isn’t you, open My Signet, go to Connections and forget Fathom, then try again.",
   "setup.signin.already.title": "Already set up on this device",
   "setup.signin.already.body": "This Signet identity already has a profile on this device. Choose it from the list of people instead of setting it up again.",
   "setup.allow.title": "Turn on “Allow always” in Signet",

@@ -58,7 +58,7 @@ class SignerManifestTest {
 
     @Test fun theCompiledVariantKeepsItsOwnApplicationIdDebugStatusAndCanonicalPinFirst() {
         // This runs for every unit-test variant. It supplies compiled evidence only for the variant actually executed.
-        val variants = mapOf("debug" to ("org.fathom.trial.debug" to true), "release" to ("org.fathom.trial" to false), "fathomFixture" to ("org.fathom.trial.fathomfixture" to true), "fathomRecovery" to ("org.fathom.trial.recoveryfixture" to true))
+        val variants = mapOf("debug" to ("org.decented.fathom.debug" to true), "release" to ("org.decented.fathom" to false), "fathomFixture" to ("org.decented.fathom.fathomfixture" to true), "fathomRecovery" to ("org.decented.fathom.recoveryfixture" to true))
         val expected = variants[BuildConfig.BUILD_TYPE] ?: error("Unexpected build type: ${BuildConfig.BUILD_TYPE}")
         assertEquals(expected.first, BuildConfig.APPLICATION_ID)
         assertEquals(expected.second, BuildConfig.DEBUG)

@@ -109,9 +109,9 @@ describe('app identifiers per target', () => {
   const capacitor = json('capacitor.config.json');
   const gradle = text('android/app/build.gradle');
   it('keeps the ordinary Android id and exact debug suffix, with separately explicit local fixture and recovery variants', () => {
-    expect(capacitor['appId']).toBe('org.fathom.trial');
+    expect(capacitor['appId']).toBe('org.decented.fathom');
     expect(gradle).toContain('namespace = "org.fathom.trial"');
-    expect(gradle).toContain('applicationId "org.fathom.trial"');
+    expect(gradle).toContain('applicationId "org.decented.fathom"');
     // Preserve the original debug-only suffix clause, rather than accepting an arbitrary second suffix.
     expect(gradle).toMatch(/debug \{\s*applicationIdSuffix "\.debug"\s*\}/);
     const debug = block(gradle, /\n\s*debug \{/);
@@ -139,8 +139,8 @@ describe('app identifiers per target', () => {
       expect(text(`android/app/src/${variant}/res/values/strings.xml`)).toContain(`<string name="app_name">${label}</string>`);
       expect(text(`android/app/src/${variant}/res/values/strings.xml`)).toContain(`<string name="title_activity_main">${label}</string>`);
     }
-    expect(text('android/app/src/main/res/values/strings.xml')).toContain('<string name="app_name">Fathom Trial</string>');
-    expect(text('android/app/src/main/res/values/strings.xml')).toContain('<string name="title_activity_main">Fathom Trial</string>');
+    expect(text('android/app/src/main/res/values/strings.xml')).toContain('<string name="app_name">Fathom</string>');
+    expect(text('android/app/src/main/res/values/strings.xml')).toContain('<string name="title_activity_main">Fathom</string>');
   });
   it('differs between Android and the desktop apps', () => {
     expect(capacitor['appId']).not.toBe(base['identifier']);

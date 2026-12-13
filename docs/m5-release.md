@@ -43,7 +43,7 @@ ANDROID_HOME=/path/to/sdk JAVA_HOME=/path/to/jdk-21 \
 
 **`npm run apk:trial` never uses this signing.** It deletes any earlier `app-release-unsigned.apk`, runs Gradle without `FATHOM_SIGNING_PROPERTIES` and with `-PfathomSigningProperties=` (empty, which overrides a `gradle.properties`), stops if Gradle made no unsigned APK, then signs that file with the trial identity. A release with the file named is a separate command (above). The trial signing folder is validated against the canonical paths of this repository and its worktrees. Each trial locks the checkout and signing folder, reserves its version code before signing, and exposes the APK only after signature verification.
 
-Identifiers, unchanged: the Android application id is `org.fathom.trial` (`.debug` is added to ordinary debug builds; the explicit local-only `fathomFixture` build type uses `.fathomfixture` and `fathomRecovery` uses `.recoveryfixture`); the final id and name are the owner's decision (question 8 of the build plan (not published)).
+Identifiers: the Android application id is `org.decented.fathom` and the app name is Fathom. They were `org.fathom.trial` and Fathom Trial until 13 December 2026, and the class namespace is still `org.fathom.trial` (`.debug` is added to ordinary debug builds; the explicit local-only `fathomFixture` build type uses `.fathomfixture` and `fathomRecovery` uses `.recoveryfixture`).
 
 ### F-Droid: reproducible-build note
 
@@ -137,12 +137,12 @@ Before calling a release done, on Android 8 and on a current phone, open the pac
 
 ## Isolated local signer fixture variant
 
-The explicit `fathomFixture` build type derives debug settings while keeping ordinary debug/release packaging and query files unchanged. It uses `org.fathom.trial.fathomfixture`, its own labels and manifest queries, and the existing configured debug signer pin. It is a TEST fixture, not the final release identity. Source review alone does not prove effective DEBUG/signing, provider selection, merged resources or absence of custom CA material. See `m5-signer-fixture.md` for exact scope and outstanding artifact evidence.
+The explicit `fathomFixture` build type derives debug settings while keeping ordinary debug/release packaging and query files unchanged. It uses `org.decented.fathom.fathomfixture`, its own labels and manifest queries, and the existing configured debug signer pin. It is a TEST fixture, not the final release identity. Source review alone does not prove effective DEBUG/signing, provider selection, merged resources or absence of custom CA material. See `m5-signer-fixture.md` for exact scope and outstanding artifact evidence.
 
 ## Disposable recovery rehearsal variant (12 November)
 
 `fathomRecovery` is an explicit local TEST build type derived from debug, with
-package `org.fathom.trial.recoveryfixture` and label `Fathom (Recovery TEST)`.
+package `org.decented.fathom.recoveryfixture` and label `Fathom (Recovery TEST)`.
 Its own manifest queries permit the configured fixture/debug signer; it adds no
 custom CA overlay. It installs beside retained adult fixture and ordinary-debug
 child profiles so the recovery rehearsal can use a different TEST identity and

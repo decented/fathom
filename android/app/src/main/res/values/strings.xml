@@ -1,9 +1,9 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">Fathom Trial</string>
-    <string name="title_activity_main">Fathom Trial</string>
-    <string name="package_name">org.fathom.trial</string>
-    <string name="custom_url_scheme">org.fathom.trial</string>
+    <string name="app_name">Fathom</string>
+    <string name="title_activity_main">Fathom</string>
+    <string name="package_name">org.decented.fathom</string>
+    <string name="custom_url_scheme">org.decented.fathom</string>
     <!-- Channel names the system settings show until the page passes the person's own language. -->
     <string name="reminder_channel_calendar">Calendar reminders</string>
     <string name="reminder_channel_deadlines">Deadline reminders</string>

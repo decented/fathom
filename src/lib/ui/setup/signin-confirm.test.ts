@@ -25,7 +25,7 @@ describe('the "Is this you?" question at the first NIP-55 sign-in', () => {
 
   it('after a no, the screen says what to do about the grant in My Signet, in a message', () => {
     const m = messages as unknown as Record<string, string>;
-    expect(m['setup.signin.declined.body']).toBe('If this isn’t you, open My Signet, go to Connections and forget Fathom Trial, then try again.');
+    expect(m['setup.signin.declined.body']).toBe('If this isn’t you, open My Signet, go to Connections and forget Fathom, then try again.');
     expect(screen).toContain("t('setup.signin.declined.body')");
     expect(screen).toMatch(/r\.error === 'AbortError' && declined\) \{[^}]*phase = \{ kind: 'declined' \}/);
   });

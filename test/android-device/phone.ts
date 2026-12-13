@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 // Drives the debug app on a USB phone for test/android-device: adb for the system (install state, reverse ports, the document picker, screenshots) and the
 // WebView's DevTools socket for the page (a debug build is inspectable; a release never is). ANDROID_SERIAL picks the phone; ANDROID_HOME finds adb.
-export const PACKAGE = 'org.fathom.trial.debug';
+export const PACKAGE = 'org.decented.fathom.debug';
 const ADB = join(process.env['ANDROID_HOME'] ?? '', 'platform-tools/adb');
 const SERIAL = process.env['ANDROID_SERIAL'] ?? '';
 // The same helpers the desktop probe build injects (src-tauri/probes/control.js), so a step reads the same on both shells.

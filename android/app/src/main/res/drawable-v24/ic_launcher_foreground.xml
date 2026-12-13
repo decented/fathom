@@ -1,5 +1,8 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="512" android:viewportHeight="512">
+<!-- Scaled about the centre so the waves stay inside the 66dp safe zone that round launcher icons keep. -->
+<group android:scaleX="0.7" android:scaleY="0.7" android:translateX="76.8" android:translateY="62.8">
 <path android:fillColor="#00000000" android:strokeColor="#ffffff" android:strokeWidth="28" android:strokeLineCap="round" android:pathData="M96,196c40,-36 80,-36 120,0s80,36 120,0 56,-26 80,-8"/>
 <path android:fillColor="#00000000" android:strokeColor="#ffffff" android:strokeAlpha="0.8" android:strokeWidth="28" android:strokeLineCap="round" android:pathData="M96,276c40,-36 80,-36 120,0s80,36 120,0 56,-26 80,-8"/>
 <path android:fillColor="#00000000" android:strokeColor="#ffffff" android:strokeAlpha="0.6" android:strokeWidth="28" android:strokeLineCap="round" android:pathData="M96,356c40,-36 80,-36 120,0s80,36 120,0 56,-26 80,-8"/>
+</group>
 </vector>

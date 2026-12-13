@@ -20,7 +20,7 @@ use Fathom's encrypted export to move or recover a family.
 
 ## Try it
 
-Install the signed Fathom Trial APK on Android 8 or later, with an up-to-date
+Install the signed Fathom APK on Android 8 or later, with an up-to-date
 Android System WebView. Initial emulator verification uses Android 16 and WebView
 133. Physical checks also pass on a Pixel 8 with Android 17/Vanadium 156
 and a OnePlus 8T with Android 14/WebView 155. These cover launch and layout,
@@ -29,7 +29,7 @@ save/cancel with exact readback. Real Signet pairing still needs a manual
 trial. Mode 2 between the app and a browser device was trialled on the Pixel 8
 (see "Mode 2 trial on a phone").
 
-Open Fathom Trial and choose **Set up Fathom**. Connect your real My Signet using
+Open Fathom and choose **Set up Fathom**. Connect your real My Signet using
 the existing NIP-46 pairing flow; after approving in My Signet, return to Fathom.
 If you have already started your family in the browser, export an encrypted
 backup there and choose **Restore from file** on Android instead of creating a
@@ -105,8 +105,9 @@ or publish step.
 A release with a signing identity of its own, kept outside the repository and read by
 Gradle itself, is described in `docs/m5-release.md`; the trial builder does not use it (it removes the earlier unsigned APK and runs Gradle with that signing switched off).
 
-The stable trial package ID is `org.fathom.trial`; it is separate from the older
-prototype's package. Release APKs disable WebView debugging and bridge logging.
+The package ID is `org.decented.fathom`, for a trial and a release alike. They are signed
+with different identities, so neither can update the other. Trials 1 to 39 were a separate
+app, `org.fathom.trial`. Kotlin and Java classes keep the `org.fathom.trial` namespace. Release APKs disable WebView debugging and bridge logging.
 Native HTTP interception stays disabled; network calls keep using `fetch`.
 
 ## Mode 2 in the app
@@ -329,7 +330,7 @@ The app can sign in and sign through My Signet on the phone over NIP-55, when th
 
 ## Debug builds
 
-A debug build installs as `org.fathom.trial.debug`, beside a signed trial. Its
+A debug build installs as `org.decented.fathom.debug`, beside a signed trial. Its
 WebView can be inspected over adb (as its data already can, with `run-as`); a
 release never can. Its network security config is the platform default, plus,
 only when the build names one with `-PfathomDebugCa=<cert.pem>` (or
@@ -365,4 +366,4 @@ debug build above is not checked.
 The spec starts the app with its data cleared, removes its `adb reverse` rules
 and the pushed file, and writes screenshots and `mode2-evidence.json` to the
 evidence folder. Uninstall the debug app afterwards
-(`adb uninstall org.fathom.trial.debug`).
+(`adb uninstall org.decented.fathom.debug`).

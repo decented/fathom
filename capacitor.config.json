@@ -1,6 +1,6 @@
 {
-  "appId": "org.fathom.trial",
-  "appName": "Fathom Trial",
+  "appId": "org.decented.fathom",
+  "appName": "Fathom",
   "webDir": "build",
   "loggingBehavior": "none",
   "android": {
