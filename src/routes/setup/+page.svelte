@@ -35,6 +35,20 @@
     };
   });
 
+  // Tab can leave the explanation below the screen when the link itself is already in view.
+  // Wait for the browser's focus scroll. In a short window leave the link itself in view first.
+  function showDeviceChoice(event: FocusEvent): void {
+    const link = event.currentTarget as HTMLAnchorElement;
+    requestAnimationFrame(() => {
+      if (document.activeElement !== link || !link.matches(':focus-visible')) return;
+      const choice = link.parentElement;
+      if (!choice) return;
+      const ring = parseFloat(getComputedStyle(choice).scrollMarginTop);
+      const target = choice.getBoundingClientRect().height + ring <= window.innerHeight ? choice : link;
+      target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+  }
+
   function showChoices(): void {
     first.focus({ preventScroll: true });
     first.scrollIntoView({ block: 'start' });
@@ -62,8 +76,8 @@
   <ul id="setup-choices" class="choices">
     <li><a class="button primary" bind:this={first} href="/setup/sign-in">{t('setup.choice.new')}</a></li>
     {#if canScanSetupCode(navigator.userAgent)}
-      <li>
-        <a class="button add-device" href="/setup/device" aria-describedby="add-device-help">{t('setup.device.target.title')}</a>
+      <li class="device-choice">
+        <a class="button" href="/setup/device" aria-describedby="add-device-help" onfocus={showDeviceChoice}>{t('setup.device.target.title')}</a>
         <p id="add-device-help" class="help">{t('setup.choice.deviceHelp')}</p>
       </li>
     {/if}
@@ -97,10 +111,7 @@
   }
   .primary { scroll-margin-top: .5rem; }
 
-  /* Keep the short explanation in view when Tab reaches the second choice at large text sizes. */
-  .add-device {
-    scroll-margin-bottom: min(5rem, 45vh);
-  }
+  .device-choice { scroll-margin-top: var(--ring-room); }
   #add-device-help {
     text-align: center;
   }

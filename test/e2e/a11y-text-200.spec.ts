@@ -55,8 +55,16 @@ test('a welcome screen with the first choice below the fold offers a keyboard sh
   await expect(first).toBeFocused();
   await expect(first).toBeInViewport({ ratio: 1 });
   await expect(page).toHaveURL(/\/setup$/);
+  // Leave the second link at the bottom of the screen, with its description just below the fold.
+  const add = page.getByRole('link', { name: 'Set up this device', exact: true });
+  const hint = page.locator('#add-device-help');
+  await add.evaluate(link => window.scrollBy({ top: link.getBoundingClientRect().bottom - innerHeight + 4, behavior: 'instant' }));
+  await expect(add).toBeInViewport({ ratio: 1 });
+  await expect(hint).not.toBeInViewport({ ratio: 1 });
   await page.keyboard.press('Tab');
-  await expect(page.getByRole('link', { name: 'Set up this device', exact: true })).toBeFocused();
+  await expect(add).toBeFocused();
+  await expect(add).toBeInViewport({ ratio: 1 });
+  await expect(hint).toBeInViewport({ ratio: 1 });
   await page.setViewportSize({ width: 1280, height: 900 });
   await setText(page, 100);
   await expect(jump).toHaveCount(0);
@@ -79,6 +87,20 @@ test('the welcome screen explains how to add this device at 200% text on a small
   await expect(add).toBeFocused();
   await expect(add).toBeInViewport({ ratio: 1 });
   await expect(help).toBeInViewport({ ratio: 1 });
+  // Moving back from Restore must keep the whole explanation in view too, even if just the link was already visible.
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('link', { name: 'Restore from a file', exact: true })).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(add).toBeFocused();
+  await expect(add).toBeInViewport({ ratio: 1 });
+  await expect(help).toBeInViewport({ ratio: 1 });
+  // When there is too little height for both, keep the focused link fully visible.
+  await page.setViewportSize({ width: 320, height: 240 });
+  await page.getByRole('link', { name: 'Set up Fathom', exact: true }).focus();
+  await add.evaluate(link => window.scrollBy({ top: link.getBoundingClientRect().top - innerHeight + 40, behavior: 'instant' }));
+  await page.keyboard.press('Tab');
+  await expect(add).toBeFocused();
+  await expect(add).toBeInViewport({ ratio: 1 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.keyboard.press('Enter');
   await expect(page).toHaveURL(/\/setup\/device$/);
