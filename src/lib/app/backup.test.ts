@@ -3,7 +3,7 @@ import { CATCH_UP_PROGRESS_NAME, readSignerConnection, SESSION_KEY_NAME, writeNi
 import { addChild, ADA, familyWorld, type FamilyWorld, GUARDIAN_ANSWERS, SAM, startAdd, until } from '../../../test/fakes/family-world';
 import { withDamagedBlob } from '../../../test/fixtures/damaged-export';
 import { fakeSigner } from '../../../test/fake-signer';
-import { type ExportSource, itemKey, newDeviceKey, readExportHeader, rootFingerprint, rootKeyName, type Store, wireJson, writeExport, writeExportTo } from '../core';
+import { type ExportSource, itemKey, memoryStore, newDeviceKey, readExportHeader, rootFingerprint, rootKeyName, type Store, wireJson, writeExport, writeExportTo } from '../core';
 import { abandonRestore, anchorOf, type AnchorChoice, makeExport, measureContents, noteExported, readBackExport, readRecoverNote, corruptNoteMoot, RECOVERY_ID, recoverRestored, restoredRole, restoreFromFile, type RestoreHooks, type RestoreOutcome, restoreOf, type RestorePorts, resumeRecovery, stopFinishingRestore, verifyExport } from './backup';
 import { type RekeyPorts, rekeyProfile } from './rekey';
 import { childDevicesBoundBy, pendingCuts, removeChildDevice } from './child-devices';
@@ -1011,6 +1011,51 @@ describe('what a restore keeps (spec 05 §9; review L4, L11)', () => {
     expect(restoredRole(rec(1, 0))).toBe('adult');
     expect(restoredRole(rec(1, 1))).toBe('guardian');
     expect(restoredRole(rec(2, 0))).toBe('guardian');
+  });
+});
+
+describe('size warning before an in-memory export', () => {
+  it('counts UTF-8 bytes, line breaks and a duplicate parked event just once', async () => {
+    const store = memoryStore();
+    const row = { id: 'a', wire: 'é', author: 'b', reason: 'later', since: 1, nextRetry: null };
+    vi.spyOn(store, 'readAll').mockResolvedValue({
+      events: [{ ...row, kind: 1, authored: true, c: null, v: null, storedAt: 1 }],
+      parked: [row, { ...row, id: 'c', wire: '風' }],
+      outbox: [],
+      blobHashes: [],
+    });
+    expect(await measureContents(store)).toBe(7);
+  });
+
+  it('measures held attachments in bounded metadata reads without opening the payloads', async () => {
+    const store = memoryStore();
+    const blobs = Array.from({ length: 513 }, (_, i) => ({ sha256: String(i).padStart(64, '0'), bytes: new Uint8Array(16 + i), servers: {} }));
+    await store.commit({ blobs: { put: blobs } });
+    const metadata = vi.spyOn(store, 'blobMetadata');
+    const read = vi.spyOn(store, 'blob');
+    expect(await measureContents(store)).toBe(blobs.reduce((n, row) => n + row.bytes.length, 0));
+    expect(read).not.toHaveBeenCalled();
+    expect(metadata.mock.calls.flatMap(([hashes]) => hashes)).toEqual(blobs.map((b) => b.sha256));
+    expect(metadata.mock.calls.every(([hashes]) => hashes.length <= 256)).toBe(true);
+  });
+
+  it('can still measure the stored bytes if the derived sizes are missing, invalid or unreadable', async () => {
+    const store = memoryStore();
+    await store.commit({ blobs: { put: [
+      { sha256: 'a', bytes: new Uint8Array(11), servers: {} },
+      { sha256: 'b', bytes: new Uint8Array(17), servers: {} },
+    ] } });
+    const a = { sha256: 'a', size: 11, servers: {} };
+    const meta = vi.spyOn(store, 'blobMetadata');
+    meta.mockResolvedValueOnce([a]);
+    expect(await measureContents(store)).toBe(28);
+    meta.mockResolvedValueOnce([a, { ...a, sha256: 'b', size: -1 }]);
+    expect(await measureContents(store)).toBe(28);
+    meta.mockResolvedValueOnce([a, a]);
+    expect(await measureContents(store)).toBe(28);
+    meta.mockRejectedValueOnce(new Error('Size index unavailable'));
+    expect(await measureContents(store)).toBe(28);
+    expect(meta).toHaveBeenCalledTimes(4);
   });
 });
 

@@ -147,17 +147,35 @@ export async function readBackWritten(source: ExportSource, written: Pick<Export
   return found !== null && found.events === written.events && found.blobs === written.blobs;
 }
 
-/** The bytes this profile's store would put in a file (event lines and blob bytes), for the 500 MB warning (05 §9): measured one blob at a time, so nothing big is held. */
+/**
+ * Approximate contents of this profile for the large-file warning (05 §9). The device's
+ * storage estimate covers other profiles too and may be unavailable. Use the derived sizes
+ * here only. The export still reads and verifies each attachment from the actual bytes.
+ */
 export async function measureContents(store: Store): Promise<number> {
   const all = await store.readAll();
   let bytes = 0;
   const seen = new Set<string>();
-  for (const r of [...all.events, ...all.parked]) {
-    if (seen.has(r.id)) continue;
-    seen.add(r.id);
-    bytes += r.wire.length + 1;
+  const encoder = new TextEncoder();
+  for (const rows of [all.events, all.parked]) {
+    for (const r of rows) {
+      if (seen.has(r.id)) continue;
+      seen.add(r.id);
+      bytes += encoder.encode(r.wire).byteLength + 1;
+    }
   }
-  for (const sha of all.blobHashes) bytes += (await store.blob(sha))?.bytes.length ?? 0;
+  // Bound the number of outstanding requests in the IndexedDB transaction.
+  const batch = 256;
+  for (let start = 0; start < all.blobHashes.length; start += batch) {
+    const hashes = all.blobHashes.slice(start, start + batch).sort();
+    const sizes = await store.blobMetadata(hashes).catch(() => []);
+    if (sizes.length === hashes.length && sizes.every((row, i) => row.sha256 === hashes[i] && Number.isSafeInteger(row.size) && row.size >= 0)) {
+      for (const row of sizes) bytes += row.size;
+    } else {
+      // A missing or damaged index must not prevent a backup. Read this batch one blob at a time.
+      for (const hash of hashes) bytes += (await store.blob(hash))?.bytes.byteLength ?? 0;
+    }
+  }
   return bytes;
 }
 

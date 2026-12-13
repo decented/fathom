@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { tick } from 'svelte';
+  import ConfirmDialog from '../log/ConfirmDialog.svelte';
   import { cryptoRng, systemClock } from '../../core';
   import { exportFileName } from '../../platform/browser/files';
   import { beginDeviceExport, type DeviceExport, type SavedFile } from '../device-files';
@@ -12,13 +14,23 @@
 
   // Export now (spec 05 §9, 15 §5; plan Task 20). The file is written a chunk at a time from the open profile, read back and checked before anyone is told it is saved, then saved
   // as `fathom-<date>.fathom` (a browser's download, or the save the app's dialog chose), and the time is noted for the reminder. The export code is loaded when the button is pressed, not with the page.
-  // Above 500 MB (a guess from what the browser says this site stores, and then from the file itself) the person is warned where the file is kept whole until it is saved.
+  // Warn before an in-memory save based on this profile, then report the size of the verified file.
   let { onsaved }: { onsaved?: () => void } = $props();
-
-  const WARN_BYTES = 500 * 1024 * 1024;
 
   type View = { kind: 'idle' } | { kind: 'busy' } | { kind: 'warn'; bytes: number } | { kind: 'saved'; name: string | null; bytes: number; large: boolean; damaged: number; noted: boolean } | { kind: 'problem'; why: MessageId };
   let view = $state.raw<View>({ kind: 'idle' });
+
+  let exportButton = $state<HTMLButtonElement>();
+
+  async function finishWarning(proceed: boolean): Promise<void> {
+    if (view.kind !== 'warn') return;
+    if (proceed) void exportNow(true);
+    else view = { kind: 'idle' };
+    await tick();
+    exportButton?.focus({ preventScroll: true });
+    // Escape can restore focus before the page settles, behind the phone navigation.
+    exportButton?.scrollIntoView({ behavior: 'instant', block: 'nearest' });
+  }
 
   const size = (bytes: number): string => {
     const p = sizeParts(bytes);
@@ -38,15 +50,10 @@
     try {
       const backup = await import('../../app/backup');
       if (!confirmed && keepsFileWhole(import.meta.env.VITE_FATHOM_TARGET)) {
-        // What the browser says the whole site stores is only an upper bound (it counts every profile on this device and the exchange), so it decides nothing alone: this profile's own
-        // contents are measured when the bound is over the limit, and the warning is about those.
-        const used = (await window.navigator.storage?.estimate?.())?.usage ?? 0;
-        if (used > WARN_BYTES) {
-          const own = await session.withHost((host) => backup.measureContents(host.store));
-          if (own > WARN_BYTES) {
-            view = { kind: 'warn', bytes: own };
-            return;
-          }
+        const own = await session.withHost((host) => backup.measureContents(host.store));
+        if (own > backup.EXPORT_WARN_BYTES) {
+          view = { kind: 'warn', bytes: own };
+          return;
         }
       }
       let file: DeviceExport | null = null;
@@ -76,11 +83,12 @@
 
 <p>{t(shell.snap.profile?.role === 'adult' ? 'solo.backupHelp' : 'backup.exportHelp')}</p>
 {#if view.kind === 'warn'}
-  <p class="warn" role="alert">{t('backup.largeWarn', { size: size(view.bytes) })}</p>
+  <ConfirmDialog title={t('backup.largeTitle')} message={t('backup.largeWarn', { size: size(view.bytes) })}
+    confirmLabel={t('backup.exportAnyway')} onconfirm={() => void finishWarning(true)} oncancel={() => void finishWarning(false)} />
 {/if}
 <div class="actions">
-  <button type="button" class="primary" aria-disabled={view.kind === 'busy'} onclick={() => void exportNow(view.kind === 'warn')}>
-    {view.kind === 'warn' ? t('backup.exportAnyway') : t('backup.exportNow')}
+  <button type="button" class="primary" bind:this={exportButton} aria-disabled={view.kind === 'busy'} onclick={() => void exportNow(false)}>
+    {t('backup.exportNow')}
   </button>
 </div>
 <p role="status" class="ok">

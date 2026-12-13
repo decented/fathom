@@ -27,8 +27,13 @@
 
 <style>
   dialog {
-    max-width: min(28rem, calc(100vw - 2rem));
-    padding: 1.25rem;
+    /* A modal sits above both bars. Reserve room for its focus ring, not the page navigation. */
+    --bar-top: 0px;
+    --bar-bottom: 0px;
+    max-width: min(28rem, 100vw - 24px);
+    max-height: calc(100% - 24px);
+    padding: min(1.25rem, 4vmin);
+    overflow-wrap: anywhere;
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--surface);
@@ -37,15 +42,22 @@
   dialog::backdrop {
     background: rgb(0 0 0 / 0.5);
   }
-  p {
-    overflow-wrap: anywhere;
-    margin: 0 0 1rem;
+  dialog h2 {
+    margin: 0 0 min(0.5em, 12px);
   }
-  .actions {
+  p {
+    margin: 0 0 min(1rem, 16px);
+  }
+  dialog .actions {
     display: flex;
-    gap: 0.75rem;
+    margin: 0;
+    gap: min(0.75rem, 12px);
     justify-content: flex-end;
     flex-wrap: wrap;
+  }
+  .actions button {
+    max-width: 100%;
+    padding-inline: min(1rem, 16px);
   }
   /* More specific than `.settings button.danger` (outlined, red text), which reaches this dialog's button inside Settings and made its label red on red. */
   .actions button.danger {

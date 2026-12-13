@@ -4,7 +4,7 @@ import { expect, test } from './base';
 import { expectNoSeriousViolations } from './axe';
 import { makeFixture, tempDir } from './fixtures/exports';
 import { deviceKeys } from './fixtures/two-device';
-import { exportToFile, firstRun, nav, png, restoreFile, startRestore, writeEntry } from './helpers';
+import { exportToFile, firstRun, nav, plantBlobsIn, png, profileDatabases, restoreFile, startRestore, writeEntry } from './helpers';
 
 // Plan Task 21 round 2: export from one browser, restore into another with no storage in common (spec 05 §9), and the anchor question when the file names another managing guardian
 // (spec 01 §3, 05 §9). The first test exports a real profile made in the browser; the second restores a file made in Node with the real core and the fake My Signet
@@ -219,6 +219,109 @@ test('restore a file whose managing guardian is someone else: the anchor questio
   // Not the managing guardian, so the recovery ends without listing the device itself (the managing guardian's profile does that), and new entries are taken.
   await expect(page.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0);
   await writeEntry(page, { title: 'After the restore', text: 'Written after trusting Casey.' });
+});
+
+for (const failure of ['refuses', 'never answers'] as const) {
+  test(`export still saves and restores the entry if the browser storage estimate ${failure}`, async ({ page, browser, baseURL }) => {
+    await firstRun(page, { name: 'Alex' });
+    await writeEntry(page, { title: 'Wind on the hill', text: 'We flew the kite.' });
+    await nav(page, '/settings');
+    await page.locator('a[href="/settings/backup"]').first().click();
+    const start = page.getByRole('button', { name: 'Export now' });
+    await expect(start).toBeEnabled();
+    await page.evaluate((mode) => {
+      Object.defineProperty(navigator.storage, 'estimate', {
+        configurable: true,
+        value: async () => {
+          if (mode === 'refuses') throw new TypeError('Usage unavailable');
+          return new Promise<StorageEstimate>(() => {});
+        },
+      });
+    }, failure);
+    const [download] = await Promise.all([page.waitForEvent('download', { timeout: 12_000 }), start.click()]);
+    expect(await download.failure()).toBeNull();
+    const file = `${tempDir('export-without-estimate')}/${download.suggestedFilename()}`;
+    await download.saveAs(file);
+    await expect(page.getByText(/^Saved fathom-.*\.fathom/)).toBeVisible();
+    await expect(page.locator('section[aria-labelledby="last-h"] p')).toContainText('Last export');
+
+    const fresh = await browser.newContext({ baseURL });
+    try {
+      const restored = await fresh.newPage();
+      await restoreFile(restored, file);
+      await nav(restored, '/log');
+      await restored.getByRole('link', { name: /Wind on the hill/ }).click();
+      await expect(restored.getByText('We flew the kite.', { exact: true })).toBeVisible();
+    } finally {
+      await fresh.close();
+    }
+  });
+}
+
+test('a large backup warns in a dialog, returns focus on Escape and exports only after confirmation', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 710 });
+  await firstRun(page, { name: 'Alex' });
+  // Give the size check a large estimate without allocating half a gigabyte in every browser run.
+  // The export itself must still read and verify the actual, small payload.
+  const [profile] = await profileDatabases(page);
+  await plantBlobsIn(page, profile!, { count: 1, seed: 'sample', whole: true });
+  await page.evaluate(async (name) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const q = indexedDB.open(name);
+      q.onsuccess = () => resolve(q.result);
+      q.onerror = () => reject(q.error);
+    });
+    try {
+      const tx = db.transaction('blob-meta', 'readwrite');
+      const cursor = tx.objectStore('blob-meta').openCursor();
+      cursor.onsuccess = () => {
+        const row = cursor.result;
+        if (row) row.update({ ...row.value, size: 505 * 1024 * 1024 });
+      };
+      await new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+      });
+    } finally {
+      db.close();
+    }
+  }, profile!);
+  await nav(page, '/settings');
+  await page.locator('a[href="/settings/backup"]').first().click();
+  await page.evaluate(() => { document.documentElement.style.fontSize = '200%'; });
+  let downloads = 0;
+  page.on('download', () => { downloads++; });
+  const start = page.getByRole('button', { name: 'Export now' });
+  await start.focus();
+  await page.keyboard.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Large backup' });
+  await expect(dialog).toBeVisible({ timeout: 5000 });
+  await expect(dialog).toHaveAccessibleDescription(/505 MB.*memory/);
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await expect(dialog.getByRole('heading')).toBeInViewport({ ratio: 1 });
+  await expect(dialog.getByRole('button', { name: 'Export anyway' })).toBeInViewport({ ratio: 1 });
+  await expectNoSeriousViolations(page, 'Large backup confirmation');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(start).toBeFocused();
+  await expect.poll(() => start.evaluate((button) => {
+    const box = button.getBoundingClientRect();
+    return [box.top + 1, box.bottom - 1].every((y) => button.contains(document.elementFromPoint(box.x + box.width / 2, y)));
+  })).toBe(true);
+  await expect(page.getByText('You have not exported yet.')).toBeVisible();
+  expect(downloads).toBe(0);
+  await page.keyboard.press('Enter');
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await page.keyboard.press('Tab');
+  const confirm = dialog.getByRole('button', { name: 'Export anyway' });
+  await expect(confirm).toBeFocused();
+  await expect(confirm).toBeInViewport({ ratio: 1 });
+  const [download] = await Promise.all([page.waitForEvent('download'), page.keyboard.press('Enter')]);
+  expect(await download.failure()).toBeNull();
+  await expect(dialog).toHaveCount(0);
+  await expect(start).toBeFocused();
+  await expect(page.getByText(/^Saved fathom-.*\.fathom/)).toBeVisible();
+  expect(downloads).toBe(1);
 });
 
 // Fail one device setting, leaving the encrypted backup and the rest of IndexedDB available.
