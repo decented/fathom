@@ -169,7 +169,7 @@ The02§3 domain prefix is exact UTF8; code and x-only device key are raw bytes. 
 ## 9. Platform and quality
 
 - Bundle-size budget (decided here): initial JavaScript ≤ 250 KB gzipped; CI fails above it.
-- Accessibility checks (axe), in light and dark, with zero serious or critical findings, on: first run (every step), the lock, the profile picker and the hand-over; Today; Log (list, new entry with media, recording, saved entry, photo viewer, edit, delete); guided sessions, including the youngest band; Plan (list, project and to-do pages); Calendar (every view, event pages, capture from a post, community calendars); Settings and every Settings page, including a child's; Timeline with portfolios and the evidence file screen; `/verify` (nothing chosen, a file with no problems, a file with a problem); Backup, Restore and the forgotten-lock flow. WCAG 2.2 `target-size` is part of the axe run (axe leaves it off by default; the suite switches it on and fails if it did not run). Text that axe cannot resolve (over the paper texture, partly covered, short SVG text) is measured from computed colours and held to the same ratio. At 360 CSS pixels wide the axe check covers the Welcome screen, the five main screens, Calendar, New event, new entry, every Settings section, a solo adult's Family and add-someone pages, and the Undo toast over a taller bottom bar. Not yet covered at 360 px: Backup, Restore and the forgotten-lock flow (a gap). A keyboard run on a phone checks that the focus is drawn and not behind a fixed bar. A keyboard-only run through the first-run flow checks the focus indicator at every stop.
+- Accessibility checks (axe), in light and dark, with zero serious or critical findings, on: first run (every step), the lock, the profile picker and the hand-over; Today; Log (list, new entry with media, recording, saved entry, photo viewer, edit, delete); guided sessions, including the youngest band; Plan (list, project and to-do pages); Habits (empty, with ticked days, the edit form) and Today with habits, at desktop and phone widths; Calendar (every view, event pages, capture from a post, community calendars); Settings and every Settings page, including a child's; Timeline with portfolios and the evidence file screen; `/verify` (nothing chosen, a file with no problems, a file with a problem); Backup, Restore and the forgotten-lock flow. WCAG 2.2 `target-size` is part of the axe run (axe leaves it off by default; the suite switches it on and fails if it did not run). Text that axe cannot resolve (over the paper texture, partly covered, short SVG text) is measured from computed colours and held to the same ratio. At 360 CSS pixels wide the axe check covers the Welcome screen, the five main screens, Calendar, New event, new entry, every Settings section, a solo adult's Family and add-someone pages, and the Undo toast over a taller bottom bar. Not yet covered at 360 px: Backup, Restore and the forgotten-lock flow (a gap). A keyboard run on a phone checks that the focus is drawn and not behind a fixed bar. A keyboard-only run through the first-run flow checks the focus indicator at every stop.
 - Opening a profile of 5,000 facts (unlock to Today rendered) takes about 3 seconds or less on a mid-range laptop (target, decided here; M2 measured about 1.3 s). CI fails above 10 seconds, the median of three, because CI machines vary.
 - The production build never contains the test signer; a bundle check fails the build if it does. (decided 2026-11-10, review round; as built after an independent review in November 2026): the Android route runs the same check straight after the web build and before the assets are copied; a test-signer or Join-trace build is refused unless `FATHOM_TEST_BUILD=1` is set (the fixture and trial recipes set it), and `assembleRelease` reads the build marker and refuses a test-signer marker (the Gradle guard is written but has not been run). `VITE_FATHOM_JOIN_TRACE` is pinned at build time and recorded in the build marker. The desktop release build refuses probe variables in its environment. Open: the desktop shell still accepts a Join-trace marker when `FATHOM_TEST_BUILD=1` is set.
 - Recovery, child-device closing and first-device binding load canonical recovery operations only on request. The restore marker remains available without loading those operations. Closing during deliberately delayed module loading refuses all three before creating signing/Store work; removing the post-import open/writer checks must make this witness fail. The actual recovery implementation marker exists in lazy output and is absent from the full initial import graph. Preserve existing recovery/restore/rekey/close behavior and the unchanged250KBbudget.
@@ -507,3 +507,24 @@ Older builds refuse `cal.calendar` and `cal.share` (mixed builds aren't supporte
 | Stop sharing removes only unedited upcoming copies; unfollowing runs it first | 09 §13 |
 | A child's profile makes no community contact | 09 §13, 14 §10 |
 | An event that carries `source` is never published in a link-shared calendar; a stopped private follow withdraws no copies | 09 §13 |
+
+## 30. Habits (decided 2026-12-14)
+
+Older builds refuse `habit` and `habit.check` (mixed builds aren't supported, 06 §3): a device that has not been updated keeps the events raw and shows no habits.
+
+| Test | Spec |
+|---|---|
+| `habit` needs a title of 1 to 120, the vault owner, `per_week` 1 to 7 and a known status; `habit.check` needs the habit id and a real date | 06 §4 |
+| A check dated more than one UTC day after its signed time is refused; an earlier day is accepted | 06 §4, 08 §7 |
+| A habit is refused in an adult's `family` tier | 06 §4 |
+| A guardian sets and changes a child's habit; the child cannot change or delete one a guardian set; a sibling can do nothing | 06 §4, 08 §7 |
+| Only the owner's devices write a check or take it back: a guardian's check for a child is dropped | 06 §4, 08 §7 |
+| Days in a row reach today, or yesterday while today is open; a whole missed day ends the run | 08 §7 |
+| Weeks in a row count the weeks that reached the number, from this week once it has, else last week, by the person's first day of the week | 08 §7 |
+| A day ticked on two devices is one day, and taking it back removes both checks | 08 §7 |
+| A stopped habit leaves Today, keeps its days and takes no new ones | 08 §7 |
+| A run is shown from two upwards and nothing is said when it ends | 08 §7 |
+| Add a habit, tick today and yesterday, reload, see it on Today, change how often, stop, start again and delete (browser) | 08 §7 |
+| A guardian viewing a child sees the days and has no tick and no day buttons (browser) | 08 §7 |
+| Both fact types are in the export's coverage list | 05 §9 |
+

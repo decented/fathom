@@ -255,6 +255,18 @@ const FEATURE_SHAPES: Partial<Record<FactType, Record<string, FeatureKey>>> = {
     notes: opt((v) => strMax(v, 10000)),
     project_id: opt(isId),
   },
+  // Habits (spec 08 §7, 06 §4). `per_week` is how many days a week the person means to do it: 7 is every day.
+  habit: {
+    title: req((v) => typeof v === 'string' && v.length >= 1 && v.length <= 120),
+    owner: req(() => true),
+    per_week: req((v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 1 && v <= 7),
+    status: req((v) => v === 'active' || v === 'archived'),
+  },
+  // One day a habit was done. Its bound against the fact's signed time is in `validateFactFields`.
+  'habit.check': {
+    habit_id: req(isId),
+    date: req(isDate),
+  },
   'cal.event': {
     summary: req((v) => typeof v === 'string' && v.length >= 1 && v.length <= 200),
     start: req(validCalendarTime),
@@ -343,6 +355,9 @@ export function validateFactFields(c: FactContent, vault: FieldVault, createdAt:
   // Relies on FACT_TYPES/opsFor admitting these ops only for the types that have them;
   // their `set`, if any, is ignored by the fold.
   if (c.op === 'tombstone' || c.op === 'tick' || c.op === 'untick') return true;
+  // spec 06 §4 habit.check row: a day can be filled in afterwards but never ahead of time. The signed time is UTC and the day is the person's own,
+  // so the bound is the UTC date one day after `created_at`, which is past midnight in every time zone.
+  if (c.type === 'habit.check' && typeof c.set?.date === 'string' && c.set.date > new Date((createdAt + 86_400) * 1000).toISOString().slice(0, 10)) return false;
   // spec 06 §4: feature types check their known keys and ignore unknown ones (06 §3).
   const feature = FEATURE_SHAPES[c.type];
   if (feature) return validFeature(c, feature, vault);

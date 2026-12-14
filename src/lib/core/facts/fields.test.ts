@@ -332,6 +332,8 @@ const VALID_CREATE: Partial<Record<FactType, Record<string, unknown>>> = {
   'cal.event': { summary: 'Trip', start: { date: '2026-10-18' }, status: 'confirmed', audience: H32 },
   'cal.override': { event_id: H32, recurrence_id: '2026-10-18' },
   'cal.calendar': { name: 'Swimming', audience: H32 },
+  habit: { title: 'Push-ups', owner: OWNER, per_week: 7, status: 'active' },
+  'habit.check': { habit_id: H32, date: '2023-02-28' },
 };
 
 const mk = (type: FactType, op: 'create' | 'edit', set: Record<string, unknown>) => fact(type, op, set, H32);

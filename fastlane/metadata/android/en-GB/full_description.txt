@@ -7,6 +7,7 @@ Everyone signs in with a Signet identity. What you write is sealed on the device
 In this version:
 - Profiles for adults and children, and a PIN or passphrase lock, with fingerprint or face unlock where the phone has it.
 - Projects and to-dos, with deadlines.
+- Habits for the things you do every day or every week, with the days you did them and your run of days.
 - Encrypted logs with photos, with guided writing, linked to the projects they belong to.
 - A timeline of your work, portfolios to show someone, and an evidence file they can check.
 - A family calendar with fixed audiences, and reminders that fire while the app is closed.

@@ -17,7 +17,7 @@ This folder is the single source of truth for the app. A developer reading only 
 | [05-storage-and-sync.md](05-storage-and-sync.md) | Storage modes, local store, outbox, sync and repair, deletion, export and restore, own backend (mode 3) |
 | [06-event-kinds.md](06-event-kinds.md) | Every event kind Fathom defines: tags, content, authority rules |
 | [07-captains-log.md](07-captains-log.md) | Log entries, media, links to projects and to-dos, sessions |
-| [08-projects-and-todos.md](08-projects-and-todos.md) | Projects, to-dos, deadlines, ticking from the log |
+| [08-projects-and-todos.md](08-projects-and-todos.md) | Projects, to-dos, deadlines, ticking from the log, habits |
 | [09-calendar.md](09-calendar.md) | Family calendar, audiences, repeats, reminders, ICS export, log markers, community calendars, named calendars, private shared calendars |
 | [10-timeline-and-portfolio.md](10-timeline-and-portfolio.md) | Proof-of-work timeline and portfolio |
 | [11-question-tree.md](11-question-tree.md) | The built-in guided log that works with no AI |

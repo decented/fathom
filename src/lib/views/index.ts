@@ -5,6 +5,7 @@ export { type EntryDetail, type EntryForm, type EntryMode, type EntryRow, type L
 export { type ProjectDetail, projectDetail, type ProjectRow, projects, type ProjectStatus, sharedWithYou } from './projects';
 export { DONE_VISIBLE_SEC, todoGroup, type TodoGroup, type TodoList, type TodoRow, todos } from './todos';
 export { todoById } from './todo-by-id';
+export { type HabitDay, habitGrid, type HabitList, habitRecent, type HabitRow, type HabitRun, habitRuns, habits, type HabitStatus } from './habits';
 export { type ProjectEvent, type ProjectMoment, projectMoments, STATUS_AT_MAX } from './project-moments';
 export { type EarlierVersion, timeline, type TimelineFilters, type TimelineItem, type TimelineKind, type TimelineMonth } from './timeline';
 export { type DeviceRow, devices, type Member, members, npubShort, signetName } from './people';

@@ -6,9 +6,9 @@ Screens, navigation and first-run flows. Wording here is neutral; the UI uses th
 
 | Section | Guardian / adult | Child |
 |---|---|---|
-| **Today** (home) | Start a log entry; today's events; to-dos due or overdue; active projects; sync state | Same, for themselves |
+| **Today** (home) | Start a log entry; today's events; the habits in use, each with today's tick (08 §7); to-dos due or overdue; active projects; sync state | Same, for themselves |
 | **Log** | Their log; for a guardian, each child's and a Family view (07 §8) | Their log |
-| **Plan** | Projects and to-dos (08), then "Shared with you" (others' shared projects); for a guardian, each child's too | Their projects and to-dos |
+| **Plan** | Projects and to-dos (08), then "Shared with you" (others' shared projects); a link to Habits (08 §7); for a guardian, each child's too | Their projects, to-dos and habits |
 | **Calendar** | Family calendar, create and edit (09) | Family calendar, view only |
 | **Timeline** | Their timeline and portfolios (10); each child's | Their timeline |
 | **Settings** | §5 | A short list (§5) |
@@ -143,6 +143,7 @@ Decided here (SvelteKit, SPA):
 /log/[entry]          entry detail (optional owner query disambiguates vault)
 /log/[entry]/edit     edit an entry (owner only)
 /plan                 projects and to-dos
+/plan/habits          habits (08 §7; person from the switcher)
 /plan/project/new     new project
 /plan/project/[id]    project detail (optional owner query disambiguates vault)
 /plan/project/[id]/edit  edit a project

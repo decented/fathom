@@ -11,8 +11,8 @@ import { authorityFor, type AuthorityContext, familyViewOf, itemKey, type FactTy
 //             from a guardian's device (08 §3, 06 §4). tick/untick = the owner only.
 //  - a tombstoned or unknown item: nothing.
 
-/** The item types that have buttons: the three of M2, and a portfolio (spec 10 §3). */
-export type ItemType = 'entry' | 'project' | 'todo' | 'portfolio';
+/** The item types that have buttons: the three of M2, a portfolio (spec 10 §3) and a habit (spec 08 §7: edit and delete as for a to-do). */
+export type ItemType = 'entry' | 'project' | 'todo' | 'portfolio' | 'habit';
 
 export interface ItemRef {
   type: ItemType;

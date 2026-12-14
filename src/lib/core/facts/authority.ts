@@ -52,6 +52,8 @@ const ownerOrGuardianIfChild: Check = (w) => w.isOwner || (w.child && w.guardian
 const adultOwnerChildGuardian: Check = (w) => (w.child ? w.guardian : w.isOwner);
 const asEntry = (child: boolean): readonly TierName[] => (child ? ['own'] : ['private', 'family']);
 const widest = (child: boolean): readonly TierName[] => (child ? ['own'] : ['family']);
+// A person's own things that are never shared with the family: a child's `own` tier (the guardians read it), an adult's `private` tier.
+const personal = (child: boolean): readonly TierName[] => (child ? ['own'] : ['private']);
 /**
  * Child's vault: a guardian always; the child only while no accepted create came from a guardian.
  * Adult's vault: the owner (spec 06 §4).
@@ -71,6 +73,10 @@ const RULES: Record<FactType, Rule> = {
   'entry.concern': { tiers: (c) => (c ? ['keepers'] : []), create: guardianOnly, tombstone: guardianOnly },
   project: { tiers: asEntry, create: ownerOrGuardianIfChild, edit: ownerOrGuardianIfChild, tombstone: adultOwnerChildGuardian },
   todo: { tiers: asEntry, create: ownerOrGuardianIfChild, edit: todoEditor, tombstone: todoEditor, tombstoneFree: adultOwnerChildGuardian, tick: ownerOnly },
+  // Habits (spec 08 §7): a habit follows the to-do rules, so a guardian can set one for a child and the child cannot then change it. A check is the
+  // person saying "I did it that day": only their own devices write one, and only they take it back (a tombstone; there is nothing to edit).
+  habit: { tiers: personal, create: ownerOrGuardianIfChild, edit: todoEditor, tombstone: todoEditor, tombstoneFree: adultOwnerChildGuardian },
+  'habit.check': { tiers: personal, create: ownerOnly, tombstone: ownerOnly },
   'cal.event': {
     tiers: (c) => (c ? [] : ['audience']),
     create: (w) => calendarGuardian(w, null) && w.isOwner,

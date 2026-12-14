@@ -99,6 +99,8 @@ People are referred to by their pubkey.
 | `entry.concern` | Child's `keepers` | `{ entry, note }` | A guardian's device, filing a concern note (§5) | — | A guardian | — |
 | `project` | As `entry` | 08 §2 | Owner; for a child, also a guardian | Owner; for a child, also a guardian | Adult: owner. Child: a guardian. | — |
 | `todo` | As `entry` | 08 §3 | Owner; for a child, also a guardian | For a child's to-do: a guardian always; the child only if no accepted `create` came from a guardian. For an adult's: the owner | As `edit` | `tick`, `untick` (owner only; `cites` the entry, if any; an optional `at`, a positive whole number of seconds no later than the fact's `created_at`, carries the original time when a move re-issues a tick, 08 §4). Done = the later of the two. |
+| `habit` | Owner's `own` (child) / `private` (adult); never `family` | 08 §7 | Owner; for a child, also a guardian | As `todo` | As `edit` | — |
+| `habit.check` | As `habit` | `{ habit_id, date }`: one day the habit was done (08 §7) | Owner's devices only | — | Owner's devices only (taking the day back) | — |
 | `cal.event` | The creator's audience tier | 09 §4 | A guardian-bound device of the vault owner | Any guardian's device | Any guardian's device | — |
 | `cal.override` | As its series | 09 §5 | Any guardian's device | Any guardian's device | Any guardian's device | — |
 | `cal.calendar` | Its own `audience` tier; refused in a child's vault | 09 §14 | A guardian-bound device of the vault owner | A guardian's device (`calendarGuardian`); `shared` only by an owner device, in the same batch as the `cal.share` change | As `edit`, and refused while `shared` is set or live events name the calendar | — |
@@ -127,6 +129,8 @@ People are referred to by their pubkey.
 | `entry` | `date`, `mode` (`write`, `guided_tree`, `guided_ai`) | `text` (≤ 100,000), `turns` (≤ 200 of `{ from: "fathom"\|"ai"\|"person", text ≤ 10,000, node? ≤ 200 }`), `title` (1–80), `summary` (≤ 2,000), `media` (≤ 20 media references, at most 10 of them photos), `project_ids` (≤ 50 ids), `event_ids` (≤ 50 ids) |
 | `project` | `title` (1–120), `owner`, `status` (`active`, `done`, `archived`), `deadline` | `description` (≤ 10,000), `shared` (boolean; refused in a child's vault), `started_at`, `status_at` (project times, below) |
 | `todo` | `title` (1–200), `owner`, `deadline` | `notes` (≤ 10,000), `project_id` |
+| `habit` | `title` (1–120), `owner`, `per_week` (a whole number 1–7: the days a week it is meant to be done; 7 is every day), `status` (`active`, `archived`) | — |
+| `habit.check` | `habit_id`, `date` (`YYYY-MM-DD`, the person's own day; no later than the UTC date one day after the fact's `created_at`, so a day can be filled in afterwards and never ahead) | — |
 | `cal.event` | `summary` (1–200), `start`, `status` (`confirmed`, `cancelled`), `audience` (tier id) | `description` (≤ 10,000), `location` (≤ 1,000), `end`, `rrule` (1–1,024, supported subset), `participants` (≤ 50 pubkeys), `reminders` (≤ 10 integer minute offsets, each 0–2,147,483,647), `calendar` (item id of a `cal.calendar` in the same vault, 09 §14), `source` (32 hex, 09 §13) |
 | `cal.calendar` | `name` (1–60), `audience` (tier id) | `shared` (`true`; absent otherwise) |
 | `cal.override` | `event_id` (series id), `recurrence_id` (original occurrence date) | `summary` (1–200), `description`, `location`, `start`, `end`, `participants`, `reminders`, `status`, with event shapes; absent keys inherit the series |

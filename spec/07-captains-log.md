@@ -110,4 +110,4 @@ A person may set a daily log nudge (a local notification at a chosen time, 14). 
 
 ## 10. Not in v1
 
-Review sessions, check-ins, importing a pasted AI chat, the structured "log a past activity" form with activity types, theme and skill tags, "mark as reviewed", reassigning an entry to another child, habits.
+Review sessions, check-ins, importing a pasted AI chat, the structured "log a past activity" form with activity types, theme and skill tags, "mark as reviewed", reassigning an entry to another child, ticking a habit from the log (habits themselves are 08 §7).

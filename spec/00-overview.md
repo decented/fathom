@@ -28,6 +28,7 @@ Fathom is built on three commitments:
 **Planning**
 - **Projects**: a child or a guardian can create one; a child can run several at once; each has a deadline that is hard, soft or none. See 08.
 - **To-dos**: personal, optionally linked to a project; a guardian can add to a child's list; deadlines hard, soft or none; ticked from the log ("I did X") with a visible undo. See 08.
+- **Habits**: things a person means to do every day or so many days a week; each day done is part of the record, shown as a matrix of days and a run of days or weeks. A guardian can set one for a child; only the person themselves ticks. See 08 §7.
 - **Family calendar**: guardians create and edit events, each with a chosen audience; children view, don't edit. Named calendars as layers (09 §14), repeating events (a v1 subset), local reminders, ICS export of one's own view and one-off ICS import, log entries as day markers. See 09.
 - **Capture**: a shared post, link, poster photo or `.ics` file becomes a draft event that a guardian checks before it is saved. Reading works without AI, and better with it. See 09 §12.
 - **Community calendars**: a family follows up to 20 calendars (a home-ed group, a club). Their events show as a read-only layer, and one tap copies an event into the family calendar, or for chosen children. Posting publicly to a community comes after a safety ruling. Communities publish to relays they choose, so there is no central database. An adult can also share a named calendar by an encrypted code, which only people with the code can read. See 09 §13, §15.
@@ -60,7 +61,7 @@ Parental controls (including locking a child's style), older-child privacy, "som
 - **No identity of its own.** No passwords, no email accounts, no Fathom-held private keys for identities.
 - **No social network.** Nothing is public by default; there is no feed and no follower graph.
 - **No surveillance product.** Guardians see what a child writes (the visibility rule above), but Fathom does not track location, screen time or app use, and it raises AI "concerns" as gentle markers, not alarms (12).
-- **No dark patterns.** No streak-loss shaming, no engagement nudges beyond the reminders a person or guardian sets.
+- **No dark patterns.** No streak-loss shaming, no engagement nudges beyond the reminders a person or guardian sets. A habit's run of days is shown as something gained (08 §7); nothing ever says a run ended or a day was missed.
 - **No features gated by style or by AI.** Every feature works in every style and without an AI connection.
 
 ## Glossary

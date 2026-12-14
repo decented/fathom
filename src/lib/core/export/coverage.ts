@@ -7,6 +7,8 @@ export const COVERAGE = {
     'entry.concern',
     'project',
     'todo',
+    'habit',
+    'habit.check',
     'cal.event',
     'cal.override',
     'cal.calendar',

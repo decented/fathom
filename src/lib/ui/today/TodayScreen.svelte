@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { dateIn, localParts, projects, syncPanel, today } from '$lib/views';
+  import { dateIn, habits, localParts, projects, syncPanel, today } from '$lib/views';
   import { liveSnapshot } from '../log/live.svelte';
   import { copyLinks } from '../calendar/copy-links.svelte';
   import { clockLabel, dayHeading, longDate } from '../log/format';
@@ -7,6 +7,7 @@
   import { liveClock } from '../plan/clock.svelte';
   import { deadlineText } from '../plan/format';
   import '../plan/plan.css';
+  import HabitCard from '../plan/HabitCard.svelte';
   import TodoItem from '../plan/TodoItem.svelte';
   import UndoToast from '../plan/UndoToast.svelte';
   import { FAMILY_VIEW } from '../shell/controller';
@@ -24,8 +25,8 @@
   import { calendarHref } from '../calendar/navigation';
 
   // Today (spec 15 §1-§2): start a log entry; the to-dos due or overdue; the active projects; the sync state, which in storage mode 1 is "on this
-  // device only" with the last export and what is not yet confirmed (05 §1); and the export reminder. Calm by design: no streaks, no totals, no alarm
-  // colours. Derived when the snapshot or the minute changes, never per keystroke.
+  // device only" with the last export and what is not yet confirmed (05 §1); and the export reminder. Calm by design: no totals, no alarm
+  // colours. The habits in use show today's tick and the run still going (08 §7), never a day missed. Derived when the snapshot or the minute changes, never per keystroke.
   const live = liveSnapshot();
   const actions = createPlanActions();
   const ticking = liveClock();
@@ -42,6 +43,7 @@
   const allProjects = $derived(live.value ? projects(live.value, viewing, viewer, clock.tz) : []);
   const panel = $derived(live.value && profile ? syncPanel(live.value, profile.device, clock.nowSec, null) : null);
   const dueRows = $derived(view ? [...view.overdue, ...view.dueToday] : []);
+  const habitRows = $derived(live.value ? habits(live.value, viewing, clock, viewer, shell.weekStart).active : []);
   const calendar = $derived.by(() => {
     const snap = live.value;
     const session = shell.snap.session;
@@ -145,6 +147,16 @@
       <a href={calendarHref('day', view.date)}>{t('nav.calendar')}</a>
     </div>
     <div class="tasks">
+      {#if actions.error && actions.itemEdits === 0}<p class="plan-error" role="alert">{actions.error}</p>{/if}
+      {#if habitRows.length > 0}
+        <section aria-labelledby="habits-h">
+          <h2 id="habits-h">{t('habits.title')}</h2>
+          <ul>
+            {#each habitRows as row (row.id)}<HabitCard {row} {actions} {clock} {readOnly} compact />{/each}
+          </ul>
+          <a href="/plan/habits">{t('habits.all')}</a>
+        </section>
+      {/if}
       <section aria-labelledby="due-h">
         <h2 id="due-h">{t('plan.todos')}</h2>
         {#if dueRows.length === 0}
@@ -268,6 +280,11 @@
   .tasks :global(.todo .meta), .tasks :global(.todo .notes) { color: inherit; }
   .tasks :global(.todo .overdue) { background: none; color: inherit; border-color: currentColor; }
   .tasks :global(.todo:has(form)) { color: var(--text); }
+  .tasks :global(.habit) {
+    background: transparent; border: 0; border-bottom: 1px solid var(--table-edge);
+    border-radius: 0; color: inherit; padding-inline: 0;
+  }
+  .tasks :global(.habit .meta), .tasks :global(.habit .run), .tasks :global(.habit .tick) { color: inherit; }
   footer { border-top: 1px solid var(--table-edge); padding-top: .85rem; }
   .reminder { color: var(--text); background: var(--surface); border-radius: var(--cut); padding: 1rem; margin-bottom: 1rem; }
   @media (min-width: 56rem) {

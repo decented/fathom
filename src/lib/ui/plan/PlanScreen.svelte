@@ -36,6 +36,7 @@
 
 <div class="plan">
   <h1>{#if own || !who}{t('plan.title')}{:else}{t('plan.titleFor', { name: who.name })}{/if}</h1>
+  <p class="habits-link"><a href="/plan/habits">{t('habits.open')}</a></p>
 
   {#if list === null}
     <p role="status">{t('common.loading')}</p>
@@ -57,6 +58,15 @@
   }
   .projects-column {
     min-width: 0;
+  }
+  .habits-link {
+    margin: 0 0 var(--gap);
+  }
+  .habits-link a {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--target);
+    font-weight: 600;
   }
   .columns {
     display: grid;

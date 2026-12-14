@@ -1,6 +1,6 @@
-# 08 — Projects and to-dos
+# 08 — Projects, to-dos and habits
 
-Projects and to-dos are the planning half of Fathom. The log (07) is where they meet the record: an entry links to projects, and saying "I did X" ticks a to-do.
+Projects and to-dos are the planning half of Fathom. The log (07) is where they meet the record: an entry links to projects, and saying "I did X" ticks a to-do. Habits (§7) are the things a person means to do again and again.
 
 ## 1. Deadlines (shared by both)
 
@@ -73,7 +73,7 @@ Quick add clears a successful submission and restores the hard deadline default 
 
 An open to-do edit form survives its row moving to another group, and closes on a successful save even when the save itself moves the row (decided 2026-11-10, review round; as built after an independent review in November 2026). Project and to-do edits write only the fields the person changed since the form opened (07 §6).
 
-**Not in v1:** recurring to-dos, habits and streaks, manual priority, a "today's focus" list.
+**Not in v1:** recurring to-dos, manual priority, a "today's focus" list. (Habits are §7.)
 
 ## 4. Visibility
 
@@ -90,3 +90,31 @@ An open to-do edit form survives its row moving to another group, and closes on 
 ## 6. Reminders and calendar
 
 Deadlines of projects and to-dos are drawn on the calendar (09 §1) and remind as in §1. A child's device reminds the child; a guardian's device also reminds the guardian about each child's **hard** deadlines (decided here: soft deadlines of children don't remind guardians).
+
+## 7. Habits (decided 2026-12-14, owner)
+
+A habit is something a person means to do again and again: a language lesson, brushing teeth, 50 push-ups, a bike ride. It is not a to-do. A to-do is done once and leaves the list; a habit stays, and what matters is the days it was done, seen over time.
+
+**Fields** (`habit` fact, 06 §4): `title` (1–120), `owner`, `per_week` (1–7: how many days a week the person means to do it; 7 is every day, 1 is once a week) and `status` (`active` or `archived`). A habit sits in its owner's own tier (a child's `own`, an adult's `private`) and is never shared with the family in v1.
+
+**A day done** is a `habit.check` fact of its own, `{ habit_id, date }`, in the same tier. So each day is signed, batched and timestamped like any other fact (03): the days are part of the record, not a counter. `date` is the person's own calendar day. A day may be filled in afterwards; the fact's signed time still says when it was written. A day can never be marked ahead (06 §4). Taking a day back tombstones its check. Two devices that tick the same day while apart leave two checks, which count as one day; taking the day back removes both.
+
+**Who may do what** (06 §4):
+- The owner makes their own habits. A guardian can set one for a child.
+- Edit, stop and delete follow the to-do rule (§3): an adult's are the owner's; a child's are a guardian's always, and the child's only while no guardian wrote its create. A habit a guardian set shows "Set by {guardian}".
+- **Only the owner marks a day done or takes it back.** A guardian sees a child's days and never ticks them.
+
+**Stopping.** `status: archived` stops a habit: it leaves Today, takes no new days and keeps the days it has, folded away under "Stopped" where it can be started again. Deleting is a tombstone (05 §7); the habit and its days are no longer shown.
+
+**Runs (streaks).** A run is shown as something gained, and is the owner's ruling of 14 December 2026: streaks matter to people who want them, and nobody is shamed.
+- A habit done every day counts **days in a row**. The run reaches today, or yesterday while today is still open, so a day not yet done never ends a run before the day is over.
+- A habit done fewer than seven days a week counts **weeks in a row** that reached its number. The run reaches this week once it has reached the number, else last week. Weeks are calendar weeks from the person's first day of the week (§3). The number is the habit's number now, applied to every week, so changing it re-reads the past.
+- A run is shown from two upwards ("12 days in a row"), with the longest run when that is longer. **Nothing says a run ended, a day was missed, or how long ago.** A run that has ended is simply not shown; the days stay.
+
+**Screens.**
+- **Habits** (`/plan/habits`, linked from Plan): a new-habit form (what, and how often), then each habit in use, in the order it was made, so a row never moves when it is ticked. Each shows a round tick for today, how often, "{done} of {n} this week" for a weekly habit, the run, the count of days done, the last seven days as seven buttons (each marks that day done or takes it back), and a matrix of the last 16 calendar weeks, one column a week. Stopped habits follow, folded away.
+- **Today** lists the habits in use, each with today's tick and its run, and a link to all habits. The section is absent when there are none.
+- For a guardian viewing a child, the tick and the day buttons are not offered: the same days are shown, read only.
+
+**Not in v1:** reminders for a habit; freezes or passes that carry a run over a missed day; a number with each day (how many, how far, how long); habits on the timeline, in a portfolio or in an evidence file; habits in the AI's context or ticked from the log; sharing a habit with the family; linking a habit to a project.
+
