@@ -26,8 +26,9 @@ describe('storage choice (spec 05 §1)', () => {
       ok: true, storage: { mode: 2, relays: [A, B], media: [M] },
     });
   });
-  it('needs at least two relays, counting a repeated address once', () => {
-    expect(normalizeStorage(codec, { mode: 2, relays: [A, A, 'wss://relay.one.example/'], media: [] })).toEqual({ ok: false, reason: 'too-few-relays' });
+  it('needs at least one relay, counting a repeated address once', () => {
+    expect(normalizeStorage(codec, { mode: 2, relays: [A, A, 'wss://relay.one.example/'], media: [] })).toEqual({ ok: true, storage: { mode: 2, relays: [A], media: [] } });
+    expect(normalizeStorage(codec, { mode: 2, relays: [' ', ''], media: [] })).toEqual({ ok: false, reason: 'too-few-relays' });
     expect(normalizeStorage(codec, { mode: 2, relays: [], media: [] })).toEqual({ ok: false, reason: 'too-few-relays' });
   });
   it('allows no media server at all', () => {
@@ -149,7 +150,7 @@ describe('switching the storage mode (spec 05 §1, 01 §4)', () => {
     const count = w.count(w.guardianSigner, 'sign_event', 4464);
     await s.withHost(async (h) => {
       expect(await beginStorageMode({ ...h, profile: { ...h.profile, person: 'ab'.repeat(32), role: 'guardian' } }, two, browserEndpointCodec)).toEqual({ ok: false, reason: 'not-managing-guardian' });
-      expect(await beginStorageMode(h, { mode: 2, relays: [A], media: [] }, browserEndpointCodec)).toEqual({ ok: false, reason: 'too-few-relays' });
+      expect(await beginStorageMode(h, { mode: 2, relays: [], media: [] }, browserEndpointCodec)).toEqual({ ok: false, reason: 'too-few-relays' });
       expect(await beginStorageMode(h, { mode: 2, relays: [A, 'http://relay.example'], media: [] }, browserEndpointCodec)).toEqual({ ok: false, reason: 'invalid-relay', value: 'http://relay.example' });
       expect(await beginStorageMode(h, { mode: 2, relays: [A, B], media: ['ftp://m.example'] }, browserEndpointCodec)).toEqual({ ok: false, reason: 'invalid-media', value: 'ftp://m.example' });
       expect(await beginStorageMode(h, { mode: 2, relays: Array.from({ length: 17 }, (_, i) => `wss://r${i}.example`), media: [] }, browserEndpointCodec)).toEqual({ ok: false, reason: 'too-many-relays' });

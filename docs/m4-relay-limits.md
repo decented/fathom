@@ -4,7 +4,7 @@ Spec 05 §5–6 and 17 P2, M4 task 12a, after the October survey of public relay
 
 ## Suggested servers
 
-`app/suggested-endpoints.json` (changed in M5 task 10a): relays `wss://relay.primal.net`, `wss://relay.ditto.pub`, `wss://relay.illuminodes.com`; media `https://blossom.ditto.pub`, `https://blossom.yakihonne.com` (cdn.hzrd149.com removed 9 December 2026: uploads refused (401) on two probes, 8 and 9 December 2026; the probe output is not kept in this repository). They are editable defaults in Settings → Storage; the "at least 2 relays" rule is unchanged. The Worker CSP is `connect-src https: wss:`, so no host list needed changing.
+`app/suggested-endpoints.json` (changed in M5 task 10a): relays `wss://relay.primal.net`, `wss://relay.ditto.pub`, `wss://relay.illuminodes.com`; media `https://blossom.ditto.pub`, `https://blossom.yakihonne.com` (cdn.hzrd149.com removed 9 December 2026: uploads refused (401) on two probes, 8 and 9 December 2026; the probe output is not kept in this repository). They are editable defaults in Settings → Storage; the "at least 2 relays" rule was unchanged then (one is enough since 14 December 2026, 05 §1). The Worker CSP is `connect-src https: wss:`, so no host list needed changing.
 
 The list pre-fills the form only when the family has no mode-2 list of its own to show (`StorageForm.svelte`); changing it never touches a signed family record, and a family that already chose keeps its relays.
 

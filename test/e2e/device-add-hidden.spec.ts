@@ -182,7 +182,7 @@ test('a child’s set-up screens follow the same rule: nothing drawn while hidde
   const { context: cContext, page: c } = await harness.openDevice(browser, 'C-child');
   await cameraShowing(cContext, code);
   await c.goto('/setup');
-  await c.getByRole('link', { name: 'Set up a child\'s device', exact: true }).click();
+  await c.getByRole('link', { name: 'Set this up as a child\'s device', exact: true }).click();
   await c.getByRole('button', { name: 'Scan the guardian’s code', exact: true }).click();
   const words = c.locator('#target-words');
   await expect(words).toBeVisible({ timeout: 60_000 });

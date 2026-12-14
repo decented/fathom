@@ -23,7 +23,7 @@ async function scanning(browser: Browser, before?: (context: BrowserContext) => 
   const { context, page } = await harness.openDevice(browser, 'B');
   await before?.(context);
   await page.goto('/setup');
-  await page.getByRole('link', { name: 'Set up a child\'s device', exact: true }).click();
+  await page.getByRole('link', { name: 'Set this up as a child\'s device', exact: true }).click();
   await page.getByRole('button', { name: 'Scan the guardian’s code', exact: true }).click();
   await expect.poll(() => playing(page), { timeout: 30_000 }).toBe(true);
   return page;

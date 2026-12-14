@@ -24,6 +24,6 @@ it.each(['web', 'android', 'desktop'] as const)('%s setup menu offers only its s
   } else {
     expect(invited).toEqual([{ href: '/setup/invited', text: "I've been invited" }]);
     expect(plain(html)).not.toContain('Joining from this app is still to come.');
-    expect(links.find(link => link.href === '/setup/child-device')?.text).toBe("Set up a child's device");
+    expect(links.find(link => link.href === '/setup/child-device')?.text).toBe("Set this up as a child's device");
   }
 });

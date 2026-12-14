@@ -830,7 +830,7 @@ test('a child\'s profile on a device a guardian set up opens no signer connectio
   await bContext.routeWebSocket(new RegExp('^(' + markedSignerRelays(root).map((url) => url.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')).join('|') + ')/?$'), (ws) => { void ws.close(); });
   await cameraShowing(bContext, code);
   await b.goto('/setup');
-  await b.getByRole('link', { name: 'Set up a child\'s device', exact: true }).click();
+  await b.getByRole('link', { name: 'Set this up as a child\'s device', exact: true }).click();
   await b.getByRole('button', { name: 'Scan the guardian’s code', exact: true }).click();
   const words = b.locator('#target-words');
   await expect(words).toBeVisible({ timeout: 60_000 });

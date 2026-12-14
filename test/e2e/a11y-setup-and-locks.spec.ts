@@ -72,8 +72,8 @@ for (const scheme of ['light', 'dark'] as const) {
       await expectNoSeriousViolations(page, `Set up this device, scanning (${scheme})`);
 
       await page.goto('/');
-      await page.getByRole('link', { name: "Set up a child's device", exact: true }).click();
-      await expect(page.getByRole('heading', { level: 1, name: 'Set up a child’s device' })).toBeVisible();
+      await page.getByRole('link', { name: "Set this up as a child's device", exact: true }).click();
+      await expect(page.getByRole('heading', { level: 1, name: 'Set this up as a child’s device' })).toBeVisible();
       await expectNoSeriousViolations(page, `A child's device (${scheme})`);
       await page.getByRole('button', { name: 'Scan the guardian’s code', exact: true }).click();
       await expect(page.locator('video')).toBeVisible();

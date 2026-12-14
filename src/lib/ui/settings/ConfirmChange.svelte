@@ -43,6 +43,7 @@
         <p>{request.from === 2 ? t('storage.confirm.changeBody') : t(solo ? 'solo.storage.confirm.onBody' : 'storage.confirm.onBody')}</p>
         <p>{t('storage.confirm.relays')}</p>
         <ul class="plain">{#each request.relays as relay (relay)}<li><code dir="ltr">{relay}</code></li>{/each}</ul>
+        {#if request.relays.length === 1}<p class="warn">{t('storage.confirm.oneRelay')}</p>{/if}
         {#if request.media.length > 0}
           <p>{t('storage.confirm.media')}</p>
           <ul class="plain">{#each request.media as server (server)}<li><code dir="ltr">{server}</code></li>{/each}</ul>

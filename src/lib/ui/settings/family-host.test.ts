@@ -259,7 +259,7 @@ describe('FamilyHost storage change (spec 05 §1)', () => {
     fake.state.db = w.db;
     fake.ports = w.familyPorts;
     (familyHost as unknown as { ports: unknown }).ports = null; // the host keeps the first ports it was given; this world's are the ones to ask
-    expect(await familyHost.changeStorage({ mode: 2, relays: ['wss://a.example'], media: [] })).toEqual({ ok: false, reason: 'too-few-relays' });
+    expect(await familyHost.changeStorage({ mode: 2, relays: [], media: [] })).toEqual({ ok: false, reason: 'too-few-relays' });
     expect(familyHost.storage).toBeNull();
     expect(await familyHost.changeStorage({ mode: 2, relays: ['wss://a.example', 'wss://b.example'], media: [] })).toEqual({ ok: true, changed: true });
     await until(() => s.snapshot()!.records.at(-1)!.storage.mode === 2, 'mode 2 accepted');

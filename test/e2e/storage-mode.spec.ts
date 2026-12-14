@@ -44,9 +44,9 @@ test('the form refuses unusable servers, the confirmation shows the media warnin
   await page.getByRole('button', { name: 'Turn on sync' }).click();
   const relays = page.getByRole('textbox', { name: 'Relays', exact: true });
   const media = page.getByRole('textbox', { name: 'Media servers', exact: true });
-  await relays.fill('wss://relay.example');
+  await relays.fill('');
   await page.getByRole('button', { name: 'Review change' }).click();
-  await expect(page.getByRole('alert')).toHaveText('Choose at least 2 relays.');
+  await expect(page.getByRole('alert')).toHaveText('Enter at least one relay.');
   await relays.fill('wss://relay.example\nhttp://insecure.example');
   await page.getByRole('button', { name: 'Review change' }).click();
   await expect(page.getByRole('alert')).toContainText('http://insecure.example cannot be used');

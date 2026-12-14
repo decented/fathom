@@ -36,12 +36,16 @@ describe('storage form (spec 05 §1)', () => {
     expect(checkForm(browserEndpointCodec, 'wss://a.example\nwss://b.example', 'https://m.example')).toEqual({ input: { mode: 2, relays: ['wss://a.example', 'wss://b.example'], media: ['https://m.example'] }, problem: null });
   });
 
+  it('accepts one relay: a family can keep everything on its own (05 §1)', () => {
+    expect(checkForm(browserEndpointCodec, 'wss://a.example', '')).toEqual({ input: { mode: 2, relays: ['wss://a.example'], media: [] }, problem: null });
+  });
+
   it('names the first thing wrong, with the address where there is one', () => {
-    expect(checkForm(browserEndpointCodec, 'wss://a.example', '').problem).toEqual({ id: 'storage.form.tooFewRelays' });
+    expect(checkForm(browserEndpointCodec, ' \n', '').problem).toEqual({ id: 'storage.form.tooFewRelays' });
     expect(checkForm(browserEndpointCodec, 'wss://a.example\nhttp://b.example', '').problem).toEqual({ id: 'storage.form.invalidRelay', address: 'http://b.example' });
     expect(checkForm(browserEndpointCodec, 'wss://a.example\nwss://b.example', 'https://m.example/x').problem).toEqual({ id: 'storage.form.invalidMedia', address: 'https://m.example/x' });
     expect(problemText({ id: 'storage.form.invalidRelay', address: 'http://b.example' })).toContain('http://b.example');
-    expect(problemText({ id: 'storage.form.tooFewRelays' })).toBe('Choose at least 2 relays.');
+    expect(problemText({ id: 'storage.form.tooFewRelays' })).toBe('Enter at least one relay.');
   });
 
   it('maps the flow\'s refusals to words, with a plain fallback', () => {

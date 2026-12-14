@@ -30,8 +30,8 @@ export const OLD_RELAY_REPAIR_DAYS = 30;
 export const MAX_ENDPOINTS = 16;
 /** The longest address a record may hold (record.ts `parseStorage`). */
 const MAX_ADDRESS = 256;
-/** A mode-2 family needs at least this many relays (M4 plan Task 1); spec 05 §1 recommends 3. */
-export const MIN_RELAYS = 2;
+/** Mode 2 needs at least this many relays: one, so a family can keep everything on a relay of its own (owner, 2026-12-14); spec 05 §1 recommends 3. */
+export const MIN_RELAYS = 1;
 
 /** What the person chose. Mode 1 carries no servers. */
 export type StorageModeInput = { mode: 1 } | { mode: 2; relays: readonly string[]; media: readonly string[] };
@@ -44,7 +44,7 @@ export type NormalizedStorage = { ok: true; storage: ChosenStorage } | { ok: fal
 /**
  * The chosen servers as the record will hold them: spaces trimmed, blanks dropped, every address in the form the browser's endpoint codec gives it (so two spellings of
  * one server are one), sorted, no duplicates. Refuses an address the codec rejects (a relay must be wss://, a media server a bare https:// origin), too many of either
- * (16) and fewer than two relays for mode 2.
+ * (16) and no relay at all for mode 2.
  */
 export function normalizeStorage(codec: EndpointCodec, input: StorageModeInput): NormalizedStorage {
   if (input.mode === 1) return { ok: true, storage: { mode: 1 } };

@@ -107,7 +107,7 @@ async function childDeviceByCamera(browser: import('@playwright/test').Browser, 
   await recordDraws(context, draws);
   await cameraShowing(context, code);
   await page.goto('/setup');
-  await page.getByRole('link', { name: 'Set up a child\'s device', exact: true }).click();
+  await page.getByRole('link', { name: 'Set this up as a child\'s device', exact: true }).click();
   await page.getByRole('button', { name: 'Scan the guardian’s code', exact: true }).click();
   const words = page.locator('#target-words');
   await expect(words).toBeVisible({ timeout: 60_000 });

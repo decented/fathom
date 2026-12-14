@@ -164,8 +164,8 @@ test('a guardian sets up a child\'s device over relays: the child\'s entries rea
   await recordDraws(bContext, draws);
   await cameraShowing(bContext, code);
   await b.goto('/setup');
-  await b.getByRole('link', { name: 'Set up a child\'s device', exact: true }).click();
-  await expect(b.getByRole('heading', { level: 1, name: 'Set up a child’s device' })).toBeVisible();
+  await b.getByRole('link', { name: 'Set this up as a child\'s device', exact: true }).click();
+  await expect(b.getByRole('heading', { level: 1, name: 'Set this up as a child’s device' })).toBeVisible();
   await expectNoSeriousViolationsInBothSchemes(b, 'a child\'s device, before scanning');
   await b.getByRole('button', { name: 'Scan the guardian’s code', exact: true }).click();
   const words = b.locator('#target-words');
