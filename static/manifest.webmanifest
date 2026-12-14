@@ -1,7 +1,7 @@
 {
   "name": "Fathom",
   "short_name": "Fathom",
-  "description": "A private family organiser and journal that works offline.",
+  "description": "Plan and document your projects, and build proof of the work you did. Private, and works offline.",
   "id": "/",
   "start_url": "/",
   "scope": "/",

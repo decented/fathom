@@ -1,6 +1,8 @@
 # Fathom
 
-Fathom is an offline-first family organiser and journal on Signet identities. Children and adults keep a Captain's Log, run projects and to-dos, share a family calendar and build a proof-of-work timeline. Everyone signs in with a Signet identity; data lives on the family's devices, encrypted, and syncs through relays and media servers the family chooses.
+Fathom is a place to plan and document your projects, and to build proof of the work you did. Keep each project's to-dos and deadlines together and log the work as it happens, with notes, photos and voice. The log becomes a timeline that is signed, can be timestamped, and can be shown to someone else and checked. As convincing fakes get easier to make, a record kept while the work was done is evidence that a finished piece alone can't give.
+
+It is for home-educating families, people teaching themselves and professionals keeping a record of their work. Adults and children each have a space of their own, and a family calendar keeps time for the work. Everyone signs in with a Signet identity; data lives on the family's devices, encrypted, and syncs through relays and media servers the family chooses.
 
 ## State of the project
 

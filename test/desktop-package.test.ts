@@ -27,9 +27,9 @@ describe('the desktop package identity', () => {
     const base = json('src-tauri/tauri.conf.json').bundle;
     expect(base.category).toBe('Education');
     expect(PACKAGE_CATEGORY).toBe('Education');
-    expect(base.shortDescription).toBe('Family organiser and journal');
-    expect(base.longDescription).toBe('Fathom is a family organiser and journal: a shared calendar, projects and to-dos, and a private log for each person. What you write is kept on your own devices.');
-    expect(/^description\s*=\s*"([^"]*)"/m.exec(readFileSync(join(tauriDir, 'Cargo.toml'), 'utf8'))?.[1]).toBe('Fathom desktop app: a family organiser and journal');
+    expect(base.shortDescription).toBe('Project planner, work log and proof of work');
+    expect(base.longDescription).toBe('Fathom is a place to plan and document your projects: to-dos and deadlines, a private log for each person, and a signed, dated timeline of the work that you can show to someone else. What you write is kept on your own devices.');
+    expect(/^description\s*=\s*"([^"]*)"/m.exec(readFileSync(join(tauriDir, 'Cargo.toml'), 'utf8'))?.[1]).toBe('Fathom desktop app: plan and document projects, with proof of the work');
     expect(JSON.stringify(base).toLowerCase()).not.toMatch(/spike|\(none\)/);
   });
   it('ships the .deb only on Linux', () => {

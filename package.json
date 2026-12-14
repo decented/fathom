@@ -2,7 +2,7 @@
   "name": "fathom",
   "version": "0.2.0",
   "private": true,
-  "description": "Offline-first family organiser and journal on Signet identities",
+  "description": "Plan and document your projects, and build proof of the work you did: offline-first, on Signet identities",
   "license": "MIT",
   "homepage": "https://github.com/decented/fathom",
   "repository": {

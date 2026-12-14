@@ -1,6 +1,6 @@
 # Fathom — specification
 
-Fathom is an offline-first family organiser and journal. Children and adults keep a Captain's Log, run projects and to-dos, share a family calendar and build a proof-of-work timeline. Everyone signs in with a Signet identity. Data lives on the family's devices, encrypted, and syncs through public relays and media servers the family chooses (an own backend later); Fathom runs no server of its own.
+Fathom is an offline-first place to plan and document projects and to build proof of the work. Children and adults run projects and to-dos, keep a Captain's Log and build a proof-of-work timeline; a family calendar keeps time for it. Everyone signs in with a Signet identity. Data lives on the family's devices, encrypted, and syncs through public relays and media servers the family chooses (an own backend later); Fathom runs no server of its own.
 
 This folder is the single source of truth for the app. A developer reading only these files should be able to build it. Code that disagrees with the spec is a bug in one of them; fix whichever is wrong in the same change.
 

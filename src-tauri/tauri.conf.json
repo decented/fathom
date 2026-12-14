@@ -11,8 +11,8 @@
     "active": true,
     "createUpdaterArtifacts": false,
     "category": "Education",
-    "shortDescription": "Family organiser and journal",
-    "longDescription": "Fathom is a family organiser and journal: a shared calendar, projects and to-dos, and a private log for each person. What you write is kept on your own devices.",
+    "shortDescription": "Project planner, work log and proof of work",
+    "longDescription": "Fathom is a place to plan and document your projects: to-dos and deadlines, a private log for each person, and a signed, dated timeline of the work that you can show to someone else. What you write is kept on your own devices.",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"]
   }
 }
