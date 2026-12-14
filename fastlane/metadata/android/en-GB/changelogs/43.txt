@@ -1,0 +1,1 @@
+Version 0.4.0. Plan your day on Today: pick from your habits, to-dos and projects, then put them in order as a list or drag them into time blocks. Habits can have a length and a usual start time. Choose what Today shows in Settings. A new journal page can start from what you did today. Voice notes now record on Android. Update every device that shares your data.
