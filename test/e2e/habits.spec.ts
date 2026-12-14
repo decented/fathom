@@ -61,7 +61,9 @@ test('a habit: add it, tick days, see the run on Today, change how often, stop a
   await expect(page.getByText('Stopped (1)')).toBeVisible();
   await expect(page.getByRole('checkbox', { name: 'Push-ups' })).toHaveCount(0);
   await nav(page, '/');
-  await expect(page.getByRole('heading', { name: 'Habits' })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Habits' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Add a habit', exact: true })).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: 'Push-ups' })).toHaveCount(0);
 
   // Started again, then deleted.
   await nav(page, '/plan');
