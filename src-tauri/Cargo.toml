@@ -1,6 +1,6 @@
 [package]
 name = "fathom-desktop"
-version = "0.2.0"
+version = "0.3.0"
 description = "Fathom desktop app: plan and document projects, with proof of the work"
 edition = "2021"
 publish = false

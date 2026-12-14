@@ -1,0 +1,1 @@
+Version 0.3.0. New: habits. Choose how often you want to do something, tick the days you do it, and see your run of days and the weeks behind you. Update every device that shares your data: older versions do not show habits.

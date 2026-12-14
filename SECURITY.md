@@ -31,4 +31,4 @@ If a problem sits in the way Fathom uses one of these, it is in scope; the weakn
 
 ## Supported versions
 
-No installable app has been published. Only the latest commit on the main branch is looked at.
+Only the latest published version and the latest commit on the main branch are looked at.

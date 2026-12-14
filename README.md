@@ -6,7 +6,7 @@ It is for home-educating families, people teaching themselves and professionals 
 
 ## State of the project
 
-Early development. No installable app has been published: there is no hosted copy and no download address, and the features change from one commit to the next. Families run Fathom themselves; the publisher runs no service.
+Early development. The Android app is published on Zapstore as an early version. There is no hosted copy, and the features change from one commit to the next. Families run Fathom themselves; the publisher runs no service.
 
 ## What it is built on
 
