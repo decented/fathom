@@ -334,6 +334,7 @@ const VALID_CREATE: Partial<Record<FactType, Record<string, unknown>>> = {
   'cal.calendar': { name: 'Swimming', audience: H32 },
   habit: { title: 'Push-ups', owner: OWNER, per_week: 7, status: 'active' },
   'habit.check': { habit_id: H32, date: '2023-02-28' },
+  'plan.block': { date: '2023-02-28', kind: 'habit', ref_id: H32, order: 1000 },
 };
 
 const mk = (type: FactType, op: 'create' | 'edit', set: Record<string, unknown>) => fact(type, op, set, H32);

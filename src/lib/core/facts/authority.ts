@@ -77,6 +77,8 @@ const RULES: Record<FactType, Rule> = {
   // person saying "I did it that day": only their own devices write one, and only they take it back (a tombstone; there is nothing to edit).
   habit: { tiers: personal, create: ownerOrGuardianIfChild, edit: todoEditor, tombstone: todoEditor, tombstoneFree: adultOwnerChildGuardian },
   'habit.check': { tiers: personal, create: ownerOnly, tombstone: ownerOnly },
+  // One thing in a person's plan for a day (spec 08 §8): only they plan their day. A guardian reads a child's.
+  'plan.block': { tiers: personal, create: ownerOnly, edit: ownerOnly, tombstone: ownerOnly },
   'cal.event': {
     tiers: (c) => (c ? [] : ['audience']),
     create: (w) => calendarGuardian(w, null) && w.isOwner,

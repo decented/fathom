@@ -528,3 +528,21 @@ Older builds refuse `habit` and `habit.check` (mixed builds aren't supported, 06
 | A guardian viewing a child sees the days and has no tick and no day buttons (browser) | 08 §7 |
 | Both fact types are in the export's coverage list | 05 §9 |
 
+## 31. The day plan (decided 2026-12-14)
+
+Older builds refuse `plan.block`, as they do habits (§30). `minutes` and `start` on a habit and `today_hidden` in `settings` are ignored by them (06 §3).
+
+| Test | Spec |
+|---|---|
+| `plan.block` needs a real date, a known kind and an order; `ref_id` for a habit, to-do or project and not for `other`, which needs a title; an edit changes neither `kind` nor `ref_id` | 06 §4 |
+| `start` is `HH:MM` and `minutes` 1 to 1,440, on a block and on a habit | 06 §4 |
+| Only the owner's devices write, change or remove a block; it is refused in an adult's `family` tier | 06 §4, 08 §8 |
+| A daily habit is ready until planned or done; a weekly one counts down as it is planned and as it is done | 08 §8 |
+| A planned habit or to-do is done only by its own tick | 08 §8 |
+| A habit planned on two devices is one thing, and taking it out removes both | 08 §8 |
+| A block whose habit, to-do or project was deleted is not shown | 08 §8 |
+| Moving swaps two neighbours, and renumbers the list when two share a place | 08 §8 |
+| Things that overlap are drawn side by side | 08 §8 |
+| Plan a day as a list, order it, tick it, take a thing out, and write it up from what was done (browser) | 08 §8, 07 §2 |
+| Drag onto the day, off it and cancel, by mouse and by finger; the same by buttons and a time field (browser) | 08 §8 |
+| A part of Today is hidden and brought back, and names from a newer build are kept | 15 §5, 06 §4 |

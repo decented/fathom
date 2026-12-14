@@ -12,6 +12,7 @@ export const FACT_TYPES = {
   todo: { ops: ['create', 'edit', 'tombstone', 'tick', 'untick'] as const },
   habit: { ops: CET },
   'habit.check': { ops: ['create', 'tombstone'] as const },
+  'plan.block': { ops: CET },
   'cal.event': { ops: CET },
   'cal.override': { ops: CET },
   'cal.calendar': { ops: CET },

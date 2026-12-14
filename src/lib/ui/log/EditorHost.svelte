@@ -11,13 +11,14 @@
   import { focusOnMount } from '../setup/focus';
   import { t } from '../t';
   import { guidanceContext } from '../../views/guidance';
+  import { projects } from '../../views/projects';
   import { deviceClock } from '../plan/browser';
   import { calendarAccess } from '../../app/audience-access';
 
   // Opens the editor for a new entry or an edit (spec 07 §2, §6, §7): loads what it starts from (a blank entry, the entry, or a draft the
   // person chose to resume), marks an editor open so nothing replaces the page under it (spec 14 §7, 05 §4), and goes where the person's
   // choice leads when it is over.
-  let { mode, owner = '', id = '', voice = false, guided = false, draft = null }: { mode: 'new' | 'edit'; owner?: string; id?: string; voice?: boolean; guided?: boolean; draft?: string | null } = $props();
+  let { mode, owner = '', id = '', voice = false, guided = false, draft = null, project = null }: { mode: 'new' | 'edit'; owner?: string; id?: string; voice?: boolean; guided?: boolean; draft?: string | null; project?: string | null } = $props();
 
   const live = liveSnapshot();
   const session = $derived(shell.snap.session);
@@ -88,7 +89,9 @@
       if (context.band === 'b7' && shell.snap.profiles.some((p) => p.role !== 'child' && (p.setup === null || p.setup['state'] === 'done'))) context.writingFor = snap.ledger.record.children.find((c) => c.pubkey === viewer)?.name;
       init = { kind: 'new', id: newEntryId(), owner: viewer, mode: 'guided_tree', guide: { context, answers: [], input: '', question: '', selected: [], suggested: [] } };
     }
-    init ??= { kind: 'new', id: newEntryId(), owner: viewer };
+    // Straight from time set aside for a project (spec 08 §8): the new one starts linked to it, if it is still one of the person's active projects.
+    const linked = project !== null && projects(snap, viewer, viewer).some((p) => p.id === project && p.status === 'active') ? [project] : [];
+    init ??= { kind: 'new', id: newEntryId(), owner: viewer, projectIds: linked, linkedFrom: linked };
     // Spec 06 §4: an entry's author is its owner; there is no writing into someone else's log.
     if (init.owner !== viewer) {
       refused = true;

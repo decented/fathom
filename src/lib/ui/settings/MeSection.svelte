@@ -95,6 +95,8 @@
   <p role="status" class="ok">{saved ? t(saved) : ''}</p>
 </form>
 
+{#await import('./TodayParts.svelte') then parts}<parts.default />{/await}
+
 <!-- M7 finish D1: an adult's opt-in to timestamping, loaded with this page only; a child's profile has none. -->
 {#if profile && profile.role !== 'child'}
   {#await import('../stamp/TimestampSetting.svelte') then setting}<setting.default />{/await}

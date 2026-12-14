@@ -13,7 +13,7 @@ describe('registry', () => {
     expect(Object.keys(FACT_TYPES).sort()).toEqual(
       [
         'adult.nudge', 'batch', 'cal.calendar', 'cal.event', 'cal.override', 'cal.share', 'child.policy', 'connection', 'device', 'device.session', 'entry', 'entry.concern',
-        'family', 'habit', 'habit.check', 'portfolio', 'project', 'purge', 'settings', 'timestamp', 'todo', 'vault.config',
+        'family', 'habit', 'habit.check', 'plan.block', 'portfolio', 'project', 'purge', 'settings', 'timestamp', 'todo', 'vault.config',
       ].sort(),
     );
     expect(isFactType('cal.event')).toBe(true);

@@ -8,7 +8,16 @@ export interface HabitValues {
   title: string;
   /** Days a week, 1 to 7; 7 is every day. */
   perWeek: number;
+  /** Minutes it usually takes, and its usual start (`HH:MM`). Null or left out: not set. */
+  minutes?: number | null;
+  start?: string | null;
 }
+
+/** Spec 06 §4: a length is whole minutes from 1 to a day. Anything else is "not set". */
+export function minutesOf(v: number | null | undefined): number | null {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 1 ? Math.min(1440, Math.round(v)) : null;
+}
+export const startOf = (v: string | null | undefined): string | null => (typeof v === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? v : null);
 
 /** Spec 06 §4 habit row: `title` is 1 to 120 characters. */
 export const HABIT_TITLE_MAX = 120;
@@ -19,7 +28,7 @@ const perWeekOf = (n: number): number => Math.min(7, Math.max(1, Math.trunc(n)))
 
 /** A new habit: for the owner, or by a guardian for a child. */
 export function newHabitRequest(snap: Snapshot, owner: string, id: string, v: HabitValues): SaveRequest {
-  return { vaultOwner: owner, tierName: habitTier(snap, owner), content: { type: 'habit', item: id, op: 'create', set: { title: v.title.trim(), owner, per_week: perWeekOf(v.perWeek), status: 'active' } } };
+  return { vaultOwner: owner, tierName: habitTier(snap, owner), content: { type: 'habit', item: id, op: 'create', set: { title: v.title.trim(), owner, per_week: perWeekOf(v.perWeek), status: 'active', ...(minutesOf(v.minutes) === null ? {} : { minutes: minutesOf(v.minutes) }), ...(startOf(v.start) === null ? {} : { start: startOf(v.start) }) } } };
 }
 
 /** Edits a habit: only the changed keys go in `set`. Null when it is unknown or nothing changed. */
@@ -31,6 +40,9 @@ export function editHabitRequest(snap: Snapshot, owner: string, id: string, v: H
   const title = v.title.trim();
   if (title !== '' && title !== fields.title) set.title = title;
   if (perWeekOf(v.perWeek) !== fields.per_week) set.per_week = perWeekOf(v.perWeek);
+  // Left out of the values: untouched. Null: cleared.
+  if (v.minutes !== undefined && minutesOf(v.minutes) !== (fields.minutes ?? null)) set.minutes = minutesOf(v.minutes);
+  if (v.start !== undefined && startOf(v.start) !== (fields.start ?? null)) set.start = startOf(v.start);
   return Object.keys(set).length === 0 ? null : { vaultOwner: owner, tierName: tier, content: { type: 'habit', item: id, op: 'edit', set } };
 }
 

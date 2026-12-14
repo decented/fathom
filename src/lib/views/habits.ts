@@ -1,6 +1,6 @@
 import type { Snapshot } from '../core';
 import { canDelete, canEdit } from './authority';
-import { type Confirmation, confirmationOf, liveItems, num, peopleOf, str } from './shared';
+import { type Confirmation, confirmationOf, liveItems, num, optStr, peopleOf, str } from './shared';
 import { type Clock, dayNumber, endOfWeek, localParts } from './time';
 
 // Habits (spec 08 §7). A habit is something a person means to do again and again: every day, or so many days a week. Each day it was done is a
@@ -20,6 +20,9 @@ export interface HabitRow {
   title: string;
   /** How many days a week the person means to do it; 7 is every day. */
   perWeek: number;
+  /** How long it usually takes, in minutes, and when it usually starts (`HH:MM`); null when the person set neither. */
+  minutes: number | null;
+  start: string | null;
   status: HabitStatus;
   doneToday: boolean;
   /** Days done in the calendar week that holds today. */
@@ -117,6 +120,8 @@ export function habits(snap: Snapshot, owner: string, clock: Clock, viewer: stri
       owner: live.owner,
       title: str(live.fields.title),
       perWeek,
+      minutes: num(live.fields.minutes) ?? null,
+      start: optStr(live.fields.start),
       status,
       doneToday: days.includes(today),
       doneThisWeek: days.filter((d) => weekStart(dayNumber(d), weekStartsOn) === thisWeek).length,

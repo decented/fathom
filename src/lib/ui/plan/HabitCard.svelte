@@ -3,13 +3,15 @@
   import { cryptoRng } from '../../core';
   import { getLocale } from '../../paraglide/runtime.js';
   import ConfirmDialog from '../log/ConfirmDialog.svelte';
-  import { longDate } from '../log/format';
+  import { clockLabel, longDate } from '../log/format';
   import { deleteCopiesNote } from '../shell/delete-copies';
   import { shell } from '../shell/shell.svelte';
   import { t } from '../t';
   import { type PlanActions, holdEditingWhile } from './actions.svelte';
   import { bestText, frequencyText, streakText, totalText } from './habit-format';
   import { deleteHabitRequest, editHabitRequest, HABIT_TITLE_MAX, habitCheckRequests, habitStatusRequest } from './habit-requests';
+  import LengthAndStart from './LengthAndStart.svelte';
+  import { lengthText } from './length-format';
 
   // One habit (spec 08 §7). Today's tick for its owner; on the Habits page also the last seven days, each a button (a day can be filled in
   // afterwards), the matrix of the last weeks, and Edit, Stop and Delete where the authority rules allow (06 §4). `compact` is the Today row:
@@ -17,12 +19,16 @@
   let { row, actions, clock, readOnly, compact = false }: { row: HabitRow; actions: PlanActions; clock: Clock; readOnly: boolean; compact?: boolean } = $props();
 
   const GRID_WEEKS = 16;
+  /** The owner's default for a habit with no length of its own (spec 08 §7). */
+  const USUAL_MINUTES = 15;
 
   let editing = $state(false);
   let confirming = $state(false);
   let saving = $state(false);
   let title = $state('');
   let perWeek = $state(7);
+  let minutes = $state(USUAL_MINUTES);
+  let start = $state('');
   let titleInput = $state<HTMLInputElement>();
   let editButton = $state<HTMLButtonElement>();
 
@@ -62,6 +68,8 @@
   function startEdit(): void {
     title = row.title;
     perWeek = row.perWeek;
+    minutes = row.minutes ?? USUAL_MINUTES;
+    start = row.start ?? '';
     actions.error = null;
     editing = true;
     queueMicrotask(() => titleInput?.focus());
@@ -76,7 +84,7 @@
     event.preventDefault();
     if (saving || title.trim() === '') return;
     saving = true;
-    const ok = await actions.run((snap) => [editHabitRequest(snap, row.owner, row.id, { title, perWeek })]);
+    const ok = await actions.run((snap) => [editHabitRequest(snap, row.owner, row.id, { title, perWeek, start, ...(minutes === (row.minutes ?? USUAL_MINUTES) ? {} : { minutes }) })]);
     saving = false;
     if (ok) stopEdit();
   }
@@ -109,6 +117,7 @@
           {#each [7, 6, 5, 4, 3, 2, 1] as n (n)}<option value={n}>{frequencyText(n)}</option>{/each}
         </select>
       </div>
+      <LengthAndStart id={`h-${row.id}`} bind:minutes bind:start startLabel={t('day.usualStart')} />
       {#if actions.error}<p class="plan-error" role="alert">{actions.error}</p>{/if}
       <div class="plan-actions">
         <button type="submit" class="primary" disabled={saving || title.trim() === ''}>{saving ? t('editor.saving') : t('habits.saveHabit')}</button>
@@ -137,6 +146,8 @@
     </div>
     <p class="meta">
       <span>{frequencyText(row.perWeek)}</span>
+      {#if !compact && row.minutes !== null}<span>{lengthText(row.minutes)}</span>{/if}
+      {#if !compact && row.start !== null}<span>{clockLabel(row.start)}</span>{/if}
       {#if active && row.perWeek < 7}<span>{t('habits.thisWeek', { done: row.doneThisWeek, target: row.perWeek })}</span>{/if}
       {#if streak}<span class="run">{streak}</span>{/if}
       {#if !compact && best}<span>{best}</span>{/if}

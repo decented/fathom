@@ -5,7 +5,8 @@
 - Two fact types, `habit` and `habit.check` (`src/lib/core/facts/`): the registry, the authority rows, the field shapes and the export coverage list. A check is one day a habit was done, a fact of its own, so each day is signed, batched and timestamped like any other fact.
 - The view (`src/lib/views/habits.ts`): a person's habits in use and stopped, today, this week, the run still going, the longest run, the last seven days and the matrix of the last 16 weeks. Pure: the clock and the first day of the week are parameters.
 - The save requests (`src/lib/ui/plan/habit-requests.ts`): new, edit (changed keys only), stop and start again, delete, and a day done or taken back.
-- The screens: Habits at `/plan/habits`, linked from Plan (`HabitsScreen.svelte`, `HabitCard.svelte`), and a Habits section on Today for the habits in use.
+- The screens: Habits at `/plan/habits`, linked from Plan (`HabitsScreen.svelte`, `HabitCard.svelte`), and a Habits section on Today, there from the start.
+- An optional length and usual start time, used when a habit goes into a day (`docs/day-plan.md`).
 - Runs: days in a row for a habit done every day, weeks in a row for a habit done fewer days a week. A run is shown from two upwards. Nothing says a run ended or a day was missed.
 
 ## Who may do what

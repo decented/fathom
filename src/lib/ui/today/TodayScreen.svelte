@@ -23,6 +23,7 @@
   import { personNames } from '../person-names';
   import CalendarRowItem from '../calendar/CalendarRowItem.svelte';
   import { calendarHref } from '../calendar/navigation';
+  import { hiddenParts, type TodayPart } from './parts';
 
   // Today (spec 15 §1-§2): start a log entry; the to-dos due or overdue; the active projects; the sync state, which in storage mode 1 is "on this
   // device only" with the last export and what is not yet confirmed (05 §1); and the export reminder. Calm by design: no totals, no alarm
@@ -45,7 +46,10 @@
   const dueRows = $derived(view ? [...view.overdue, ...view.dueToday] : []);
   const habitRows = $derived(live.value ? habits(live.value, viewing, clock, viewer, shell.weekStart).active : []);
   // Always there for the person themselves, and for a guardian looking at a child (who can set one), so it can be found before the first habit exists (08 §7).
-  const showHabits = $derived(habitRows.length > 0 || own || (profile?.role === 'guardian' && who?.role === 'child'));
+  // Only the person's own Today is theirs to arrange: a guardian looking at a child sees every part.
+  const hidden = $derived(own && live.value ? hiddenParts(live.value, viewer) : new Set<string>());
+  const shows = (part: TodayPart): boolean => !hidden.has(part);
+  const showHabits = $derived(shows('habits') && (habitRows.length > 0 || own || (profile?.role === 'guardian' && who?.role === 'child')));
   const calendar = $derived.by(() => {
     const snap = live.value;
     const session = shell.snap.session;
@@ -129,6 +133,11 @@
   {#if !view || !panel}<p role="status">{t('common.loading')}</p>
   {:else}
     <div class="plans">
+      {#if shows('plan') && live.value && (own || who?.role === 'child')}
+        {#await import('./DayPlanSection.svelte') then day}
+          {#key viewing}<day.default snap={live.value} owner={viewing} {viewer} {clock} {readOnly} events={plan.events} {actions} />{/key}
+        {/await}
+      {/if}
       {#if showHabits}
         <section class="habits" aria-labelledby="habits-h">
           <h2 id="habits-h">{t('habits.title')}</h2>
@@ -144,6 +153,7 @@
           {/if}
         </section>
       {/if}
+      {#if shows('events')}
       <section aria-labelledby="events-h">
         <h2 id="events-h">{t('today.stillToCome')}</h2>
         {#if !calendar}<p role="status">{t('calendar.unavailable')}</p>
@@ -162,10 +172,12 @@
         </section>
       {/if}
       <a href={calendarHref('day', view.date)}>{t('nav.calendar')}</a>
+      {/if}
     </div>
     <div class="tasks">
       <!-- Beside the to-dos as well, so a failed tick is seen on a phone; the alert under Habits is the one announced. -->
       {#if actions.error && actions.itemEdits === 0}<p class="plan-error" role={showHabits ? undefined : 'alert'}>{actions.error}</p>{/if}
+      {#if shows('todos')}
       <section aria-labelledby="due-h">
         <h2 id="due-h">{t('plan.todos')}</h2>
         {#if dueRows.length === 0}
@@ -177,7 +189,9 @@
         {/if}
         <a href="/plan">{t('today.allTodos')}</a>
       </section>
+      {/if}
 
+      {#if shows('projects')}
       <section aria-labelledby="projects-h">
         <h2 id="projects-h">{t('plan.projects')}</h2>
         {#if view.activeProjects.length === 0}
@@ -196,7 +210,7 @@
         {/if}
         <a href="/plan">{t('today.allProjects')}</a>
       </section>
-
+      {/if}
     </div>
     <footer>
       {#if reminder}
@@ -233,6 +247,7 @@
         </ul>
         <a href={SYNC_PANEL_HREF}>{t('today.syncDetails')}</a>
       </section>
+      {#if own}<a href="/settings/me#today-parts">{t('today.choose')}</a>{/if}
       {#if own && profile?.role === 'guardian' && live.value}
         {#await import('./FamilyPanel.svelte') then family}
           <family.default record={live.value.ledger.record} events={calendar?.events ?? []} {clock} />

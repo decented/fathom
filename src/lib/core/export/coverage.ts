@@ -9,6 +9,7 @@ export const COVERAGE = {
     'todo',
     'habit',
     'habit.check',
+    'plan.block',
     'cal.event',
     'cal.override',
     'cal.calendar',

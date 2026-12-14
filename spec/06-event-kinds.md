@@ -101,11 +101,12 @@ People are referred to by their pubkey.
 | `todo` | As `entry` | 08 §3 | Owner; for a child, also a guardian | For a child's to-do: a guardian always; the child only if no accepted `create` came from a guardian. For an adult's: the owner | As `edit` | `tick`, `untick` (owner only; `cites` the entry, if any; an optional `at`, a positive whole number of seconds no later than the fact's `created_at`, carries the original time when a move re-issues a tick, 08 §4). Done = the later of the two. |
 | `habit` | Owner's `own` (child) / `private` (adult); never `family` | 08 §7 | Owner; for a child, also a guardian | As `todo` | As `edit` | — |
 | `habit.check` | As `habit` | `{ habit_id, date }`: one day the habit was done (08 §7) | Owner's devices only | — | Owner's devices only (taking the day back) | — |
+| `plan.block` | As `habit` | One thing in the person's plan for a day (08 §8) | Owner's devices only | Owner's devices only | Owner's devices only | — |
 | `cal.event` | The creator's audience tier | 09 §4 | A guardian-bound device of the vault owner | Any guardian's device | Any guardian's device | — |
 | `cal.override` | As its series | 09 §5 | Any guardian's device | Any guardian's device | Any guardian's device | — |
 | `cal.calendar` | Its own `audience` tier; refused in a child's vault | 09 §14 | A guardian-bound device of the vault owner | A guardian's device (`calendarGuardian`); `shared` only by an owner device, in the same batch as the `cal.share` change | As `edit`, and refused while `shared` is set or live events name the calendar | — |
 | `cal.share` | Owner's `private`; refused in a child's vault | 09 §15; exact shape below | Owner devices only | Owner devices only | Owner devices only | — |
-| `settings` | Owner's `own` / `private` | `{ style }` | Owner | Owner | — | — |
+| `settings` | Owner's `own` / `private` | `{ style, today_hidden? }` | Owner | Owner | — | — |
 | `child.policy` | Child's `own` | `{ ai_enabled, connection, budget_tokens, share_name, share_age, nudge }` | A guardian | A guardian | — | — |
 | `adult.nudge` | Owner's `private` | `{ nudge }` | Owner | Owner | — | — |
 | `device.session` | Owner's `private` (refused in a child's vault, which has none) | `{ session }`, exactly: 64 lowercase hex, that device's signing session public key, used only to name its connection in My Signet (02 §1, §4); `item` is the device's `device` item id | The device itself: any other author is refused, written or received (M5 task 10a) | Same | — | — |
@@ -129,12 +130,13 @@ People are referred to by their pubkey.
 | `entry` | `date`, `mode` (`write`, `guided_tree`, `guided_ai`) | `text` (≤ 100,000), `turns` (≤ 200 of `{ from: "fathom"\|"ai"\|"person", text ≤ 10,000, node? ≤ 200 }`), `title` (1–80), `summary` (≤ 2,000), `media` (≤ 20 media references, at most 10 of them photos), `project_ids` (≤ 50 ids), `event_ids` (≤ 50 ids) |
 | `project` | `title` (1–120), `owner`, `status` (`active`, `done`, `archived`), `deadline` | `description` (≤ 10,000), `shared` (boolean; refused in a child's vault), `started_at`, `status_at` (project times, below) |
 | `todo` | `title` (1–200), `owner`, `deadline` | `notes` (≤ 10,000), `project_id` |
-| `habit` | `title` (1–120), `owner`, `per_week` (a whole number 1–7: the days a week it is meant to be done; 7 is every day), `status` (`active`, `archived`) | — |
+| `habit` | `title` (1–120), `owner`, `per_week` (a whole number 1–7: the days a week it is meant to be done; 7 is every day), `status` (`active`, `archived`) | `minutes` (a whole number 1–1,440: how long it usually takes), `start` (`HH:MM`: when it usually starts) |
 | `habit.check` | `habit_id`, `date` (`YYYY-MM-DD`, the person's own day; no later than the UTC date one day after the fact's `created_at`, so a day can be filled in afterwards and never ahead) | — |
+| `plan.block` | `date` (`YYYY-MM-DD`), `kind` (`habit`, `todo`, `project`, `other`), `order` (a safe whole number) | `ref_id` (the habit, to-do or project; required for those kinds, refused for `other`), `title` (1–120; required for `other`), `start` (`HH:MM`), `minutes` (a whole number 1–1,440), `done` (boolean). An edit never changes `kind` or `ref_id` and never clears `title` |
 | `cal.event` | `summary` (1–200), `start`, `status` (`confirmed`, `cancelled`), `audience` (tier id) | `description` (≤ 10,000), `location` (≤ 1,000), `end`, `rrule` (1–1,024, supported subset), `participants` (≤ 50 pubkeys), `reminders` (≤ 10 integer minute offsets, each 0–2,147,483,647), `calendar` (item id of a `cal.calendar` in the same vault, 09 §14), `source` (32 hex, 09 §13) |
 | `cal.calendar` | `name` (1–60), `audience` (tier id) | `shared` (`true`; absent otherwise) |
 | `cal.override` | `event_id` (series id), `recurrence_id` (original occurrence date) | `summary` (1–200), `description`, `location`, `start`, `end`, `participants`, `reminders`, `status`, with event shapes; absent keys inherit the series |
-| `settings` | `style` (`captain`, `journal`, `worklog`) | — |
+| `settings` | `style` (`captain`, `journal`, `worklog`) | `today_hidden` (≤ 32 different names of lower-case letters and hyphens: the parts of Today the person hides, 15 §5; unknown names are kept) |
 
 - `owner` must equal the vault owner, and an `edit` can't change it.
 - **Size cap** (decided here): a fact's event `content`, as sealed and published, is at most 262,144 characters. Receivers drop a larger one (05 §6), and saving refuses a fact that would exceed it, so an author never keeps what every other device drops. The field limits above are upper bounds within that cap: a 100,000-character entry of Latin text fits, but one of mostly CJK or emoji text may not, and the editor says so before saving (Task 16 of M2). The M4 relay survey (17 §1 P2) found that an event of about 360 KB was held by the first three suggested relays and that replication across all of them becomes partial above about 60 KB; a refusal for size is learned per relay (05 §5).

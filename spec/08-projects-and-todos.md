@@ -1,4 +1,4 @@
-# 08 — Projects, to-dos and habits
+# 08 — Projects, to-dos, habits and the day plan
 
 Projects and to-dos are the planning half of Fathom. The log (07) is where they meet the record: an entry links to projects, and saying "I did X" ticks a to-do. Habits (§7) are the things a person means to do again and again.
 
@@ -73,7 +73,7 @@ Quick add clears a successful submission and restores the hard deadline default 
 
 An open to-do edit form survives its row moving to another group, and closes on a successful save even when the save itself moves the row (decided 2026-11-10, review round; as built after an independent review in November 2026). Project and to-do edits write only the fields the person changed since the form opened (07 §6).
 
-**Not in v1:** recurring to-dos, manual priority, a "today's focus" list. (Habits are §7.)
+**Not in v1:** recurring to-dos, manual priority. (Habits are §7; the plan for today is §8.)
 
 ## 4. Visibility
 
@@ -95,7 +95,7 @@ Deadlines of projects and to-dos are drawn on the calendar (09 §1) and remind a
 
 A habit is something a person means to do again and again: a language lesson, brushing teeth, 50 push-ups, a bike ride. It is not a to-do. A to-do is done once and leaves the list; a habit stays, and what matters is the days it was done, seen over time.
 
-**Fields** (`habit` fact, 06 §4): `title` (1–120), `owner`, `per_week` (1–7: how many days a week the person means to do it; 7 is every day, 1 is once a week) and `status` (`active` or `archived`). A habit sits in its owner's own tier (a child's `own`, an adult's `private`) and is never shared with the family in v1.
+**Fields** (`habit` fact, 06 §4): `title` (1–120), `owner`, `per_week` (1–7: how many days a week the person means to do it; 7 is every day, 1 is once a week) and `status` (`active` or `archived`). Two more are optional: `minutes`, how long it usually takes (the form starts at 15), and `start`, when it usually starts. They are used when the habit goes into a day (§8). A habit sits in its owner's own tier (a child's `own`, an adult's `private`) and is never shared with the family in v1.
 
 **A day done** is a `habit.check` fact of its own, `{ habit_id, date }`, in the same tier. So each day is signed, batched and timestamped like any other fact (03): the days are part of the record, not a counter. `date` is the person's own calendar day. A day may be filled in afterwards; the fact's signed time still says when it was written. A day can never be marked ahead (06 §4). Taking a day back tombstones its check. Two devices that tick the same day while apart leave two checks, which count as one day; taking the day back removes both.
 
@@ -112,9 +112,35 @@ A habit is something a person means to do again and again: a language lesson, br
 - A run is shown from two upwards ("12 days in a row"), with the longest run when that is longer. **Nothing says a run ended, a day was missed, or how long ago.** A run that has ended is simply not shown; the days stay.
 
 **Screens.**
-- **Habits** (`/plan/habits`, linked from Plan): a new-habit form (what, and how often), then each habit in use, in the order it was made, so a row never moves when it is ticked. Each shows a round tick for today, how often, "{done} of {n} this week" for a weekly habit, the run, the count of days done, the last seven days as seven buttons (each marks that day done or takes it back), and a matrix of the last 16 calendar weeks, one column a week. Stopped habits follow, folded away.
+- **Habits** (`/plan/habits`, linked from Plan): a new-habit form (what, how often, how long, and an optional usual start time), then each habit in use, in the order it was made, so a row never moves when it is ticked. Each shows a round tick for today, how often, "{done} of {n} this week" for a weekly habit, the run, the count of days done, the last seven days as seven buttons (each marks that day done or takes it back), and a matrix of the last 16 calendar weeks, one column a week. Stopped habits follow, folded away.
 - **Today** lists the habits in use above the day's events, each with today's tick and its run, and a link to all habits. The section is there before the first habit exists, with a line on what it is for and "Add a habit" (owner, 2026-12-14: it could not be found), and for a guardian viewing a child, who can set one.
 - For a guardian viewing a child, the tick and the day buttons are not offered: the same days are shown, read only.
 
 **Not in v1:** reminders for a habit; freezes or passes that carry a run over a missed day; a number with each day (how many, how far, how long); habits on the timeline, in a portfolio or in an evidence file; habits in the AI's context or ticked from the log; sharing a habit with the family; linking a habit to a project.
 
+## 8. The day plan (decided 2026-12-14, owner)
+
+The first thing in a day is to work out what to do in it. "Your day" on Today is where a person does that: they pick from their habits, to-dos and projects, add things like lunch, and put it all in order. It is one plan with two ways to see it, because some people work from a list in order and others from blocks of time.
+
+**Fields** (`plan.block` fact, 06 §4): one thing in the plan for one `date`. `kind` says what it stands for; a habit, to-do or project is named by `ref_id` and shows its name as it is now; anything else has its own `title`. `start` is a wall-clock time, and without one the thing is for any time that day. `minutes` is how long; when absent it is the habit's own length, else 15 for a habit, 30 for a to-do, 60 for project time and 30 for anything else. `order` is the place among the things with no time. It sits in its owner's own tier, as a habit does, and is never shared with the family.
+
+**Planned is not done.** A block never says a thing was done. A planned habit is done when its day is ticked (§7) and a planned to-do when it is ticked (§3), wherever that happens. Only project time and things with a title of their own carry `done`.
+
+**Who may do what.** Only the owner plans their day. A guardian sees a child's plan and changes nothing in it.
+
+**What is ready to add.**
+- A habit done every day, until it is planned or done today.
+- A habit for so many days a week, while any are left this week, with the count in words: "{planned} planned, {done} done this week, {left} to go". Planning one takes it off what is left; it goes into a day once.
+- To-dos due or overdue, then the other open ones, until they are planned.
+- Active projects, as often as wanted: time for a project is meant to be easy to set aside, in as many pieces as it takes.
+- Lunch, Break, or anything typed.
+
+**As a list.** Things with no time in the person's order, moved with up and down buttons; then things with a time, earliest first.
+
+**As time blocks.** Things with no time at the top, with the day's all-day events; below them the whole day, with the calendar's events drawn in and not movable. Habits ready to add wait above it. A thing is dragged onto the day to start at the nearest quarter of an hour, and back to the top to lose its time. A mouse may take it anywhere; a finger takes it by its grip, so the page still scrolls. Every drag has an equal without dragging: Add, and the start time in the form (WCAG 2.5.7). Things at the same time are drawn side by side. The choice of list or time blocks is kept on the device (05 §4, `day-plan-mode`).
+
+**Changing a block.** Its time, its length and, for a thing with its own title, its title. "Split in two" cuts it into two pieces, one after the other, so something else can go in the middle; a habit is one thing a day and is not cut. "Take out of your day" tombstones the block and leaves what it stood for alone. A habit planned on two devices while apart is shown once, and taking it out removes both.
+
+**Afterwards.** Project time that is done offers "Write it up", which starts a new entry linked to the project. A new entry dated today shows what was done today and what else was planned, with a button that puts it into the text; nothing is put there without it. What was not done is "also planned", never missed. A block stays on its own day: nothing is carried over, and a to-do or habit not done is simply ready to add again.
+
+**Not in v1:** planning another day; reminders from a plan; the plan in the calendar, on the timeline, in a portfolio or in an evidence file; the plan in the AI's context.

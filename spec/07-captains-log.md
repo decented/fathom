@@ -27,6 +27,8 @@ From the log screen, a person picks one of:
 - **Writing for a child** (decided here, carried over): in a child's profile on a guardian's phone or a shared tablet (added by a guardian, 02 §3, so the entry is signed by the child's device key there), a "Writing for {name}" toggle switches prompts from "you" to the child's name, for children who can't type yet. The entry is still the child's.
 - An AI session that fails mid-way hands over to the question tree at the same point, with a short notice. Nothing is lost.
 
+**From the day.** A new entry dated today shows what was done today and what else was planned, when there is anything, with "Start with this" to put it into the text (08 §8). The entry stays as the person leaves it.
+
 ## 3. The done screen
 
 Every mode ends on the done screen before saving:

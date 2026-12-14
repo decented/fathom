@@ -226,6 +226,10 @@ interface FeatureKey {
 
 const req = (ok: (v: unknown) => boolean): FeatureKey => ({ required: true, ok });
 const opt = (ok: (v: unknown) => boolean): FeatureKey => ({ required: false, ok });
+/** A length in whole minutes, up to a day. */
+const isMinutes = (v: unknown): boolean => typeof v === 'number' && Number.isSafeInteger(v) && v >= 1 && v <= 1440;
+/** A wall-clock time, `HH:MM`. */
+const isClockTime = (v: unknown): boolean => typeof v === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
 
 // spec 06 §4 "Feature field shapes" table. `owner` (project, todo) is handled apart, against the vault owner.
 const FEATURE_SHAPES: Partial<Record<FactType, Record<string, FeatureKey>>> = {
@@ -261,11 +265,24 @@ const FEATURE_SHAPES: Partial<Record<FactType, Record<string, FeatureKey>>> = {
     owner: req(() => true),
     per_week: req((v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 1 && v <= 7),
     status: req((v) => v === 'active' || v === 'archived'),
+    minutes: opt(isMinutes),
+    start: opt(isClockTime),
   },
   // One day a habit was done. Its bound against the fact's signed time is in `validateFactFields`.
   'habit.check': {
     habit_id: req(isId),
     date: req(isDate),
+  },
+  // One thing in the plan for a day (spec 08 §8). What `kind` asks of `ref_id` and `title` is in `validateFactFields`.
+  'plan.block': {
+    date: req(isDate),
+    kind: req((v) => v === 'habit' || v === 'todo' || v === 'project' || v === 'other'),
+    ref_id: opt(isId),
+    title: opt((v) => typeof v === 'string' && v.length >= 1 && v.length <= 120),
+    start: opt(isClockTime),
+    minutes: opt(isMinutes),
+    order: req((v) => typeof v === 'number' && Number.isSafeInteger(v)),
+    done: opt((v) => typeof v === 'boolean'),
   },
   'cal.event': {
     summary: req((v) => typeof v === 'string' && v.length >= 1 && v.length <= 200),
@@ -303,6 +320,8 @@ const FEATURE_SHAPES: Partial<Record<FactType, Record<string, FeatureKey>>> = {
   },
   settings: {
     style: req((v) => v === 'captain' || v === 'journal' || v === 'worklog'),
+    // The parts of Today the person hides (spec 15 §2). Names a build does not know are kept and ignored, so an older device never refuses a newer one's list.
+    today_hidden: opt((v) => Array.isArray(v) && v.length <= 32 && v.every((x) => typeof x === 'string' && /^[a-z][a-z-]{0,31}$/.test(x)) && new Set(v).size === v.length),
   },
 };
 
@@ -358,6 +377,12 @@ export function validateFactFields(c: FactContent, vault: FieldVault, createdAt:
   // spec 06 §4 habit.check row: a day can be filled in afterwards but never ahead of time. The signed time is UTC and the day is the person's own,
   // so the bound is the UTC date one day after `created_at`, which is past midnight in every time zone.
   if (c.type === 'habit.check' && typeof c.set?.date === 'string' && c.set.date > new Date((createdAt + 86_400) * 1000).toISOString().slice(0, 10)) return false;
+  // spec 06 §4 plan.block row: a habit, a to-do or a project is named by its id, anything else by its title; neither changes afterwards.
+  if (c.type === 'plan.block') {
+    const set = c.set ?? {};
+    if (c.op === 'create' && (set.kind === 'other' ? typeof set.title !== 'string' || Object.hasOwn(set, 'ref_id') : typeof set.ref_id !== 'string')) return false;
+    if (c.op === 'edit' && (Object.hasOwn(set, 'kind') || Object.hasOwn(set, 'ref_id') || set.title === null)) return false;
+  }
   // spec 06 §4: feature types check their known keys and ignore unknown ones (06 §3).
   const feature = FEATURE_SHAPES[c.type];
   if (feature) return validFeature(c, feature, vault);

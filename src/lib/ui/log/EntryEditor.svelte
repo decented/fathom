@@ -147,6 +147,9 @@
   <section aria-labelledby="editor-h">
     <h1 id="editor-h" tabindex="-1" bind:this={heading}>{editor.kind === 'new' ? t('session.begin') : t('entry.edit')}</h1>
     {@render readership()}
+    {#if editor.kind === 'new' && editor.date === today}
+      {#await import('./DayRecap.svelte') then recap}<recap.default {editor} />{/await}
+    {/if}
 
     <form
       onsubmit={(e) => {

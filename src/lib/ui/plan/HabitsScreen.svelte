@@ -10,6 +10,8 @@
   import HabitCard from './HabitCard.svelte';
   import { frequencyText } from './habit-format';
   import { HABIT_TITLE_MAX, newHabitRequest } from './habit-requests';
+  import LengthAndStart from './LengthAndStart.svelte';
+  import { DEFAULT_MINUTES } from '$lib/views/day-plan';
   import './plan.css';
 
   // Habits (spec 08 §7, 15 §1): the habits of the person being viewed - the viewer's own, or a child's for a guardian, who may set one and sees
@@ -28,6 +30,8 @@
 
   let title = $state('');
   let perWeek = $state(7);
+  let minutes = $state(DEFAULT_MINUTES.habit);
+  let start = $state('');
   let saving = $state(false);
   let input = $state<HTMLInputElement>();
 
@@ -37,7 +41,7 @@
     event.preventDefault();
     if (saving || title.trim() === '') return;
     saving = true;
-    const submitted = { owner: viewing, title, perWeek };
+    const submitted = { owner: viewing, title, perWeek, minutes, start };
     const id = newId(cryptoRng);
     try {
       const ok = await actions.run((snap) => [newHabitRequest(snap, submitted.owner, id, submitted)]);
@@ -45,6 +49,8 @@
       if (ok && viewing === submitted.owner && title === submitted.title) {
         title = '';
         perWeek = 7;
+        minutes = DEFAULT_MINUTES.habit;
+        start = '';
         input?.focus();
       }
     } finally {
@@ -78,6 +84,7 @@
                 {#each [7, 6, 5, 4, 3, 2, 1] as n (n)}<option value={n}>{frequencyText(n)}</option>{/each}
               </select>
             </div>
+            <LengthAndStart id="habit" bind:minutes bind:start startLabel={t('day.usualStart')} />
             <button type="submit" class="primary" disabled={saving || title.trim() === ''}>{t('common.add')}</button>
           </div>
         </form>
