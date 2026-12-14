@@ -27,7 +27,7 @@ android {
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode = (project.findProperty('fathomVersionCode') ?: '1').toInteger()
-        versionName "0.3.0"
+        versionName "0.3.1"
         buildConfigField 'String', 'FATHOM_SOURCE_COMMIT', "\"${fathomSourceCommit}\""
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {

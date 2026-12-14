@@ -1,0 +1,1 @@
+Version 0.3.1. Sync now works with a single relay, so you can keep everything on one of your own. The choice to make on a child's phone now says "Set this up as a child's device".
