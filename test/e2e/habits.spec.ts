@@ -95,6 +95,21 @@ test('a guardian sets a habit for a child and sees its days, but cannot tick the
   await expect(page.getByRole('button', { name: 'Edit Reading' })).toBeVisible();
 });
 
+test('Today shows Habits before there are any, and leads to adding the first one', async ({ page }) => {
+  await firstRun(page, { name: 'Riley' });
+  await nav(page, '/');
+  const section = page.getByRole('region', { name: 'Habits', exact: true });
+  await expect(section).toContainText('Is there something you want to do every day or every week?');
+  await section.getByRole('link', { name: 'Add a habit', exact: true }).click();
+  await expect(page).toHaveURL(/\/plan\/habits$/);
+  await page.getByLabel('What do you want to do?').fill('Push-ups');
+  await page.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(page.getByRole('checkbox', { name: 'Push-ups' })).toBeVisible();
+  await nav(page, '/');
+  await section.getByRole('checkbox', { name: 'Push-ups' }).check();
+  await expect(section.getByRole('link', { name: 'All habits', exact: true })).toBeVisible();
+});
+
 test('by keyboard: a tick and a day keep the focus and show it', async ({ page }) => {
   await firstRun(page, { name: 'Riley' });
   await nav(page, '/plan');

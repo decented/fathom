@@ -4848,6 +4848,8 @@
   "habits.titleFor": "Habits for {name}",
   "habits.intro": "Things you want to do again and again. Tick the days you do them and watch them add up.",
   "habits.empty": "No habits yet.",
+  "habits.todayEmpty": "Is there something you want to do every day or every week? Add it, then tick it here each time you do it.",
+  "habits.addFirst": "Add a habit",
   "habits.addHeading": "New habit",
   "habits.name": "What do you want to do?",
   "habits.howOften": "How often?",

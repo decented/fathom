@@ -80,6 +80,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Needed to record at all, though it never shows a prompt: when the page asks for the microphone, Capacitor requests this together with RECORD_AUDIO and refuses the page unless both are granted. Android always refuses a permission that is not declared here. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- Unlock by fingerprint or face on Android 9 and later (docs/m5-android-biometrics.md). Granted at install, with no prompt; it asks for the system's dialog and reads nothing. -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <!-- Reminders. Fathom is a calendar app that shows event notifications, and its reminders are a core function: the case Google Play's exact-alarm policy names for USE_EXACT_ALARM. On Android 13 and later that permission is granted at install with no prompt, so reminders fire on time. SCHEDULE_EXACT_ALARM exists only for Android 12 and 12L (the platform's documented pattern: one of the two applies on a device); there the person can allow or withdraw it, and without it reminders use inexact alarms. -->

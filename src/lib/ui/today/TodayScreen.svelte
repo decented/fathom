@@ -44,6 +44,8 @@
   const panel = $derived(live.value && profile ? syncPanel(live.value, profile.device, clock.nowSec, null) : null);
   const dueRows = $derived(view ? [...view.overdue, ...view.dueToday] : []);
   const habitRows = $derived(live.value ? habits(live.value, viewing, clock, viewer, shell.weekStart).active : []);
+  // Always there for the person themselves, and for a guardian looking at a child (who can set one), so it can be found before the first habit exists (08 §7).
+  const showHabits = $derived(habitRows.length > 0 || own || (profile?.role === 'guardian' && who?.role === 'child'));
   const calendar = $derived.by(() => {
     const snap = live.value;
     const session = shell.snap.session;
@@ -127,6 +129,21 @@
   {#if !view || !panel}<p role="status">{t('common.loading')}</p>
   {:else}
     <div class="plans">
+      {#if showHabits}
+        <section class="habits" aria-labelledby="habits-h">
+          <h2 id="habits-h">{t('habits.title')}</h2>
+          {#if actions.error && actions.itemEdits === 0}<p class="plan-error" role="alert">{actions.error}</p>{/if}
+          {#if habitRows.length > 0}
+            <ul>
+              {#each habitRows as row (row.id)}<HabitCard {row} {actions} {clock} {readOnly} compact />{/each}
+            </ul>
+            <a href="/plan/habits">{t('habits.all')}</a>
+          {:else}
+            <p class="empty">{own ? t('habits.todayEmpty') : t('habits.empty')}</p>
+            <a href="/plan/habits">{readOnly ? t('habits.all') : t('habits.addFirst')}</a>
+          {/if}
+        </section>
+      {/if}
       <section aria-labelledby="events-h">
         <h2 id="events-h">{t('today.stillToCome')}</h2>
         {#if !calendar}<p role="status">{t('calendar.unavailable')}</p>
@@ -147,16 +164,8 @@
       <a href={calendarHref('day', view.date)}>{t('nav.calendar')}</a>
     </div>
     <div class="tasks">
-      {#if actions.error && actions.itemEdits === 0}<p class="plan-error" role="alert">{actions.error}</p>{/if}
-      {#if habitRows.length > 0}
-        <section aria-labelledby="habits-h">
-          <h2 id="habits-h">{t('habits.title')}</h2>
-          <ul>
-            {#each habitRows as row (row.id)}<HabitCard {row} {actions} {clock} {readOnly} compact />{/each}
-          </ul>
-          <a href="/plan/habits">{t('habits.all')}</a>
-        </section>
-      {/if}
+      <!-- Beside the to-dos as well, so a failed tick is seen on a phone; the alert under Habits is the one announced. -->
+      {#if actions.error && actions.itemEdits === 0}<p class="plan-error" role={showHabits ? undefined : 'alert'}>{actions.error}</p>{/if}
       <section aria-labelledby="due-h">
         <h2 id="due-h">{t('plan.todos')}</h2>
         {#if dueRows.length === 0}
@@ -280,11 +289,11 @@
   .tasks :global(.todo .meta), .tasks :global(.todo .notes) { color: inherit; }
   .tasks :global(.todo .overdue) { background: none; color: inherit; border-color: currentColor; }
   .tasks :global(.todo:has(form)) { color: var(--text); }
-  .tasks :global(.habit) {
+  .habits :global(.habit) {
     background: transparent; border: 0; border-bottom: 1px solid var(--table-edge);
     border-radius: 0; color: inherit; padding-inline: 0;
   }
-  .tasks :global(.habit .meta), .tasks :global(.habit .run), .tasks :global(.habit .tick) { color: inherit; }
+  .habits :global(.habit .meta), .habits :global(.habit .run), .habits :global(.habit .tick) { color: inherit; }
   footer { border-top: 1px solid var(--table-edge); padding-top: .85rem; }
   .reminder { color: var(--text); background: var(--surface); border-radius: var(--cut); padding: 1rem; margin-bottom: 1rem; }
   @media (min-width: 56rem) {

@@ -113,7 +113,7 @@ A habit is something a person means to do again and again: a language lesson, br
 
 **Screens.**
 - **Habits** (`/plan/habits`, linked from Plan): a new-habit form (what, and how often), then each habit in use, in the order it was made, so a row never moves when it is ticked. Each shows a round tick for today, how often, "{done} of {n} this week" for a weekly habit, the run, the count of days done, the last seven days as seven buttons (each marks that day done or takes it back), and a matrix of the last 16 calendar weeks, one column a week. Stopped habits follow, folded away.
-- **Today** lists the habits in use, each with today's tick and its run, and a link to all habits. The section is absent when there are none.
+- **Today** lists the habits in use above the day's events, each with today's tick and its run, and a link to all habits. The section is there before the first habit exists, with a line on what it is for and "Add a habit" (owner, 2026-12-14: it could not be found), and for a guardian viewing a child, who can set one.
 - For a guardian viewing a child, the tick and the day buttons are not offered: the same days are shown, read only.
 
 **Not in v1:** reminders for a habit; freezes or passes that carry a run over a missed day; a number with each day (how many, how far, how long); habits on the timeline, in a portfolio or in an evidence file; habits in the AI's context or ticked from the log; sharing a habit with the family; linking a habit to a project.
