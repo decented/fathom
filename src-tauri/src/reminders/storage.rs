@@ -208,7 +208,8 @@ fn decode(bytes: &[u8]) -> Option<State> {
     Some(State { items, delivered: disk.delivered })
 }
 
-#[cfg(test)]
+// Both tests are about Unix file modes; Windows has none.
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 

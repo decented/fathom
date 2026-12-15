@@ -273,6 +273,8 @@ mod tests {
         assert!(took >= std::time::Duration::from_millis(2900), "ended after {took:?}");
     }
 
+    // Unix file descriptors, read from Linux's /proc; Windows has neither.
+    #[cfg(unix)]
     /// The descriptors a child sees, as numbers, when it is started as the replacing starts the fresh image (`closer`: whether the marking runs first).
     fn descriptors_seen_by_a_child(closer: bool) -> (Vec<i32>, Vec<i32>) {
         use std::os::unix::process::CommandExt;
@@ -287,6 +289,7 @@ mod tests {
         (mine, String::from_utf8(out.stdout).unwrap().split_whitespace().map(|n| n.parse().unwrap()).collect())
     }
 
+    #[cfg(unix)]
     #[test]
     fn nothing_but_standard_input_output_and_error_crosses_the_exec() {
         let (mine, seen) = descriptors_seen_by_a_child(false);

@@ -14,6 +14,8 @@ fn scratch() -> Dir {
     fs::create_dir_all(&dir).unwrap();
     Dir(dir)
 }
+// Unix file modes; Windows has none.
+#[cfg(unix)]
 fn mode(path: &Path) -> u32 { std::os::unix::fs::PermissionsExt::mode(&fs::metadata(path).unwrap().permissions()) & 0o777 }
 fn labels(open: &str, quit: &str) -> Labels { Labels { open: open.into(), quit: quit.into() } }
 fn names(dir: &Path) -> Vec<String> {
@@ -65,8 +67,12 @@ fn the_exec_line_quotes_the_path_so_a_launcher_reads_back_the_same_one() {
 #[test]
 fn a_path_that_cannot_be_written_safely_is_refused() {
     for path in ["/tmp/new\nline", "/tmp/tab\there", "/tmp/nul\0x", "/tmp/esc\u{1b}x"] { assert_eq!(exec_line(Path::new(path)), None, "{path:?}"); assert_eq!(autostart_entry(Path::new(path)), None); }
-    use std::os::unix::ffi::OsStrExt;
-    assert_eq!(exec_line(Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff\xfe"))), None);
+    // A name that is not UTF-8 can only be made from bytes on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(exec_line(Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff\xfe"))), None);
+    }
 }
 
 #[test]
@@ -96,6 +102,7 @@ fn the_entry_lives_in_autostart_under_the_identifier_and_nothing_else_can_be_nam
     for bad in ["", ".hidden", "../x", "a/b", "a b", "a\nb", "é"] { assert_eq!(autostart_path(home, bad), None, "{bad:?}"); }
 }
 
+#[cfg(unix)]
 #[test]
 fn the_entry_is_written_whole_with_no_temporary_left_and_removed_cleanly() {
     let dir = scratch();
@@ -153,6 +160,7 @@ fn a_moved_app_gets_its_entry_rewritten_and_nothing_else_is_touched() {
 
 // ---- The saved choice and the words ----
 
+#[cfg(unix)]
 #[test]
 fn the_choice_is_saved_whole_and_private_and_read_back() {
     let dir = scratch();
@@ -482,6 +490,7 @@ fn a_start_sweeps_the_temporary_files_a_cut_off_write_left_and_nothing_else() {
     assert!(keep.iter().all(|p| p.exists()));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_directory_sync_that_fails_after_the_rename_does_not_report_a_write_that_happened() {
     let dir = scratch();
