@@ -32,6 +32,8 @@ jobs:
             src-tauri/target
           key: cargo-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
+      # The package scripts are written for a Unix shell (`NAME=value command`); npm runs them with cmd on Windows unless told otherwise. Git's bash is on the hosted image.
+      - run: npm config set script-shell "C:\\Program Files\\Git\\bin\\bash.exe"
       - run: npm ci
       - run: npm run desktop:web
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
