@@ -17,6 +17,8 @@ jobs:
       run:
         shell: bash
     steps:
+      # The files exactly as stored, with Unix line endings, as every other build sees them: the checks read them by line and the build hashes them.
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
