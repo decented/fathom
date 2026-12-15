@@ -54,6 +54,36 @@
       "licence": "MPL-2.0",
       "text": "MPL-2.0.txt",
       "reason": "It declares MPL-2.0. The text is the standard Mozilla Public License 2.0, as the Servo family of crates (cssparser) ships it."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "webview2-com",
+      "version": "0.39.1",
+      "licence": "MIT",
+      "text": "MIT.txt",
+      "copyright": "Copyright (c) 2021 Bill Avery",
+      "platforms": ["win32"],
+      "reason": "It declares MIT and names no authors. The holder is the one named in the LICENSE file of its source repository (github.com/wravery/webview2-rs), which its metadata gives. Windows only: the WebView2 bindings the desktop shell uses there."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "webview2-com-macros",
+      "version": "0.8.1",
+      "licence": "MIT",
+      "text": "MIT.txt",
+      "copyright": "Copyright (c) 2021 Bill Avery",
+      "platforms": ["win32"],
+      "reason": "It declares MIT and names no authors. The holder is the one named in the LICENSE file of its source repository (github.com/wravery/webview2-rs), which its metadata gives. Windows only: the WebView2 bindings the desktop shell uses there."
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "webview2-com-sys",
+      "version": "0.39.1",
+      "licence": "MIT",
+      "text": "MIT.txt",
+      "copyright": "Copyright (c) 2021 Bill Avery",
+      "platforms": ["win32"],
+      "reason": "It declares MIT and names no authors. The holder is the one named in the LICENSE file of its source repository (github.com/wravery/webview2-rs), which its metadata gives. Windows only: the WebView2 bindings the desktop shell uses there."
     }
   ]
 }
