@@ -56,11 +56,18 @@ export function withRegistration(code, svelte, found) {
 }
 
 /**
- * @param {{ messages?: string }} [options]
+ * A path with forward slashes: the bundler names modules that way on Windows too (`D:/a/fathom/src/...`), while Node gives the repository as `D:\\a\\fathom\\`.
+ * @param {string} path
+ * @returns {string}
+ */
+export const slashed = (path) => path.replace(/\\/g, '/');
+
+/**
+ * @param {{ messages?: string; root?: string }} [options] `root` is the repository (the tests give a Windows one)
  * @returns {import('vite').Plugin}
  */
 export function fathomMessageRegistry(options = {}) {
-  const root = REPO_ROOT.replace(/\/$/, '');
+  const root = slashed(options.root ?? REPO_ROOT).replace(/\/$/, '');
   const ids = readMessageIds(options.messages ?? `${root}/messages/en-GB.json`);
   const idSet = new Set(ids);
   const messages = `${root}/src/lib/paraglide/messages.js`;
@@ -76,7 +83,8 @@ export function fathomMessageRegistry(options = {}) {
       const message = id.slice(RESOLVED_PREFIX.length);
       return `import { ${JSON.stringify(message)} as message } from ${JSON.stringify(messages)};\nimport { register } from ${JSON.stringify(catalogue)};\nregister(${JSON.stringify(message)}, message);\n`;
     },
-    transform(code, id) {
+    transform(code, module) {
+      const id = slashed(module);
       if (id.includes('?') || id.includes('\0') || id.includes('/node_modules/')) return null;
       // Tests under test/ are covered too, so a test that names an id registers it as the app's own modules do.
       if (!(id.startsWith(root + '/src/') || id.startsWith(root + '/test/')) || id.startsWith(root + '/src/lib/paraglide') || id === catalogue) return null;
