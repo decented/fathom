@@ -83,6 +83,8 @@ fn the_entry_is_a_desktop_file_that_starts_the_app_in_the_background() {
     assert!(entry.ends_with('\n'));
 }
 
+// Unix paths ("/x/config" is not absolute on Windows), for the XDG folders of Linux.
+#[cfg(unix)]
 #[test]
 fn the_config_home_is_xdg_config_home_or_dot_config_under_home() {
     let os = |s: &str| Some(OsString::from(s));
@@ -211,6 +213,8 @@ fn the_words_are_checked_like_the_reminder_words() {
 
 // ---- The wait for a tray at login (`--background`, before the app is built) ----
 
+// Unix paths ("/x/config" is not absolute on Windows), for the XDG folders of Linux.
+#[cfg(unix)]
 #[test]
 fn the_data_home_is_xdg_data_home_or_local_share_under_home() {
     let os = |s: &str| Some(std::ffi::OsString::from(s));

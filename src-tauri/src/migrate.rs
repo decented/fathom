@@ -427,7 +427,14 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
             if src == root.join(RUNNING_LOCK) { continue; }
             let kind = fs::symlink_metadata(&src)?.file_type();
             if kind.is_dir() { copy(root, &src, &dst)?; }
-            else if kind.is_file() { fs::copy(&src, &dst)?; fs::File::open(&dst)?.sync_all()?; }
+            else if kind.is_file() {
+                fs::copy(&src, &dst)?;
+                // Windows flushes a file only through a handle that may write to it; a read-only one is refused ("Access is denied").
+                #[cfg(windows)]
+                fs::OpenOptions::new().write(true).open(&dst)?.sync_all()?;
+                #[cfg(not(windows))]
+                fs::File::open(&dst)?.sync_all()?;
+            }
             else { return Err(io::Error::new(io::ErrorKind::Unsupported, format!("{} is neither a file nor a folder", src.display()))); }
         }
         sync_dir(to);
