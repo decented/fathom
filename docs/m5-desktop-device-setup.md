@@ -25,6 +25,24 @@ The shell is `src-tauri/target/debug/fathom-desktop` unless `FATHOM_DESKTOP_BIN`
 
 Evidence goes to `test-results/desktop-device-setup/<case>/` (`evidence.json`, the shells' vault logs).
 
+### Joining a family by invitation (cases J1 and J2)
+
+`test/desktop-spike/desktop-join.spec.ts`, run by the same script, the same three builds:
+
+```
+FATHOM_DEVICE_SETUP_SPEC=desktop-join.spec.ts npm run test:desktop-device-setup                    # both cases
+FATHOM_DEVICE_SETUP_SPEC=desktop-join.spec.ts npm run test:desktop-device-setup -- --grep "J1\. "   # one
+```
+
+The steps are `test/e2e/two-adult.spec.ts`'s first two tests, with one adult in the shell. Rowan makes a new family (the managing guardian), turns on sync to the fixture relays and a fixture media server, adds Sam in Settings, Family and gets an invitation. Sam, on a fresh install, goes from the welcome screen to "I've been invited", pastes the `fathom-guardian-invite:` code, opens it, signs in with Signet, picks a style, presses Join and waits. Rowan's device asks "Let Sam join?" and then "List Sam's new device?" (Sync now pressed until each shows). Both adults then list two members, and each reads the other's shared project under "Shared with you", with "Shared by" naming the writer.
+
+- **J1:** Rowan is a browser on the web build, and Sam is the shell. The web build shows the invitation as a link, and Sam pastes its code part, which is what the Android and desktop apps show. The shell also ends with one profile, no pending set-up and one keychain item for this run's service, and returns to Today.
+- **J2:** the roles swap. Rowan's family is made in the shell, and Sam joins in a browser. The shell shows the invitation as a code ("Invitation code"), and Sam pastes it.
+
+Stand-ins: both adults sign in through the build's in-page test signer (`VITE_FATHOM_TEST_SIGNER=1`): Rowan as its one person, Sam as the person of the seed `second adult` (`__fathomTestPersonSeed`, set in the shell by its init script and in the browser by an init script). The NIP-46 signer relay is not used in these cases.
+
+Results, 17 December 2026, the probe build of branch `desktop-join` on this laptop (WebKitGTK, private Xvfb display, private Secret Service): J1 and J2 each passed 4 of 4, about a minute each (one run alone each, then `--repeat-each 3` of both: `6 passed (5.9m)`). No app code was changed for them. Evidence class: local tests with fakes. The in-page test signer stands in for My Signet, and the relays and media server are fixtures. Not run: a real My Signet, public relays, Android against the desktop, Windows or macOS.
+
 ## Cases
 
 Local run, 5 November 2026, the probe build on this laptop (WebKitGTK, X11, the machine's own display until "The shell's window hidden" below), fakes as above. The first run of each case is the one before the fixes in this file; the results in the table are from that run unless a row says otherwise. The runs after the fixes are under "Runs after the fixes".
