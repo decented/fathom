@@ -82,16 +82,7 @@
       </li>
     {/if}
     <li><a class="button" href="/setup/restore">{t('setup.choice.restore')}</a></li>
-    {#if import.meta.env.VITE_FATHOM_TARGET !== 'desktop'}
-      <li><a class="button" href="/setup/invited">{t('setup.choice.invited')}</a></li>
-    {:else}
-      <li>
-        <p class="choice-off">
-          <span>{t('setup.choice.invited')}</span>
-          <span>{t('setup.choice.invitedBrowser')}</span>
-        </p>
-      </li>
-    {/if}
+    <li><a class="button" href="/setup/invited">{t('setup.choice.invited')}</a></li>
     {#if import.meta.env.VITE_FATHOM_TARGET !== 'desktop'}<li><a class="button" href="/setup/child-device">{t('setup.choice.child')}</a></li>{/if}
   </ul>
 </main>

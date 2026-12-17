@@ -14,16 +14,13 @@ it.each(['web', 'android', 'desktop'] as const)('%s setup menu offers only its s
   const html = render(Welcome).body;
   const links = [...html.matchAll(/<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g)].map(match => ({ href: match[1]!, text: plain(match[2]!) }));
   const expected = target === 'desktop'
-    ? ['/setup/sign-in', '/setup/restore']
+    ? ['/setup/sign-in', '/setup/restore', '/setup/invited']
     : ['/setup/sign-in', '/setup/device', '/setup/restore', '/setup/invited', '/setup/child-device'];
   expect(links.map(link => link.href)).toEqual(expected);
   const invited = links.filter(link => link.href === '/setup/invited');
-  if (target === 'desktop') {
-    expect(invited).toEqual([]);
-    expect(plain(html)).toContain('Open the invitation link in a browser. Joining from this app is still to come.');
-  } else {
-    expect(invited).toEqual([{ href: '/setup/invited', text: "I've been invited" }]);
-    expect(plain(html)).not.toContain('Joining from this app is still to come.');
+  // The desktop app joins by the invitation code, pasted, as Android does (no camera needed).
+  expect(invited).toEqual([{ href: '/setup/invited', text: "I've been invited" }]);
+  if (target !== 'desktop') {
     expect(links.find(link => link.href === '/setup/child-device')?.text).toBe("Set this up as a child's device");
   }
 });
