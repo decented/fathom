@@ -43,6 +43,8 @@ Stand-ins: both adults sign in through the build's in-page test signer (`VITE_FA
 
 Results, 17 December 2026, the probe build of branch `desktop-join` on this laptop (WebKitGTK, private Xvfb display, private Secret Service): J1 and J2 each passed 4 of 4, about a minute each (one run alone each, then `--repeat-each 3` of both: `6 passed (5.9m)`). No app code was changed for them. Evidence class: local tests with fakes. The in-page test signer stands in for My Signet, and the relays and media server are fixtures. Not run: a real My Signet, public relays, Android against the desktop, Windows or macOS.
 
+The same day, on the same builds, the whole of `device-setup.spec.ts` once: 16 passed, 5 failed. Case 9a failed in its harness: after the lock, `keyring.start` could not unlock the private Secret Service again (`device-setup-fixtures.ts`, the poll on `locked()`). The keychain then stayed locked, and every later keychain case failed with the keychain sentence on the screen (9b, 12, 12b, 6). In fresh sessions those four passed together (4 of 4), and 9a passed alone. So the 21 cases passed across three runs, not in one uninterrupted run. Why the unlock failed once was not traced.
+
 ## Cases
 
 Local run, 5 November 2026, the probe build on this laptop (WebKitGTK, X11, the machine's own display until "The shell's window hidden" below), fakes as above. The first run of each case is the one before the fixes in this file; the results in the table are from that run unless a row says otherwise. The runs after the fixes are under "Runs after the fixes".
