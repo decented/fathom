@@ -3,14 +3,17 @@ import { describe, expect, it } from 'vitest';
 import { ACCEPTED_LICENCES, applyExceptions, classifyLicence, exceptionProblems, loadExceptions, renderNotices } from '../scripts/notices.mjs';
 
 // The reviewed exceptions file (scripts/licence-exceptions/exceptions.json): the packages that ship no licence file and take the standard text of the licence their metadata names. The owner's ruling, 4 November: these
-// six, pinned to the version. This reads the real file and the real texts, so a changed list or a mangled text fails here as well as at build time.
-const SIX = [
+// six, pinned to the version; and on 17 December the three Windows-only webview2-com crates, which declare MIT and name no authors. This reads the real file and the real texts, so a changed list or a mangled text fails here as well as at build time.
+const RULED = [
   'cargo: alloc-stdlib 0.3.0 BSD-3-Clause',
   'cargo: dlopen2 0.8.2 MIT',
   'cargo: dlopen2_derive 0.4.3 MIT',
   'cargo: libappindicator-sys 0.9.0 Apache-2.0',
   'cargo: selectors 0.38.0 MPL-2.0',
   'gradle: com.google.guava:listenablefuture 1.0 Apache-2.0',
+  'cargo: webview2-com 0.39.1 MIT',
+  'cargo: webview2-com-macros 0.8.1 MIT',
+  'cargo: webview2-com-sys 0.39.1 MIT',
 ];
 const PHRASE: Record<string, string> = {
   'Apache-2.0': 'Apache License\n                        Version 2.0, January 2004',
@@ -21,8 +24,8 @@ const PHRASE: Record<string, string> = {
 const exceptions = loadExceptions();
 
 describe('the reviewed licence exceptions', () => {
-  it('are exactly the six the owner ruled on, each pinned to a version', () => {
-    expect(exceptions.map((e) => `${e.ecosystem}: ${e.name} ${e.version} ${e.licence}`).sort()).toEqual([...SIX].sort());
+  it('are exactly the nine the owner ruled on, each pinned to a version', () => {
+    expect(exceptions.map((e) => `${e.ecosystem}: ${e.name} ${e.version} ${e.licence}`).sort()).toEqual([...RULED].sort());
   });
 
   it('each name an accepted licence, give a reason, and load a real standard text', () => {
