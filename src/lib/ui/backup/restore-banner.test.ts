@@ -33,6 +33,16 @@ describe('the banner of a restore that is finishing', () => {
   it('offers a way out where trying again may not help', () => {
     at.waiting = [{ what: RESTORE_RECOVER_ID, reason: 'signer-refused', detail: 'corrupt-setup' }]; expect(buttons(shown())).toHaveLength(2);
   });
+  // Said even after the person pressed "Remove it": a stopped restore removes nothing, and whoever has a stolen phone could go on reading.
+  it('says wherever a restore stops that it isn\'t done and that the old device may still have access', () => {
+    for (const detail of ['recover: child-tier-missing', 'child-tier-missing', 'recover: cut-mismatch', 'recover: stuck:fold:x', 'old-not-removed']) {
+      at.waiting = [{ what: RESTORE_RECOVER_ID, reason: 'signer-refused', detail }]; const html = shown();
+      expect(html, detail).toMatch(/The restore (isn't|could not be) finished\./);
+      expect(html, detail).toContain('Until the restore is done, your old device may still have access, and so may any other device you asked to remove.'); expect(buttons(html), detail).toEqual(['Try again']);
+    }
+    at.waiting = [{ what: RESTORE_RECOVER_ID, reason: 'signer-refused', detail: 'corrupt-setup' }]; expect(shown()).toContain('Your old device may still have access.');
+    expect(t('restore.finishing.stopWarning')).toContain('it may go on having access');
+  });
   it('names another device the family still lists, and offers to say that it is gone or to give the restore up', () => {
     const ask = (label: string) => { at.waiting = [{ what: RESTORE_RECOVER_ID, reason: 'signer-refused', detail: `${WAIT_PREFIX}${JSON.stringify({ kind: 'device', device: 'd'.repeat(64), label, children: [], others: true })}` }]; return shown(); };
     expect(ask('Old laptop')).toContain('Old laptop'); expect(buttons(ask('Old laptop'))).toEqual(['Try again', 'I no longer have that device', 'Give this restore up']);
