@@ -5,6 +5,8 @@ import { expectNoSeriousViolations } from './axe';
 import { handOver, addChildWithProfile, firstRun, nav, PIN, writeEntry } from './helpers';
 
 const DATE = '2026-10-20';
+// The events below are at London times. Elsewhere the page also shows the time where the reader is, so a time would be found twice.
+test.use({ timezoneId: 'Europe/London' });
 
 async function openCalendar(page: Page): Promise<void> {
   await page.locator('nav[aria-label="Main navigation"] a[href="/calendar"]').first().click();
