@@ -1,4 +1,4 @@
-import { fromBase64 } from '../bytes';
+import { equalBytes, fromBase64 } from '../bytes';
 import { decryptFactContent, encryptFactContent, readFactHeader } from '../crypto/fact-cipher';
 import { type FactContent, parseFactContent, peekFactVersion, serializeFactContent } from '../facts/content';
 import type { Rng } from '../ports';
@@ -13,6 +13,8 @@ export interface OpenedFact {
   counter: number;
   createdAt: number;
   content: FactContent;
+  /** Only where its epoch id can stand for several keys (`KeyLookup.all`): the full fingerprint of the root it opened with, or `sent` for a key that was delivered. */
+  root?: string;
 }
 
 export type OpenFailure =
@@ -30,7 +32,51 @@ export type OpenResult = { ok: true; fact: OpenedFact } | { ok: false; reason: O
  * A tier key for an epoch, or null. The array is a copy the caller owns: `openFact`, `canRead` and the sealer zero it when
  * they are done with it (spec 15 §3-§4: no key copy outlives its use), so a lookup must never hand out its own storage.
  */
-export type KeyLookup = (tierId: string, epochId: string) => Uint8Array | null;
+export interface KeyLookup {
+  (tierId: string, epochId: string): Uint8Array | null;
+  /** Spec 04 §6 "Which root serves an epoch": where roots share the 8 hex an epoch id carries, every key the id can stand for, as copies the caller owns, and the one the lookup itself gives first. */
+  readonly all?: (tierId: string, epochId: string) => KeysAlike;
+}
+/** `root`: the full fingerprint of the key's root, or `sent` for one that was delivered. `lacks`: a root with that id is named and isn't here, so what none of these opens wants a key.
+ * `several`: more than one root that has a name shares that id, here or not. */
+export interface KeysAlike { keys: { root: string; key: Uint8Array }[]; lacks: boolean; several: boolean }
+
+/** Every key an epoch id can stand for here; copies the caller owns. A lookup that throws has none. */
+export function keysAlike(keyFor: KeyLookup, tierId: string, epochId: string): KeysAlike {
+  try {
+    const all = keyFor.all?.(tierId, epochId); if (all) return all;
+    const key = keyFor(tierId, epochId); return { keys: key ? [{ root: 'sent', key }] : [], lacks: false, several: false };
+  } catch { return { keys: [], lacks: false, several: false }; }
+}
+/** What several lookups know of an epoch id, each key once: the first one's first. `lacks` where each that can say so does. */
+export function joined(lookups: readonly KeyLookup[]): (tierId: string, epochId: string) => KeysAlike {
+  return (tierId, epochId) => {
+    const out: KeysAlike = { keys: [], lacks: lookups.some((x) => x.all), several: false };
+    for (const lookup of lookups) {
+      const all = keysAlike(lookup, tierId, epochId); if (lookup.all) out.lacks &&= all.lacks; out.several ||= all.several;
+      for (const x of all.keys) if (out.keys.some((y) => equalBytes(x.key, y.key))) x.key.fill(0); else out.keys.push(x);
+    }
+    return out;
+  };
+}
+/** Whether an epoch id can stand for more than one key, that of each root with a name that shares it: two that differ are then no conflict (spec 04 §6). */
+export function standsForSeveral(keyFor: KeyLookup, tierId: string, epochId: string): boolean {
+  const all = keyFor.all?.(tierId, epochId); if (!all) return false;
+  wipe(all); return all.several;
+}
+const wipe = (all: KeysAlike): void => { for (const { key } of all.keys) key.fill(0); };
+/** Whether an opened fact that was kept still counts: its key is still here, and it is known which it is where there are several. */
+export function stillOpens(r: OpenResult, keyFor: KeyLookup): boolean {
+  if (!r.ok) return false;
+  const all = keysAlike(keyFor, r.fact.tierId, r.fact.epochId); wipe(all);
+  const { root } = r.fact, able = all.keys.filter(({ key }) => key.length === 32);
+  return able.length === 1 ? root === undefined || root === able[0]!.root : root !== undefined && able.some((x) => x.root === root);
+}
+/** The one key for an epoch, for whoever can hold only one: that of the root what is accepted of it was first written under (`firstRoot`, model/ledger.ts), else the lookup's own. A copy. */
+export function oneKey(keyFor: KeyLookup, tierId: string, epochId: string, root: string | null): Uint8Array | null {
+  const first = root === null ? undefined : keyFor.all?.(tierId, epochId); if (!first) return keyFor(tierId, epochId);
+  try { const found = first.keys.find((x) => x.root === root); return found ? found.key.slice() : keyFor(tierId, epochId); } finally { wipe(first); }
+}
 
 /** Encrypt, tag and sign a fact (spec 04 §2, 06 §2). The one place tier, device and counter are bound together. */
 export function sealFact(args: {
@@ -64,15 +110,8 @@ function fail(reason: OpenFailure): OpenResult {
 /** Open a verified fact event (spec 05 §6 steps 4–5; binding lookup, step 3, is the caller's). Never throws. */
 /** Whether `keyFor` still gives a 32-byte key for this tier and epoch; a throwing lookup counts as no key (as in `openFact`). */
 export function canRead(keyFor: KeyLookup, tierId: string, epochId: string): boolean {
-  let key: Uint8Array | null = null;
-  try {
-    key = keyFor(tierId, epochId);
-    return key?.length === 32;
-  } catch {
-    return false;
-  } finally {
-    key?.fill(0); // spec 15 §3-§4: the copy is only checked for its length, then zeroed
-  }
+  const all = keysAlike(keyFor, tierId, epochId);
+  try { return all.keys.some(({ key }) => key.length === 32); } finally { wipe(all); } // spec 15 §3-§4: the copies are only checked for their length, then zeroed
 }
 
 /**
@@ -168,22 +207,17 @@ export function openFact(ev: VerifiedEvent, keyFor: KeyLookup, noteUnreadable?: 
     noteUnreadable?.({ reason: 'no-key', tierId: tags.tierId, epochId });
     return fail('no-key');
   };
-  let key: Uint8Array | null;
+  // The cipher commits to its key, so of several at most one opens the fact.
+  const all = keysAlike(keyFor, tags.tierId, epochId), able = all.keys.filter(({ key }) => key.length === 32);
+  let text: string | null = null, root: string | undefined;
   try {
-    key = keyFor(tags.tierId, epochId);
-  } catch {
-    return noKey();
-  }
-  if (!key) return noKey();
-  let text: string;
-  try {
-    if (key.length !== 32) return noKey();
-    text = decryptFactContent(ev.content, key, { kind: KIND_FACT, tierId: tags.tierId, epochId, devicePubkey: ev.pubkey });
-  } catch {
-    return fail('decrypt-failed');
+    for (const one of able) {
+      try { text = decryptFactContent(ev.content, one.key, { kind: KIND_FACT, tierId: tags.tierId, epochId, devicePubkey: ev.pubkey }); if (able.length > 1) root = one.root; break; } catch { /* the next */ }
+    }
   } finally {
-    key.fill(0); // spec 15 §3-§4: the copy is zeroed as soon as it has been used
+    wipe(all); // spec 15 §3-§4: the copies are zeroed as soon as they have been used
   }
+  if (text === null) return able.length === 0 || all.lacks ? noKey() : fail('decrypt-failed');
   const content = parseFactContent(text);
   if (!content) {
     const version = peekFactVersion(text);
@@ -191,6 +225,6 @@ export function openFact(ev: VerifiedEvent, keyFor: KeyLookup, noteUnreadable?: 
   }
   return {
     ok: true,
-    fact: { id: ev.id, author: ev.pubkey, tierId: tags.tierId, epochId, counter: tags.counter, createdAt: ev.created_at, content },
+    fact: { id: ev.id, author: ev.pubkey, tierId: tags.tierId, epochId, counter: tags.counter, createdAt: ev.created_at, content, ...(root === undefined ? {} : { root }) },
   };
 }

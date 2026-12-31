@@ -2,14 +2,14 @@ import { removalNamedDevices, signerOnlyDevices } from '../bindings/signer-only'
 import { HEX32, HEX64, toHex } from '../bytes';
 import { verifySignedEvent, type VerifiedEvent } from '../events/event';
 import type { DeviceKey } from '../events/fact-event';
-import { openFact, type KeyLookup, type OpenResult } from '../events/seal';
+import { oneKey, openFact, type KeyLookup, type OpenResult } from '../events/seal';
 import { parseWire, wireJson } from '../events/wire';
 import type { TierName } from '../facts/authority';
 import { isPlainObject } from '../facts/content';
 import type { ChildMember, FamilyRecord, VaultEntry } from '../family/record';
 import { firstEpoch, parseVaultConfig, tierNameOf } from '../keys/ring-metadata';
 import { parseEpochId } from '../keys/vault';
-import { buildLedger, type Ledger } from '../model/ledger';
+import { buildLedger, firstRoot, type Ledger } from '../model/ledger';
 import { buildModel } from '../model/model';
 import type { OpeningScope } from '../opening';
 import type { Snapshot } from '../pipeline/rebuild';
@@ -108,7 +108,7 @@ function epochWraps(args: {
     }
     const has = new Set(known);
     for (const epoch of chooseEpochs(args.ledger, args.tier, known, [args.proof, ...args.first.filter((id) => has.has(id))]).epochs.sort((a, b) => Number(b === args.proof) - Number(a === args.proof) || epochOrder(a, b))) {
-      const key = args.keyFor(args.tier, epoch); if (key === null) fail('missing-keys');
+      const key = oneKey(args.keyFor, args.tier, epoch, firstRoot(args.ledger, args.tier, epoch)); if (key === null) fail('missing-keys');
       keys.set(epoch, key);
     }
     const rest = [...keys.keys()].filter((epoch) => epoch !== args.proof), chunks: string[][] = [];

@@ -1,7 +1,7 @@
 import type { DeviceBinding } from '../bindings/bindings';
 import type { KeptRemoval } from '../bindings/kept-removals';
 import type { VerifiedEvent } from '../events/event';
-import { openFact, type KeyLookup, type OpenResult } from '../events/seal';
+import { joined, openFact, standsForSeveral, type KeyLookup, type OpenResult } from '../events/seal';
 import type { Ledger } from '../model/ledger';
 import type { OpeningScope } from '../opening';
 import { configsKey, foldedConfigs } from '../keys/vault-configs';
@@ -104,7 +104,10 @@ export function proveDeviceEpoch(args: EpochProofArgs): EpochProof {
   const { recipient, context } = epochEnvelopeScope(args);
   const barred = new Set(args.barriers.filter(row => row.type === 'event').map(row => row.id));
   if (barred.has(envelope.outer.id) || barred.has(envelope.inner.id) || snapshot.records.some(record => barred.has(record.eventId))) refuse('barred');
-  const keyFor: KeyLookup = (tier, epoch) => tier === envelope.tierId && envelope.keys.has(epoch) ? envelope.keys.get(epoch)!.slice() : args.baseline(tier, epoch);
+  const delivered: KeyLookup = (tier, epoch) => (tier === envelope.tierId ? envelope.keys.get(epoch)?.slice() ?? null : null);
+  const first: KeyLookup = (tier, epoch) => delivered(tier, epoch) ?? args.baseline(tier, epoch), both = joined([delivered, args.baseline]), one = joined([first]);
+  // What was sent goes before what is here, and beside it only where roots are alike (spec 04 §6).
+  const keyFor: KeyLookup = Object.assign((tier: string, epoch: string) => first(tier, epoch), { all: (tier: string, epoch: string) => (standsForSeveral(args.baseline, tier, epoch) ? both : one)(tier, epoch) });
   const { ledger, events } = buildEpochTrial({ ...args, keyFor, listedSigners: true });
   const trialRecipient = liveEpochBinding(ledger, args.device, args.person);
   if (!trialRecipient || trialRecipient.bindingFactId !== recipient.bindingFactId) refuse('recipient-not-bound');
@@ -135,7 +138,7 @@ export function proveDeviceEpoch(args: EpochProofArgs): EpochProof {
   if (context.tierClass !== 'family') {
     const family = record.vaults.find(entry => entry.pubkey === sourcePerson)?.tiers.family, fact = ledger.facts.get(source.bindingFactId);
     if (!family || !fact || fact.vaultOwner !== sourcePerson || fact.tierName !== 'family' || fact.tierId !== family) refuse('sender-not-bound');
-    const opened = openFact(proof, (tier, epoch) => tier === family ? args.baseline(tier, epoch) : null);
+    const opened = openFact(proof, args.baseline);
     if (!opened.ok || opened.fact.tierId !== family) hold('missing-proof');
   } else {
     const opened = openFact(proof, (tier, epoch) => tier === envelope.tierId ? envelope.keys.get(epoch)?.slice() ?? null : null);

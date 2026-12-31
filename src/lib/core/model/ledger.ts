@@ -18,7 +18,7 @@ import type { KeptRemoval } from '../bindings/kept-removals';
 import { deepFreeze } from '../bytes';
 import { type VerifiedEvent, type VerifyCache, verifySignedEvent } from '../events/event';
 import { KIND_FACT, readFactTags } from '../events/fact-event';
-import { canRead, type KeyLookup, openFactMemo, openOwnFact, type OpenResult, type UnreadableMemo } from '../events/seal';
+import { type KeyLookup, openFactMemo, openOwnFact, type OpenResult, stillOpens, type UnreadableMemo } from '../events/seal';
 import { authorityFor, type TierName } from '../facts/authority';
 import type { FactContent } from '../facts/content';
 import type { FactType } from '../facts/types';
@@ -75,6 +75,16 @@ export interface LedgerFact {
   content: FactContent;
   /** The n of the batch that covers this fact; non-null means confirmed (spec 03 §4). Always null for batch facts. */
   batchN: number | null;
+  /** The root it opened with, where its epoch id can stand for several (`OpenedFact.root`). */
+  root?: string;
+}
+
+/** The root under which what is accepted of an epoch was first written, where its id can stand for several; else null (spec 04 §6). No device writes below the `l` of its own `device` fact, so a root that came
+ * later isn't the first, whoever names it and whenever. */
+export function firstRoot(ledger: Pick<Ledger, 'facts'>, tierId: string, epochId: string): string | null {
+  let first: LedgerFact | null = null;
+  for (const f of ledger.facts.values()) if (f.root !== undefined && f.tierId === tierId && f.epochId === epochId && (first === null || compareFacts(f, first) < 0)) first = f;
+  return first?.root ?? null;
 }
 
 /** A fact event held of a device, whatever became of it: what can be counted of what a removal cuts (spec 02 §2). */
@@ -233,7 +243,7 @@ export function buildLedger(input: LedgerInput, opts: LedgerOptions = {}): Ledge
     // A hit counts only while this build can still read the fact's tier and epoch (a key lookup that returns a 32-byte
     // key), so the result doesn't depend on what earlier builds cached. Cached content is frozen: it is shared between builds.
     let r = opts.openCache?.get(ev.id);
-    if (r && !(r.ok && canRead(input.keyFor, r.fact.tierId, r.fact.epochId))) r = undefined;
+    if (r && !stillOpens(r, input.keyFor)) r = undefined;
     if (!r) {
       r = openFactMemo(ev, input.keyFor, opts.unreadable);
       if (r.ok) {
@@ -294,6 +304,7 @@ export function buildLedger(input: LedgerInput, opts: LedgerOptions = {}): Ledge
       createdAt: r.fact.createdAt,
       content: r.fact.content,
       batchN: null,
+      ...(r.fact.root === undefined ? {} : { root: r.fact.root }),
     });
   }
 

@@ -9,7 +9,7 @@ import { parseWire, wireJson } from '../events/wire';
 import type { TierName } from '../facts/authority';
 import { type FactContent, MAX_CONTENT_CHARS } from '../facts/content';
 import { mediaRefs } from '../facts/media';
-import { isCanonicalL, MAX_JUMP, maxL, nextL } from '../facts/order';
+import { isCanonicalL, MAX_JUMP, maxL } from '../facts/order';
 import type { Clock, Rng } from '../ports';
 import { blobMetadataReceipts, type BlobRow, type EventRow, META, outboxKeyOf, type OutboxRow, type Store, type Write } from '../store/store';
 import { type KeyWait, keyWait } from '../keys/epoch-standing';
@@ -198,13 +198,28 @@ function placeUnknown(snapshot: Snapshot, device: string, first: SaveRequest | u
 }
 
 /**
- * The next `l` after `floor` (spec 05 §3 "Choosing `l` when saving"), never more than MAX_JUMP above `base`. Throws at the
- * 78-digit ceiling.
+ * The next `l` after `floor` (spec 05 §3 "Choosing `l` when saving"), never more than MAX_JUMP above `base`. That bound comes first, so no floor, however high, stops a save.
+ * Null only where this device's own previous fact leaves no room below the 78-digit ceiling.
  */
-function chooseL(floor: string, base: string): string {
-  const l = nextL(floor);
-  const cap = (BigInt(base) + MAX_JUMP).toString();
-  return BigInt(l) > BigInt(cap) ? cap : l;
+function chooseL(floor: string, base: string): string | null {
+  const cap = BigInt(base) + MAX_JUMP, after = BigInt(floor) + 1n, l = (after > cap ? cap : after).toString();
+  return isCanonicalL(l) ? l : null;
+}
+
+/**
+ * The highest `l` a save goes after (spec 05 §3 "Choosing `l` when saving"): the highest accepted one, or that of a parked or refused fact, or the stored `mark`, where that is higher by at most MAX_JUMP. What
+ * lies further on counts for nothing, and so does a fact refused for its own `l`: following them would take this device's facts away from everybody else's. `mark`: what of the stored one still counts.
+ */
+function highestToFollow({ highWater, ledger }: Snapshot, stored: string): { held: string; mark: string } {
+  const bound = BigInt(highWater) + MAX_JUMP, follow = (at: string, l: string): string => (BigInt(l) <= bound ? maxL(at, l) : at);
+  const mark = follow(highWater, stored);
+  if (BigInt(ledger.openedHighWater) <= BigInt(mark)) return { held: mark, mark };
+  let top = mark;
+  for (const [id, { l }] of ledger.openedContent) {
+    const status = ledger.status.get(id);
+    if (!(status?.kind === 'refused' && status.reason.startsWith('sequence:'))) top = follow(top, l);
+  }
+  return { held: top, mark };
 }
 
 /** The items these requests delete: the ones whose tombstone the candidate accepted, so by someone who may delete them (06 §4). */
@@ -251,17 +266,17 @@ export async function save(req: SaveRequest, s: SessionInternals): Promise<SaveR
 }
 
 /** The counter, Lamport floor and base for the device's next fact, read under the writer lock (spec 03 §2, 05 §3). */
-async function nextPosition(s: SessionInternals, snapshot: Snapshot, first: SaveRequest | undefined): Promise<{ counter: number; storedHighWater: string; floor: string; base: string }> {
+async function nextPosition(s: SessionInternals, snapshot: Snapshot, first: SaveRequest | undefined): Promise<{ counter: number; mark: string; floor: string; base: string }> {
   // spec 03 §2, 05 §3: the next counter, from every own fact the store holds.
   const counter = await nextCounter(s);
   const storedHighWater = (await s.store.meta(META.highWater)) ?? '0';
   if (!isCanonicalL(storedHighWater)) throw new Error('save: corrupt meta lamport');
-  // spec 05 §3: `l` is one more than the highest among the opened facts held, whatever their status (accepted, parked or
-  // refused), but at most MAX_JUMP above this device's own previous fact (its binding for a first fact), so a bad device
-  // far ahead can't make our next fact break the step rule.
-  const held = maxL(maxL(storedHighWater, snapshot.highWater), snapshot.ledger.openedHighWater);
-  const floor = placeUnknown(snapshot, s.device.pubkey, first) ? (BigInt(held) + UNPLACED_ROOM).toString() : held;
-  return { counter, storedHighWater, floor, base: lamportBase(snapshot, s.device.pubkey, first) };
+  // spec 05 §3: `l` is one more than the highest that counts (`highestToFollow`) and than this device's own previous fact
+  // (its binding for a first fact), but at most MAX_JUMP above that one, so a bad device far ahead can't make our next
+  // fact break the step rule.
+  const { held, mark } = highestToFollow(snapshot, storedHighWater), base = lamportBase(snapshot, s.device.pubkey, first);
+  const floor = placeUnknown(snapshot, s.device.pubkey, first) ? (BigInt(held) + UNPLACED_ROOM).toString() : maxL(held, base);
+  return { counter, mark, floor, base };
 }
 
 /**
@@ -352,10 +367,8 @@ function sealFrom(
     const { type, item, op } = req.content, key = itemKey(req.vaultOwner, item, type);
     const tier = tierFor(req, s);
     if (!tier) return noKey(req, s, snapshot);
-    let l: string;
-    try {
-      l = chooseL(floor, base);
-    } catch {
+    const l = chooseL(floor, base);
+    if (l === null) {
       tier.key.fill(0);
       return { ok: false, reason: 'lamport-ceiling' };
     }
@@ -441,7 +454,6 @@ export async function prepareSaveMany(reqs: readonly SaveRequest[], s: SessionIn
 
   const at = await nextPosition(s, snapshot, prior[0]?.req ?? reqs[0]);
   const firstCounter = at.counter;
-  const storedHighWater = at.storedHighWater;
   // spec 03 §2: facts sealed earlier keep their counters, so they must still be the device's next ones.
   for (const [i, p] of prior.entries()) {
     if (p.event.pubkey !== s.device.pubkey || readFactTags(p.event)?.counter !== firstCounter + i) return { ok: false, reason: 'refused', detail: 'stale-sealed' };
@@ -497,8 +509,8 @@ export async function prepareSaveMany(reqs: readonly SaveRequest[], s: SessionIn
   }
   const write: Write = {
     events: { put: rows },
-    // The stored high-water mark never goes down, even when the clamp kept our `l` below it.
-    meta: { [META.counter]: String(firstCounter + events.length - 1), [META.highWater]: maxL(maxL(storedHighWater, snapshot.highWater), ls[ls.length - 1]!) },
+    // The stored high-water mark goes down only from what counts for nothing (`highestToFollow`), and never because the clamp kept our `l` below it.
+    meta: { [META.counter]: String(firstCounter + events.length - 1), [META.highWater]: maxL(at.mark, ls[ls.length - 1]!) },
   };
   if (blobRows.length > 0) write.blobs = { put: blobRows };
   if (s.mode() >= 2) {

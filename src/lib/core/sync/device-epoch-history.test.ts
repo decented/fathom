@@ -71,13 +71,14 @@ it.each(['wrong-hash', 'root-length', 'raw-length', 'provider', 'root-raw-confli
   expect(() => h.reads.check()).toThrow(expect.objectContaining({ reason: expected }));
 });
 
-it.each([false, true])('compares every real matching-fp8 root regardless of accepted-history order (reverse=%s)', async reverse => {
+it.each([false, true])('gives the key of every real matching-fp8 root, whatever the accepted-history order, and takes them for no conflict (04 §6; reverse=%s)', async reverse => {
   // Deterministic SHA256 collision on the protocol's 32-bit prefix, found from integer-valued 32-byte roots.
   const roots = ['c493'.padStart(64, '0'), 'd3f4'.padStart(64, '0')], fps = roots.map(rootFingerprint);
   expect(fps[0]).not.toBe(fps[1]); expect(fps[0]!.slice(0, 8)).toBe(fps[1]!.slice(0, 8));
   const records = fps.map(fp => record(fp)); if (reverse) records.reverse(); const h = setup([...records, current]);
   for (let i = 0; i < roots.length; i++) await h.store.put(rootKeyName(vault.vaultId, fps[i]!), fromHex(roots[i]!, 32));
-  await expect(h.load()).rejects.toMatchObject({ reason: 'key-conflict' }); expect(() => h.reads.check()).toThrow(expect.objectContaining({ reason: 'key-conflict' }));
+  const epoch = epochId(1, roots[0]!), known = await h.load(() => tierKey(roots[1]!, epoch, tier)), all = known.all!(tier, epoch); expect(() => h.reads.check()).not.toThrow();
+  expect(all.lacks).toBe(false); expect(Object.fromEntries(all.keys.map(x => [x.root, x.key]))).toEqual(Object.fromEntries(roots.map((root, i) => [fps[i], tierKey(root, epoch, tier)])));
 });
 
 it('bounds captured occurrences before any protected dispatch, including duplicate metadata', async () => {

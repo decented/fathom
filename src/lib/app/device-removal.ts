@@ -8,7 +8,7 @@ import {
   itemKey,
   type KeyStore,
   type LedgerFact,
-  newRoot,
+  newRootApart,
   readRootsIndex,
   rootFingerprint,
   rootKeyName,
@@ -777,6 +777,9 @@ interface RemovalRest {
   left(at: Snapshot): Promise<PendingOutcome | null>;
 }
 
+/** Every root of a vault that has a name here, in the record, a version of a configuration or this device's own list: a new one's epochs share an id with none of them (spec 04 §6). */
+const namesTaken = (snap: Snapshot, entry: VaultEntry, listed: readonly string[]): string[] => [...listed, ...snap.records.flatMap((r) => r.vaults.filter((v) => v.vaultId === entry.vaultId).map((v) => v.rootFp)),
+  ...[...snap.ledger.openedContent.values()].flatMap((c) => (c.type === 'vault.config' ? Object.keys(c.set?.['roots'] ?? {}) : []))];
 const isNamed = (snap: Snapshot, entry: VaultEntry, fp: string): boolean => entry.rootFp === fp || configNames(snap, entry.pubkey, entry.vaultId, fp);
 /** The devices of everybody in the family but this one and the removed ones, and of each whether it is in use, or not listed yet or named by a removal: a new root's locks also reach the other guardians (04 §3). */
 const familyDevices = (snap: Snapshot, host: SessionHost, p: DeviceRemovalProgress): string => {
@@ -820,7 +823,7 @@ async function giveNewRoots(host: SessionHost, ports: Parameters<typeof runRemov
     if (p.sentFirst && !step.configured && step.fp !== null && !isNamed(snap, entry, step.fp) && (step.to !== familyDevices(snap, host, p) || n !== step.n)) await again();
     if (step.fp === null) {
       // The root is stored before its fingerprint is kept: a crash in between leaves a root nothing names (a harmless spare), never a name with no root.
-      const root = newRoot(ports.rng);
+      const root = newRootApart(ports.rng, namesTaken(snap, entry, await readRootsIndex(ks, step.vaultId)));
       if (!p.sentFirst) await storeRoot(ks, step.vaultId, root);
       else await ks.put(rootKeyName(step.vaultId, rootFingerprint(root)), fromHex(root, 32)); // not among the vault's roots until it is named: a set-up holds on one there that nothing names (02 §3)
       await ports.checkpoint?.('remove-device:root-stored');

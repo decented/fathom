@@ -1,6 +1,6 @@
 import { equalBytes } from '../bytes';
 import type { FamilyRecord } from '../family/record';
-import type { KeyLookup } from '../events/seal';
+import { joined, type KeyLookup, standsForSeveral } from '../events/seal';
 import type { KeyRing } from '../keys/keyring';
 import { EpochSetError } from '../keys/epoch-set';
 
@@ -138,29 +138,29 @@ export async function freshEpochBaseline(args: {
   scope.defer(() => fresh.close());
   reads.check();
   let conflict = false;
-  const known: KeyLookup = (tier, epoch) => {
+  const known: KeyLookup = Object.assign((tier: string, epoch: string): Uint8Array | null => {
     reads.check();
     let old: Uint8Array | null = null, next: Uint8Array | null = null;
     try {
       old = args.actual.keyFor(tier, epoch); next = fresh.keyFor(tier, epoch);
-      if (old && next && !equalBytes(old, next)) conflict = true;
+      if (old && next && !equalBytes(old, next) && !standsForSeveral(fresh.keyFor, tier, epoch)) conflict = true;
       const result = old ?? next; if (result === old) old = null; else next = null;
       return result;
     } finally { old?.fill(0); next?.fill(0); }
-  };
+  }, { all: joined([args.actual.keyFor, fresh.keyFor]) });
   const historical = await historicalEpochKnowledge({ frontier, reads, scope, keyPrimitives: args.keyPrimitives, known });
   reads.check(); if (conflict) throw new DeviceEpochEnvelopeError('key-conflict');
   const check = (): void => { reads.check(); if (conflict) throw new DeviceEpochEnvelopeError('key-conflict'); };
-  const withHistory = (lookup: KeyLookup): KeyLookup => (tier, epoch) => {
+  const withHistory = (lookup: KeyLookup): KeyLookup => Object.assign((tier: string, epoch: string): Uint8Array | null => {
     reads.check();
     let held: Uint8Array | null = null, past: Uint8Array | null = null;
     try {
       held = lookup(tier, epoch); past = historical(tier, epoch);
-      if (held && past && !equalBytes(held, past)) conflict = true;
+      if (held && past && !equalBytes(held, past) && !standsForSeveral(fresh.keyFor, tier, epoch)) conflict = true;
       const result = held ?? past; if (result === held) held = null; else past = null;
       return result;
     } finally { held?.fill(0); past?.fill(0); }
-  };
+  }, { all: joined([lookup, historical]) });
   const freshLookup = withHistory(fresh.keyFor);
   return {
     hasDurable(tier, epoch) {
@@ -173,7 +173,7 @@ export async function freshEpochBaseline(args: {
       try { key = freshLookup(tier, epoch); check(); const result = key; key = null; return result; }
       finally { key?.fill(0); }
     },
-    ordinaryKeyFor(tier, epoch) { reads.check(); return fresh.keyFor(tier, epoch); },
+    ordinaryKeyFor: Object.assign((tier: string, epoch: string) => { reads.check(); return fresh.keyFor(tier, epoch); }, { all: joined([fresh.keyFor]) }),
     freshWriteTier(...input) {
       check(); let selected: ReturnType<KeyRing['writeTier']> = null;
       try { selected = fresh.writeTier(...input); check(); const result = selected; selected = null; return result; }

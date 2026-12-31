@@ -13,6 +13,13 @@ export function newRoot(rng: Rng): string {
   return toHex(rng.bytes(32));
 }
 
+/** A new root whose epoch ids none of the roots with these fingerprints shares: `named` are the ones the vault has had, here or not (spec 04 §6). */
+export function newRootApart(rng: Rng, named: Iterable<string>): string {
+  const taken = new Set([...named].map((fp) => fp.slice(0, 8)));
+  for (let tries = 0; tries < 64; tries++) { const root = newRoot(rng); if (!taken.has(rootFingerprint(root).slice(0, 8))) return root; }
+  throw new Error('new root: the random source keeps giving the same');
+}
+
 /** SHA-256 of the root bytes, as 64 lowercase hex. */
 export function rootFingerprint(rootHex: string): string {
   if (!HEX64.test(rootHex)) throw new Error('root: expected 64 lowercase hex');

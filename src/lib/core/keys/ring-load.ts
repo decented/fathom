@@ -1,7 +1,7 @@
 import type { TierName } from '../facts/authority';
 import type { VaultEntry } from '../family/record';
 import { currentRootFp, currentWriteEpoch, firstEpoch, highestEpochNumber, parseVaultConfig, tierNameOf, type ParsedConfig } from './ring-metadata';
-import type { KeyLookup } from '../events/seal';
+import type { KeyLookup, KeysAlike } from '../events/seal';
 import type { KeyStore } from '../ports';
 import type { Ledger } from '../model/ledger';
 import { broughtBy, type EpochBringers, epochBringersName, NO_BRINGERS, readBringers } from './epoch-bringers';
@@ -13,6 +13,8 @@ import type { OpeningScope } from '../opening';
 import type { KeyRing, KeyRingLoadArgs } from './keyring';
 
 type ReadKeys = Pick<KeyStore, 'get'>;
+/** The most further roots sharing one epoch id's 8 hex that are tried to open a fact (spec 04 §6 "Roots that are alike"). */
+const ALIKE_MAX = 256;
 export type RingPrimitives = Pick<typeof import('../bytes'), 'equalBytes' | 'fromHex' | 'HEX32' | 'HEX64' | 'toHex'>
   & Pick<typeof import('./vault'), 'parseEpochId' | 'tierKey'>
   & Pick<typeof import('../facts/content'), 'isPlainObject'>
@@ -94,6 +96,7 @@ export async function loadRing(args: KeyRingLoadArgs, scope: OpeningScope, primi
   const lone = new Map<string, Map<string, Uint8Array>>(); // vault id -> kept roots that nothing names any more and that read nobody else's facts
   const brought = new Map<string, EpochBringers>(); // tier id -> who brought its keys, for a tier whose current root isn't held
   const named = new Map<string, ReadonlySet<string>>(); // vault id -> full fps the record or the vault's config names; any other held root came only from the held-root index
+  const chained = new Map<string, ReadonlySet<string>>(); // vault id -> full fps that a version of the record names
   const readOnly = new Set<string>(); // vault ids whose current root is here only to be read with
   const reported = new Set<string>();
   // spec 04 §5 C2: an unnamed root that shares an epoch's prefix is skipped for that epoch, and the skip is reported (the hook is the caller's log; a failing hook changes nothing).
@@ -103,11 +106,8 @@ export async function loadRing(args: KeyRingLoadArgs, scope: OpeningScope, primi
     reported.add(id);
     try { args.onRootSkipped?.({ vaultId, tierId, epoch, rootFp }); } catch { /* a log hook cannot change which key is used */ }
   };
-  // The roots a vault names for an epoch, by full fingerprint: the ones its config lists for exactly that epoch id, else every named root sharing the id's prefix.
-  const namedFor = (vaultId: string, tierId: string, epoch: string, fp8: string): string[] => {
-    const listed = [...new Set((configs.get(vaultId)?.epochs.get(tierId) ?? []).filter((e) => e.id === epoch).map((e) => e.rootFp))];
-    return listed.length > 0 ? listed : [...(named.get(vaultId) ?? [])].filter((fp) => fp.startsWith(fp8));
-  };
+  // Every root a vault names that shares an epoch id's prefix, by full fingerprint, here or not.
+  const namedFor = (vaultId: string, fp8: string): string[] => [...(named.get(vaultId) ?? [])].filter((fp) => fp.startsWith(fp8));
 
   // spec 01 §3: a tier id must name one tier. Seen twice, it is dropped everywhere (tierIndex, keyFor, writeTier).
   const seenTierIds = new Set<string>();
@@ -141,6 +141,7 @@ export async function loadRing(args: KeyRingLoadArgs, scope: OpeningScope, primi
     roots.set(entry.vaultId, held);
     // Named: the head record's root, the config's roots, and any root an accepted record version names by full fingerprint for this vault (an earlier root, once re-rooted).
     const chainRoots = args.records.flatMap((r) => r.vaults.filter((v) => v.vaultId === entry.vaultId && v.pubkey === entry.pubkey).map((v) => v.rootFp));
+    chained.set(entry.vaultId, new Set([entry.rootFp, ...chainRoots]));
     named.set(entry.vaultId, new Set([entry.rootFp, ...(cfg?.roots ?? []), ...lost, ...chainRoots]));
     // spec 04 §5 (what this device wrote itself): a root only a removed device's config named is still in this device's index, and what this device wrote under it opens with nothing else.
     const apart = new Map<string, Uint8Array>();
@@ -180,9 +181,9 @@ export async function loadRing(args: KeyRingLoadArgs, scope: OpeningScope, primi
           try { if (legacy !== null && (legacy.length !== 32 || !equalBytes(legacy, key))) throw new EpochSetError('conflict'); }
           finally { legacy?.fill(0); }
           const parsed = parseEpochId(epoch)!;
-          // Every held root sharing the prefix is compared, not the first. The one root the record or config names for this epoch must agree (else conflict);
-          // any other root sharing the prefix is unnamed or not this epoch's, so it is skipped for this epoch, never a reason to refuse the whole ring.
-          const owners = namedFor(entry.vaultId, tierId, epoch, parsed.fp8);
+          // Every held root sharing the prefix is compared, not the first. The one root with that prefix that the vault names must agree (else conflict). Where it names several, the key can be any one's (04 §6);
+          // a root nothing names is skipped for this epoch. Neither is a reason to refuse the whole ring.
+          const owners = namedFor(entry.vaultId, parsed.fp8);
           for (const [fp, root] of held) if (fp.startsWith(parsed.fp8)) {
             const derived = tierKey(toHex(root), epoch, tierId);
             try {
@@ -205,8 +206,8 @@ export async function loadRing(args: KeyRingLoadArgs, scope: OpeningScope, primi
   const derived = new Map<string, Uint8Array>();
   let closed = false;
   // The cached key is never handed out: callers get copies.
-  const deriveCached = (tierId: string, epoch: string, root: Uint8Array): Uint8Array => {
-    const cacheKey = `${tierId}:${epoch}`;
+  const deriveCached = (tierId: string, epoch: string, fp: string, root: Uint8Array): Uint8Array => {
+    const cacheKey = `${fp}:${tierId}:${epoch}`; // by the root's full fingerprint: an epoch id can stand for several
     const cached = derived.get(cacheKey);
     if (cached) return cached;
     // `deriveContentKey` takes the root as hex, so this string lives until it is collected; JS strings cannot be zeroed.
@@ -214,34 +215,48 @@ export async function loadRing(args: KeyRingLoadArgs, scope: OpeningScope, primi
     derived.set(cacheKey, key);
     return key;
   };
-  // spec 04 §5 C2, 04 §6: for an epoch the order is the root the record or config names by full fingerprint, else a delivered epoch key, else an unnamed root (read only).
-  // Two named roots sharing the prefix, with nothing to tell them apart, name none. An unnamed root is never used for an epoch whose prefix a named root has,
-  // nor when several unnamed roots share it: they are skipped for that epoch and the skip is reported.
-  const lookup = (tierId: string, epoch: string): Uint8Array | null => {
+  // spec 04 §6 "Which root serves an epoch". The one key for an epoch is a named root's that is here, by full fingerprint (the current one, else the lowest: never by which was named first), else a delivered
+  // epoch key, else that of a root nothing names, for reading only, where neither a name nor another such root shares the prefix; one left out for that is reported. A name whose root isn't here counts for nothing else.
+  const lookup = (tierId: string, epoch: string): { fp: string | null; key: Uint8Array } | null => {
     if (closed) return null;
     try {
       const t = tiers.get(tierId);
       const parsed = parseEpochId(epoch);
       if (!t || !parsed) return null;
-      const cacheKey = `${tierId}:${epoch}`;
-      const cached = derived.get(cacheKey);
-      if (cached) return cached;
-      const held = roots.get(t.vaultId) ?? new Map<string, Uint8Array>();
-      const derive = (root: Uint8Array): Uint8Array => deriveCached(tierId, epoch, root);
-      const owners = namedFor(t.vaultId, tierId, epoch, parsed.fp8);
-      const owner = owners.length === 1 ? held.get(owners[0]!) : undefined;
-      if (owner) return derive(owner);
-      const delivered = epochKeys.get(cacheKey);
-      if (delivered) return delivered;
-      const unnamed = [...held].filter(([fp]) => fp.startsWith(parsed.fp8) && !named.get(t.vaultId)?.has(fp));
-      if (owners.length === 0 && unnamed.length === 1) return derive(unnamed[0]![1]);
-      for (const [fp] of unnamed) skip(t.vaultId, tierId, epoch, fp);
+      const held = roots.get(t.vaultId) ?? new Map<string, Uint8Array>(), owners = namedFor(t.vaultId, parsed.fp8), curFp = currentRootFp(t.entry, configs.get(t.vaultId));
+      const fp = owners.filter((x) => held.has(x)).sort((a, b) => Number(b === curFp) - Number(a === curFp) || (a < b ? -1 : 1))[0];
+      if (fp !== undefined) return { fp, key: deriveCached(tierId, epoch, fp, held.get(fp)!) };
+      const delivered = epochKeys.get(`${tierId}:${epoch}`);
+      if (delivered) return { fp: null, key: delivered };
+      const unnamed = [...held].filter(([x]) => x.startsWith(parsed.fp8));
+      if (owners.length === 0 && unnamed.length === 1) return { fp: unnamed[0]![0], key: deriveCached(tierId, epoch, ...unnamed[0]!) };
+      for (const [x] of unnamed) skip(t.vaultId, tierId, epoch, x);
       return null;
     } catch {
       return null;
     }
   };
-  const keyFor: KeyLookup = (tierId, epoch) => lookup(tierId, epoch)?.slice() ?? null;
+  // Every key an epoch id can stand for, to open with: the one above, then the roots the record names, then other named ones, so that no number of others pushes one out. Worked out once: nothing here changes until the ring is closed.
+  const alike = new Map<string, KeysAlike>();
+  const all = (tierId: string, epoch: string): KeysAlike => {
+    const t = tiers.get(tierId), parsed = parseEpochId(epoch), name = `${tierId}:${epoch}`;
+    if (closed || !t || !parsed) return { keys: [], lacks: false, several: false };
+    let known = alike.get(name);
+    if (!known) {
+      const held = roots.get(t.vaultId) ?? new Map<string, Uint8Array>(), owners = new Set(namedFor(t.vaultId, parsed.fp8)), one = lookup(tierId, epoch), delivered = epochKeys.get(name), rank = (fp: string): number => Number(owners.has(fp)) + Number(chained.get(t.vaultId)?.has(fp));
+      const keys = one ? [{ root: one.fp ?? 'sent', key: one.key }] : [];
+      for (const fp of [...held.keys()].filter((x) => x.startsWith(parsed.fp8) && x !== one?.fp).sort((a, b) => rank(b) - rank(a) || (a < b ? -1 : 1)).slice(0, ALIKE_MAX)) {
+        const key = deriveCached(tierId, epoch, fp, held.get(fp)!), same = keys.findIndex((x) => equalBytes(x.key, key));
+        if (same < 0) keys.push({ root: fp, key }); else keys[same] = { root: fp, key };
+      }
+      // A key that was sent can be that of one of the roots that aren't here, as for every reader who gets keys alone. Else it is one of those here, or no root's with a name, and counts for nothing beside them.
+      const missing = [...owners].filter((fp) => !held.has(fp)).length, sent = delivered !== undefined && missing > 0 && !keys.some((x) => x.root !== 'sent' && equalBytes(x.key, delivered));
+      if (sent && !keys.some((x) => x.root === 'sent')) keys.push({ root: 'sent', key: delivered });
+      alike.set(name, known = { keys, lacks: missing > Number(sent), several: owners.size > 1 });
+    }
+    return { keys: known.keys.map(({ root, key }) => ({ root, key: key.slice() })), lacks: known.lacks, several: known.several };
+  };
+  const keyFor: KeyLookup = Object.assign((tierId: string, epoch: string) => lookup(tierId, epoch)?.key.slice() ?? null, { all });
 
   /**
    * spec 04 §6: the epoch of the current root to write under where the root isn't held: the highest whose key is firm, else the highest that came with the set-up, else none. While nobody is known to
@@ -284,11 +299,7 @@ export async function loadRing(args: KeyRingLoadArgs, scope: OpeningScope, primi
     },
     ownRootKeys(tierId, epochId) {
       const t = tiers.get(tierId), parsed = parseEpochId(epochId); if (closed || !t || !parsed) return [];
-      return [...lone.get(t.vaultId) ?? []].filter(([fp]) => fp.startsWith(parsed.fp8)).map(([fp, root]) => {
-        const name = `${fp}:${tierId}:${epochId}`; let key = derived.get(name);
-        if (!key) derived.set(name, key = tierKey(toHex(root), epochId, tierId));
-        return key.slice();
-      });
+      return [...lone.get(t.vaultId) ?? []].filter(([fp]) => fp.startsWith(parsed.fp8)).map(([fp, root]) => deriveCached(tierId, epochId, fp, root).slice());
     },
     hasAnyDeliveredEpoch(tierId) {
       if (closed || !tiers.has(tierId)) return false;
@@ -311,7 +322,7 @@ export async function loadRing(args: KeyRingLoadArgs, scope: OpeningScope, primi
       if (epoch === null) return null;
       let key: Uint8Array | null = null;
       try {
-        key = (root ? deriveCached(tierId, epoch, root) : epochKeys.get(`${tierId}:${epoch}`))?.slice() ?? null;
+        key = (root ? deriveCached(tierId, epoch, curFp, root) : epochKeys.get(`${tierId}:${epoch}`))?.slice() ?? null;
       } catch { key = null; }
       if (key && closed) { key.fill(0); key = null; } // a close during the derivation: the copy is not handed out, and not left behind
       return key ? { tierId, epochId: epoch, key } : null;
@@ -329,6 +340,7 @@ export async function loadRing(args: KeyRingLoadArgs, scope: OpeningScope, primi
       epochKeys.clear();
       ownKept.clear();
       derived.clear();
+      alike.clear();
     },
     hasCurrentRoot(vaultId) {
       const entry = record.vaults.find((v) => v.vaultId === vaultId);

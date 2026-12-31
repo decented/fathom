@@ -1,4 +1,4 @@
-import type { KeyLookup } from '../events/seal';
+import { joined, type KeyLookup, standsForSeveral } from '../events/seal';
 import { equalBytes } from '../bytes';
 import type { EpochSetContext } from '../keys/epoch-set';
 import { compareEpochCandidates } from './device-epoch-capsule';
@@ -43,14 +43,14 @@ export async function settleDeviceEpoch(args: {
     try { result = proveDeviceEpoch({ ...trial, baseline, vaultConfigs: configs }); } catch (error) { sound(); throw new Verdict(error); }
     sound(); return result;
   };
-  const everSeen: KeyLookup = (tier, epoch) => {
+  const everSeen: KeyLookup = Object.assign((tier: string, epoch: string): Uint8Array | null => {
     let found: Uint8Array | null = null;
     for (const each of seen) {
       const key = each.keyFor(tier, epoch);
-      if (!found) found = key; else if (key) { if (!equalBytes(found, key)) conflict = true; key.fill(0); }
+      if (!found) found = key; else if (key) { if (!equalBytes(found, key) && !standsForSeveral(each.keyFor, tier, epoch)) conflict = true; key.fill(0); }
     }
     return found;
-  };
+  }, { all: (tier: string, epoch: string) => joined(seen.map((each) => each.keyFor))(tier, epoch) });
   try {
     for (let round = 0; round < EPOCH_SETTLE_ROUNDS && !proof; round++) {
       let baseline = args.baseline;

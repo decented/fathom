@@ -30,7 +30,7 @@ export {
   type SignedEvent,
   systemClock,
 } from './ports';
-export { epochId, newId, newRoot, parseEpochId, rootFingerprint, tierKey } from './keys/vault';
+export { epochId, newId, newRoot, newRootApart, parseEpochId, rootFingerprint, tierKey } from './keys/vault';
 export { createVault, ensureRoot, epochIndexName, epochKeyName, type KeyRing, loadKeyRing, readRootsIndex, RootsIndexMalformed, rootKeyName, rootsIndexName, storeEpochKey, storeRoot } from './keys/keyring';
 export { acceptRoot, buildRootHello, buildRootLock, openRootHello, openRootLock, type RootHelloResult } from './keys/root-lock';
 export { MetaSealError, metaKeyName, readSealedMeta, SEALED_META } from './keys/meta-seal';

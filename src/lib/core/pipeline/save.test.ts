@@ -110,6 +110,9 @@ const entry = (h: Harness, text = 'hello', over: Partial<SaveRequest> = {}): Sav
   ...over,
 });
 
+/** This device's own previous fact is at the 78-digit ceiling, the one thing that leaves no `l` for the next (spec 05 §3). */
+const atCeiling = (h: Harness): void => { const snap = h.session.snap!; h.session.snap = { ...snap, ledger: { ...snap.ledger, sequenceTail: () => '9'.repeat(78) } }; };
+
 const blob = (text: string) => {
   const bytes = new TextEncoder().encode(text);
   return { sha256: toHex(sha256(bytes)), bytes };
@@ -213,6 +216,60 @@ describe('save pipeline (spec 03 §2, 05 §3-5; M1c decision 3)', () => {
     const r = await save(entry(h), h.session);
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.snapshot.ledger.facts.get(r.event.id)!.l).toBe((BigInt(snap.ledger.openedHighWater) + 1n).toString());
+  });
+
+  describe('what an `l` that nothing accepted bears out does to a save (spec 05 §3 "Choosing `l` when saving")', () => {
+    const TOP = '9'.repeat(78), stranger = newDeviceKey(insecureSeededRng('save-far-stranger'));
+    const text = (n: string) => ({ type: 'entry' as const, item: n.repeat(16), op: 'create' as const, set: { date: '2026-01-01', mode: 'write', text: 'far' } });
+    const highest = (snap: Snapshot): bigint => [...snap.ledger.facts.values()].reduce((a, f) => (BigInt(f.l) > a ? BigInt(f.l) : a), 0n);
+    const next = async (h: Harness, was: bigint): Promise<void> => {
+      for (let i = 1n; i <= 2n; i++) {
+        const r = await save(entry(h, `after ${i}`, { content: { ...entry(h).content, item: `c${i}`.repeat(16) } }), h.session);
+        expect(r.ok, JSON.stringify(r)).toBe(true); if (!r.ok) return;
+        expect(r.snapshot.ledger.facts.get(r.event.id)!.l).toBe((was + i).toString()); expect(await h.store.meta(META.highWater)).toBe((was + i).toString());
+        await h.session.refresh();
+      }
+    };
+
+    it.each([['parked', () => stranger, { kind: 'parked', reason: 'unknown-device' }], ['refused', (s: Scenario) => s.fx.devices.dadPhone, { kind: 'refused', reason: 'sequence:jump-too-large' }]] as const)('a %s fact with the highest `l` there can be stops no save, and moves none on', async (_how, by, status) => {
+      const h = await harness({ seed: (s) => void s.fact(by(s), 'mum', 'family', text('0b'), TOP) }), snap = h.session.snap!;
+      expect(snap.ledger.status.get(h.s.events.at(-1)!.id)).toEqual(status);
+      await next(h, highest(snap));
+    });
+
+    it('a stored mark that high goes down again to what is accepted', async () => {
+      const h = await harness(), was = highest(h.session.snap!);
+      await h.store.commit({ meta: { [META.highWater]: TOP } });
+      await next(h, was);
+    });
+
+    it('a parked fact and the stored mark count up to 2^32 above the highest accepted one, and not from there on', async () => {
+      const plain = await harness(), was = highest(plain.session.snap!);
+      const within = await harness({ seed: (s) => void s.fact(stranger, 'mum', 'family', text('0b'), (was + MAX_JUMP - 100n).toString()) });
+      await next(within, was + MAX_JUMP - 100n);
+      const past = await harness({ seed: (s) => void s.fact(stranger, 'mum', 'family', text('0b'), (was + 2n * MAX_JUMP).toString()) });
+      await next(past, was);
+      const mark = await harness(); await mark.store.commit({ meta: { [META.highWater]: (was + MAX_JUMP - 100n).toString() } });
+      await next(mark, was + MAX_JUMP - 100n);
+      const markPast = await harness(); await markPast.store.commit({ meta: { [META.highWater]: (was + 2n * MAX_JUMP).toString() } });
+      await next(markPast, was);
+    });
+
+    it('one refused for its own `l` counts for nothing, however near it is', async () => {
+      const h = await harness({ seed: (s) => { const l = BigInt(s.fact('dadPhone', 'dad', 'family', text('0c')).id ? s.events.length : 0); s.fact('mumPhone', 'mum', 'family', text('0d'), (l + 1000n).toString()); s.fact('dadPhone', 'dad', 'family', text('0b'), (l + MAX_JUMP + 500n).toString()); } });
+      const snap = h.session.snap!, was = highest(snap), last = h.s.events.at(-1)!;
+      expect(snap.ledger.status.get(last.id)).toEqual({ kind: 'refused', reason: 'sequence:jump-too-large' });
+      const l = BigInt(snap.ledger.openedContent.get(last.id)!.l); expect(l > was && l <= was + MAX_JUMP).toBe(true);
+      await next(h, was);
+    });
+
+    it('its own erased fact is still followed where nothing accepted is as high', async () => {
+      const h = await harness(), snap = h.session.snap!, was = highest(snap), me = h.session.device.pubkey, counter = Number(await h.store.meta(META.counter)) + 1, l = (was + MAX_JUMP).toString();
+      h.session.erased = [{ id: 'fe'.repeat(32), author: me, c: counter, l }]; h.session.deletedC = [counter]; await h.session.refresh();
+      expect(h.session.snap!.ledger.sequenceTail(me)).toBe(l);
+      const r = await save(entry(h), h.session); expect(r.ok, JSON.stringify(r)).toBe(true);
+      if (r.ok) expect(BigInt(r.snapshot.ledger.facts.get(r.event.id)!.l)).toBe(was + MAX_JUMP + 1n);
+    });
   });
 
   it('a save that only carries an identity removal is valid without the create, exactly when the ledger counts it (spec 05 §3)', async () => {
@@ -377,10 +434,9 @@ describe('save pipeline (spec 03 §2, 05 §3-5; M1c decision 3)', () => {
     expect(await save(entry(h), h.session)).toEqual({ ok: false, reason: 'no-key', waits: { name: 'Mum', own: true, newPhone: null } });
     h.session.noKey = false;
 
-    await h.store.commit({ meta: { [META.highWater]: '9'.repeat(78) } });
+    atCeiling(h);
     expect(await save(entry(h), h.session)).toEqual({ ok: false, reason: 'lamport-ceiling' });
     expect(await saveMany([entry(h)], h.session)).toEqual({ ok: false, reason: 'lamport-ceiling' });
-    await h.store.commit({ meta: { [META.highWater]: before.meta[META.highWater] ?? null } });
     expect(await dump(h.store)).toEqual(before);
   });
 
@@ -398,7 +454,7 @@ describe('save pipeline (spec 03 §2, 05 §3-5; M1c decision 3)', () => {
     expect(given.every((k) => k.every((b) => b === 0))).toBe(true);
     // A seal that is refused (the Lamport ceiling) lets go of its copy too.
     given.length = 0;
-    await h.store.commit({ meta: { [META.highWater]: '9'.repeat(78) } });
+    atCeiling(h);
     expect(await save(entry(h), h.session)).toEqual({ ok: false, reason: 'lamport-ceiling' });
     expect(given.length).toBeGreaterThan(0);
     expect(given.every((k) => k.every((b) => b === 0))).toBe(true);
@@ -417,7 +473,7 @@ describe('save pipeline (spec 03 §2, 05 §3-5; M1c decision 3)', () => {
       if (tier) given.push(tier.key);
       return tier;
     };
-    if (path === 'lamport') await h.store.commit({ meta: { [META.highWater]: '9'.repeat(78) } });
+    if (path === 'lamport') atCeiling(h);
     if (path === 'sealer-throws') h.session.rng = { bytes: () => { throw new Error('rng unavailable'); } };
     const req = entry(h, path === 'too-large' ? '字'.repeat(100_000) : 'explicit', { tierId });
     const before = await dump(h.store);
@@ -851,10 +907,10 @@ describe('a self-bound first fact under a far-ahead fact (spec 05 §3)', () => {
         s.fact('mumPhone', 'mum', 'family', { type: 'family', item: FAM, op: 'create', set: { record: s.fx.recordEvents[0] } });
         s.fact('mumPhone', 'mum', 'family', { type: 'family', item: FAM, op: 'edit', set: { record: s.fx.recordEvents[1] } });
         s.batch('mumPhone');
-        // Dad's bound phone races ahead by 2^32 per fact.
-        const dad = s.fx.devices.dadPhone;
+        // Dad's bound phone races ahead by 2^32 per fact, each accepted: a full step above his one before.
+        const dad = s.fx.devices.dadPhone, last = buildLedger(s.input()).sequenceTail(dad.pubkey)!;
         const c = Math.max(...s.events.filter((e) => e.pubkey === dad.pubkey).map((e) => readFactTags(e)!.counter));
-        far(s, dad, BigInt(s.events.length), c + 1, 3);
+        far(s, dad, BigInt(last), c + 1, 3);
       },
     });
     const version = h.s.fx.records[h.s.fx.records.length - 1]!.version;

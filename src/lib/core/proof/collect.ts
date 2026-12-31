@@ -1,7 +1,7 @@
 import { HEX32, HEX64, toBase64, toHex } from '../bytes';
 import { deriveFactKey, readFactHeader } from '../crypto/fact-cipher';
 import { pickEvent, type VerifiedEvent } from '../events/event';
-import type { KeyLookup } from '../events/seal';
+import { type KeyLookup, oneKey } from '../events/seal';
 import { KIND_BATCH } from '../batches/batch';
 import type { LedgerFact } from '../model/ledger';
 import type { Snapshot } from '../pipeline/rebuild';
@@ -50,7 +50,7 @@ const isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object
 function factKeyOf(ev: SignedEvent, f: LedgerFact, keyFor: KeyLookup): string | null {
   let tierKey: Uint8Array | null = null;
   try {
-    tierKey = keyFor(f.tierId, f.epochId);
+    tierKey = oneKey(keyFor, f.tierId, f.epochId, f.root ?? null); // the one this very fact opened with
     if (!tierKey || tierKey.length !== 32) return null;
     const factKey = deriveFactKey(tierKey, readFactHeader(ev.content).salt);
     try {

@@ -43,7 +43,7 @@ describe('a held root that only shares the epoch\'s 8-hex prefix (G1-02)', () =>
     expect(skipped).not.toHaveBeenCalled(); // the delivered key decided it; the planted root was never consulted
   });
 
-  it('(b) a successor named in the config but not installed: writeTier is null, and the planted root reads nothing', async () => {
+  it('(b) a successor named in the config but not installed: writeTier is null, and the planted root is never the key for the epoch', async () => {
     const ks = memoryKeyStore();
     await storeRoot(ks, entry.vaultId, v.root);
     await storeRoot(ks, entry.vaultId, PLANTED);
@@ -95,7 +95,7 @@ describe('a held root that only shares the epoch\'s 8-hex prefix (G1-02)', () =>
     expect(ring.writeTier(v.owner, 'family')?.key).toEqual(tierKey(GENUINE, e2, tierId));
   });
 
-  it('an unnamed root with no collision still reads, and two unnamed roots that collide read nothing', async () => {
+  it('an unnamed root with no collision still reads, and of two unnamed roots that collide neither is the key for the epoch', async () => {
     const ks = memoryKeyStore(), old = newRoot(insecureSeededRng('ring-order-old')), eOld = epochId(1, old);
     await storeRoot(ks, entry.vaultId, old);
     const lone = await loadKeyRing({ records: [], keyStore: ks, record: withEntry(genuineFp, 2), vaultConfigs: new Map() });

@@ -19,11 +19,14 @@ export async function historicalEpochKnowledge(args: {
   const { reads, scope, frontier: { current, history } } = args;
   const roots = new Map<string, Uint8Array | null>(), raw = new Map<string, Uint8Array | null>(), derived = new Map<string, Uint8Array>();
   const byTier = new Map<string, Map<string, Map<string, Uint8Array>>>();
+  // Spec 04 §6: roots here or not that share the 8 hex of an epoch id. Keys that differ are a conflict only where one root alone is meant.
+  const alike = new Map<string, Set<string>>(), several = (tier: string, fp: string): boolean => (alike.get(`${tier}:${fp.slice(0, 8)}`)?.size ?? 0) > 1;
   scope.defer(() => {
     for (const values of [roots, raw, derived]) { for (const bytes of values.values()) bytes?.fill(0); values.clear(); }
     byTier.clear(); history.clear(); current.clear();
   });
   const keep = (bytes: Uint8Array | null): void => { if (bytes) scope.defer(() => { bytes.fill(0); }); reads.check(); };
+  for (const { tier, fp } of history.values()) { const name = `${tier}:${fp.slice(0, 8)}`, fps = alike.get(name); if (fps) fps.add(fp); else alike.set(name, new Set([fp])); }
   for (const value of history.values()) {
     reads.check();
     const rootName = args.keyPrimitives.rootKeyName(value.vault, value.fp);
@@ -42,7 +45,7 @@ export async function historicalEpochKnowledge(args: {
     const epoch = firstEpoch(value.fp), name = args.keyPrimitives.epochKeyName(value.tier, epoch);
     if (!raw.has(name)) { const bytes = await reads.get(name); keep(bytes); raw.set(name, bytes); }
   }
-  const keyFor: KeyLookup = (tier, epoch) => {
+  const one = (tier: string, epoch: string): Uint8Array | null => {
     reads.check();
     if (!current.has(tier)) return null;
     const parsed = parseEpochId(epoch); if (!parsed) return null;
@@ -53,7 +56,7 @@ export async function historicalEpochKnowledge(args: {
       for (const root of byTier.get(tier)?.get(parsed.fp8)?.values() ?? []) {
         const key = tierKey(toHex(root), epoch, tier);
         try {
-          if (result && !equalBytes(result, key)) reads.reject('key-conflict');
+          if (result && !equalBytes(result, key) && !several(tier, parsed.fp8)) reads.reject('key-conflict');
           if (!result) result = key.slice();
         } finally { key.fill(0); }
       }
@@ -63,12 +66,22 @@ export async function historicalEpochKnowledge(args: {
       return derived.get(name)!.slice();
     } finally { result?.fill(0); }
   };
+  const keyFor: KeyLookup = Object.assign(one, {
+    all(tier: string, epoch: string) {
+      const parsed = parseEpochId(epoch), first = one(tier, epoch), keys = first ? [{ root: 'sent', key: first }] : [];
+      if (parsed && current.has(tier)) for (const [fp, root] of byTier.get(tier)?.get(parsed.fp8) ?? []) {
+        const key = tierKey(toHex(root), epoch, tier), same = keys.find((x) => equalBytes(x.key, key));
+        if (same) { key.fill(0); same.root = fp; } else keys.push({ root: fp, key });
+      }
+      return { keys, lacks: !parsed || (alike.get(`${tier}:${parsed.fp8}`)?.size ?? 0) > (byTier.get(tier)?.get(parsed.fp8)?.size ?? 0), several: parsed !== null && several(tier, parsed.fp8) };
+    },
+  });
   for (const value of history.values()) {
     const epoch = firstEpoch(value.fp);
     let historical: Uint8Array | null = null, known: Uint8Array | null = null;
     try {
       historical = keyFor(value.tier, epoch); known = args.known(value.tier, epoch);
-      if (historical && known && !equalBytes(historical, known)) reads.reject('key-conflict');
+      if (historical && known && !equalBytes(historical, known) && !several(value.tier, value.fp)) reads.reject('key-conflict');
     }
     finally { historical?.fill(0); known?.fill(0); }
   }

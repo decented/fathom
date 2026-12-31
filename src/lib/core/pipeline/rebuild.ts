@@ -2,7 +2,7 @@ import { devicesPassedOver, type KeptRemoval } from '../bindings/kept-removals';
 import { deepFreeze, utf8 } from '../bytes';
 import { type VerifiedEvent, type VerifyCache, pickEvent, verifySignedEvent } from '../events/event';
 import { KIND_FACT, readFactTags } from '../events/fact-event';
-import { canRead, type OpenResult, openFactMemo, UnreadableMemo } from '../events/seal';
+import { type OpenResult, openFactMemo, stillOpens, UnreadableMemo } from '../events/seal';
 import { parseWire } from '../events/wire';
 import { maxL } from '../facts/order';
 import { type FamilyRecord, parseFamilyRecord, resolveFamilyRecord } from '../family/record';
@@ -83,7 +83,7 @@ export async function rebuild(input: RebuildInput): Promise<Snapshot | null> {
     for (const ev of factEvents) {
       let r = caches.open.get(ev.id);
       // As in buildLedger: a cache hit still needs the key.
-      if (r && !(r.ok && canRead(keys.keyFor, r.fact.tierId, r.fact.epochId))) r = undefined;
+      if (r && !stillOpens(r, keys.keyFor)) r = undefined;
       if (!r) {
         r = openFactMemo(ev, keys.keyFor, caches.unreadable);
         if (r.ok) {

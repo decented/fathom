@@ -10,7 +10,7 @@ import type { ConfirmRemovalsResult, RemovalToConfirm } from './pipeline/readabl
 import { createSignQueue, type QueueItem, type SignQueue } from './batches/sign-queue';
 import { allowedSigners, childRootLockTargets, familyViewOf, farewellRecord, type FamilyRecord, KIND_FAMILY_RECORD, syncBefore } from './family/record';
 import { batchDue, batchQueueId, latestRelaySec, nextBatchTemplate, storeKV } from './pipeline/batching';
-import { canRead, type OpenResult, UnreadableMemo } from './events/seal';
+import { canRead, oneKey, type OpenResult, UnreadableMemo } from './events/seal';
 import { parseWire, wireJson } from './events/wire';
 import { type KeyRing, loadKeyRing, rootKeyName, acceptedKeyPrimitives, storeRoot } from './keys/keyring';
 import type { ProofBuildResult, ProofSelection } from './proof/format';
@@ -31,7 +31,7 @@ import { DEVICE_SETUP_META_PREFIX, isSealedMetaName, type MetaVault, openMetaVau
 import type { Clock, Held, IdentitySigner, KeyStore, Locks, Rng } from './ports';
 import { applyDeletions, liftBarrier } from './pipeline/deletion';
 import { admit, claimedIds, notWriter, type ReceiveResult } from './pipeline/receive';
-import type { ErasedFact } from './model/ledger';
+import { type ErasedFact, firstRoot } from './model/ledger';
 import { rebuild, reconcile, type Snapshot } from './pipeline/rebuild';
 import type { CloseChildOptions, CloseChildResult, RecoverOptions, RecoverResult, SelfBindResult } from './pipeline/recover';
 import { RESTORE_MARKER } from './pipeline/recovery-meta';
@@ -1603,7 +1603,7 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
       const entry = current?.ledger.record.vaults.find((v) => v.pubkey === vaultOwner);
       return current && entry && rootUndecided(current, entry) ? null : ring?.writeTier(vaultOwner, tierName, tierId, current?.ledger) ?? null;
     },
-    epochKey: (tierId: string, epochId: string) => ring?.keyFor(tierId, epochId) ?? null,
+    epochKey: (tierId: string, epochId: string) => (ring && oneKey(ring.keyFor, tierId, epochId, current && firstRoot(current.ledger, tierId, epochId))) ?? null, // what readers of the older epoch hold
     // spec 05 §6: the fact is judged by the device's own model before it is stored.
     candidate: async (extra: readonly VerifiedEvent[]) => {
       const built = await buildSnapshot(await readRows(), extra, await store.deletedRows());

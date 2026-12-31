@@ -51,7 +51,7 @@ const CREATED_AT = 1_700_000_000;
  * `audienceRecordContent`; `vaults.mum.tiers.audience` is its tier id. It's passed in because this fixture must not import app code: that would load the core's `pipeline/save`
  * eagerly for every test using the fixture, and `session-save-loading.test.ts` relies on that module loading lazily.
  */
-export function makeFixtureFamily(opts: { offline?: boolean; noLink?: readonly (readonly [PersonName, PersonName])[]; audience?: (prev: VerifiedEvent, owner: string, tierId: string) => string; /** Whose vault has the audience: mum's, if not said. */ audienceOf?: 'mum' | 'dad' } = {}): Fixture {
+export function makeFixtureFamily(opts: { offline?: boolean; /** The vault's first root, where a test needs a certain one. */ roots?: Partial<Record<PersonName, string>>; noLink?: readonly (readonly [PersonName, PersonName])[]; audience?: (prev: VerifiedEvent, owner: string, tierId: string) => string; /** Whose vault has the audience: mum's, if not said. */ audienceOf?: 'mum' | 'dad' } = {}): Fixture {
   const rng = insecureSeededRng('fixture-family-v1');
   const person = (name: PersonName): Person => {
     const key = newDeviceKey(rng);
@@ -84,6 +84,7 @@ export function makeFixtureFamily(opts: { offline?: boolean; noLink?: readonly (
     sam: vault(people.sam, ['own', 'keepers']),
     ada: vault(people.ada, ['own', 'keepers']),
   };
+  for (const [name, root] of Object.entries(opts.roots ?? {}) as [PersonName, string][]) vaults[name].root = root;
   const familyId = toHex(rng.bytes(16));
 
   const signAs = (name: PersonName, t: EventTemplate): VerifiedEvent => signDeterministic(t, people[name].key.secretKey);

@@ -5,7 +5,8 @@ import { isPlainObject } from '../facts/content';
 import { epochSetName, parseEpochSet } from '../keys/epoch-set';
 import { firstEpoch, isAudienceTier, registeredAudience } from '../keys/ring-metadata';
 import { parseEpochId, rootFingerprint, tierKey } from '../keys/vault';
-import type { Ledger } from '../model/ledger';
+import { oneKey } from '../events/seal';
+import { firstRoot, type Ledger } from '../model/ledger';
 import type { OpeningScope } from '../opening';
 import type { Snapshot } from '../pipeline/rebuild';
 import { captureEpochHistory } from './device-epoch-history';
@@ -231,6 +232,15 @@ export async function buildSourceEpochInventory(args: {
     for (const epoch of sent.epochs.sort(compareEpoch)) {
       current(); let held: Uint8Array | null = null, fresh: Uint8Array | null = null, legacy: Uint8Array | null = null, derived: Uint8Array | null = null;
       try {
+        // Spec 04 §6: a reader keeps one key for an epoch, and a second that differs would hold all that comes with it. So of several it is the one that what is written there was first written under, from every
+        // sender, also for the current one. Where nothing is, none goes, but for the two that always do.
+        const all = baseline.keyFor.all?.(plan.tier, epoch), alike = all?.keys ?? []; for (const x of alike) own(x.key);
+        if (all?.several && alike.length > 1) {
+          const first = firstRoot(ledger, plan.tier, epoch), one = first === null && !always.includes(epoch) ? null : own(oneKey(baseline.keyFor, plan.tier, epoch, first)); for (const x of alike) release(x.key);
+          if (one) { keys.set(epoch, new Uint8Array(one)); release(one); } else lacking++;
+          current(); continue;
+        }
+        for (const x of alike) release(x.key);
         held = own(baseline.keyFor(plan.tier, epoch)); fresh = own(baseline.freshKeyFor(plan.tier, epoch));
         legacy = own(await reads.get(args.keyPrimitives.epochKeyName(plan.tier, epoch))); current();
         if (parseEpochId(epoch)!.fp8 === fp8) derived = own(tierKey(toHex(root), epoch, plan.tier));

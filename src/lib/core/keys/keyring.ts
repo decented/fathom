@@ -6,7 +6,7 @@ import type { FamilyRecord, VaultEntry } from '../family/record';
 import type { KeyLookup } from '../events/seal';
 import type { Ledger } from '../model/ledger';
 import type { KeyStore, Rng } from '../ports';
-import { newId, newRoot, parseEpochId, rootFingerprint, tierKey } from './vault';
+import { newId, newRootApart, parseEpochId, rootFingerprint, tierKey } from './vault';
 import { OpeningScope } from '../opening';
 
 /** KeyStore name of a vault root (spec 04 §4, §9: root holders keep roots in `KeyStore`). Value: the 32 root bytes. */
@@ -24,8 +24,9 @@ export const epochIndexName = (tierId: string): string => `epochs:${tierId}`;
 export const rootsIndexName = (vaultId: string): string => `roots:${vaultId}`;
 
 export interface KeyRing {
-  /** Spec 04 §2 step 1, §5 C2: for an epoch, the root the record or config names by full fingerprint, else a delivered epoch key, else an unnamed held root (reading only).
-   * An epoch's 8-hex prefix never picks between roots: an unnamed root sharing a named root's prefix, or sharing it with another unnamed root, is skipped for that epoch (and reported).
+  /** Spec 04 §2 step 1, §5 C2: for an epoch, a held root the record or config names by full fingerprint, else a delivered epoch key, else an unnamed held root (reading only).
+   * An epoch's 8-hex prefix never picks between roots: an unnamed root sharing a named root's prefix, or sharing it with another unnamed root, is skipped for that epoch (and reported). Of several named
+   * ones that are held it is the current one, else the lowest; `all` gives every key the id can stand for, and opening tries each (spec 04 §6 "Roots that are alike"). A name whose root isn't held counts for nothing.
    * Null if none applies, or if the tier id is ambiguous in the record. Returns a copy. */
   keyFor: KeyLookup;
   /** Which vault owner and tier a tier id belongs to, from the current family record (spec 01 §3). */
@@ -82,7 +83,7 @@ export class RootsIndexMalformed extends Error {
 }
 
 // Actual internal primitives shared by cold initializers; no caller can replace this authority.
-const keyPrimitives = { HEX32, HEX64, equalBytes, fromHex, toHex, rootFingerprint, newRoot, RootsIndexMalformed, rootKeyName, rootsIndexName, sha256, newId, ensureRoot, epochKeyName, epochIndexName, isPlainObject, parseEpochId, tierKey };
+const keyPrimitives = { HEX32, HEX64, equalBytes, fromHex, toHex, rootFingerprint, newRootApart, RootsIndexMalformed, rootKeyName, rootsIndexName, sha256, newId, ensureRoot, epochKeyName, epochIndexName, isPlainObject, parseEpochId, tierKey };
 
 /**
  * The fingerprints in a vault's `roots:<vaultId>` index (plan decision 3). Absent is an empty list. A `get` that fails

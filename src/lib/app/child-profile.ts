@@ -36,6 +36,7 @@ import type { VaultEntry } from '../core/family/record';
 import { isPlainObject } from '../core/facts/content';
 import { parseVaultConfig } from '../core/keys/ring-metadata';
 import { rootsApart, rootsOnlyRead } from '../core/keys/roots-read';
+import { firstRoot } from '../core/model/ledger';
 import { chooseEpochs, neverLeftOut } from '../core/sync/epoch-choice';
 import { removalNamedDevices, removedHere, signerOnlyDevices } from '../core/bindings/signer-only';
 import type { EpochHandoverCarried } from '../core/sync/epoch-handover';
@@ -466,6 +467,11 @@ function epochsOf(snap: Snapshot, owner: string, vaultId: string, tierId: string
   return [...ids];
 }
 
+/** One root for each epoch id: where several share it, the one that what is written there was first written under, else the vault's own in the record, else none (spec 04 §6), as every sender of keys has it. */
+function oneRootEach<T extends { epoch: string; fp: string }>(snap: Snapshot, entry: VaultEntry, tierId: string, listed: readonly T[]): T[] {
+  return listed.filter((x) => !listed.some((y) => y.epoch === x.epoch && y.fp !== x.fp) || x.fp === (firstRoot(snap.ledger, tierId, x.epoch) ?? entry.rootFp));
+}
+
 /** Of a tier's epochs from the roots held here, those a child's profile is given: no more than a device takes, the others left out in the order every sender keeps (spec 04 §5). */
 function chosenEpochs(snap: Snapshot, entry: VaultEntry, tierId: string, listed: Iterable<string>): ReadonlySet<string> {
   const known = new Set(listed), config = parseVaultConfig(snap.model.items.get(itemKey(entry.pubkey, entry.vaultId, 'vault.config'))?.result.state?.fields, entry.vaultId, new Set([tierId]), { HEX64, isPlainObject, parseEpochId });
@@ -525,20 +531,19 @@ export async function giveEpochKeys(guardianKs: KeyStore, childKs: KeyStore, sna
       check();
       // Another guardian's `family` tier needs their root, which this device does not hold in mode 1: their devices deliver it (04 §5, M4).
       if (requireChildRoot && roots.length === 0 && owner === child) throw new Error('child profile: the guardian holds no root for the child\'s vault');
-      const chosen = chosenEpochs(snap, entry, tierId, roots.flatMap(({ fp, root }) => epochsOf(snap, owner, entry.vaultId, tierId, fp, root)));
-      for (const { fp, root } of roots) {
-        for (const ep of epochsOf(snap, owner, entry.vaultId, tierId, fp, root)) {
-          if (!chosen.has(ep)) continue;
-          const key = tierKey(toHex(root), ep, tierId);
-          const release = scope.defer(() => { key.fill(0); });
-          try {
-            check();
-            await scope.wait(() => storeEpochKey(childKs, tierId, ep, key));
-            check();
-          } finally {
-            key.fill(0);
-            release();
-          }
+      const listed = oneRootEach(snap, entry, tierId, roots.flatMap(({ fp, root }) => epochsOf(snap, owner, entry.vaultId, tierId, fp, root).map((epoch) => ({ epoch, fp, root }))));
+      const chosen = chosenEpochs(snap, entry, tierId, listed.map((x) => x.epoch));
+      for (const { epoch: ep, root } of listed) {
+        if (!chosen.has(ep)) continue;
+        const key = tierKey(toHex(root), ep, tierId);
+        const release = scope.defer(() => { key.fill(0); });
+        try {
+          check();
+          await scope.wait(() => storeEpochKey(childKs, tierId, ep, key));
+          check();
+        } finally {
+          key.fill(0);
+          release();
         }
       }
       if (roots.length > 0) given.push(tierId);
@@ -675,8 +680,7 @@ export async function giveHostedEpochKeys(
       if (opts.requireChildRoot && held.length === 0 && owner === child) throw new Error('child profile: the guardian holds no root for the child\'s vault');
       if (held.length === 0) continue;
       // Every epoch the config lists from a held root (and each root's first), as `giveEpochKeys` gives them; an id a record cannot hold is never given.
-      const listed: { epoch: string; root: Uint8Array }[] = [];
-      for (const { fp, root } of held) for (const epoch of epochsOf(built, owner, entry.vaultId, tierId, fp, root)) if (recordable(epoch)) listed.push({ epoch, root });
+      const listed = oneRootEach(built, entry, tierId, held.flatMap(({ fp, root }) => epochsOf(built, owner, entry.vaultId, tierId, fp, root).filter(recordable).map((epoch) => ({ epoch, fp, root }))));
       const withheld = tierListsDevice(built, owner, entry.vaultId, tierId, target.device);
       const chosen = chosenEpochs(built, entry, tierId, listed.map((l) => l.epoch));
       const give = named || withheld ? [] : listed.filter((l) => chosen.has(l.epoch));
