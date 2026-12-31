@@ -10,6 +10,7 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  # `npm run check` in two jobs: its gates here, its unit tests in `unit` below.
   check:
     runs-on: ubuntu-latest
     steps:
@@ -19,11 +20,30 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run check
+      - run: npm run check:gates
         env:
           FATHOM_SCRUB_TERMS: ${{ secrets.FATHOM_SCRUB_TERMS }}
           # A push to main in the project's own repository must have the names list, or the check fails. A pull request and a fork (which has no secret) are not required to have it, and the gate says so.
           FATHOM_SCRUB_REQUIRE_TERMS: ${{ github.event_name == 'push' && github.repository == 'decented/fathom' && '1' || '' }}
+          CI: 'true'
+
+  # The unit tests of `npm run check`, in ten parts side by side: one runner takes hours for them all. Vitest gives each test file to exactly one part.
+  unit:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run sync
+      - run: npm test -- --maxWorkers=2 --shard=${{ matrix.part }}/10
+        env:
           CI: 'true'
 
   # A normal build, the size budget (initial JavaScript of 250 KB gzipped or less, no test signer) and the bundle check.
@@ -48,8 +68,13 @@ jobs:
 
   # End-to-end flows and axe in Chromium (shell plus full Chromium for native Notifications) against `vite preview` of a VITE_FATHOM_TEST_SIGNER=1 build, which
   # playwright.config.ts makes itself. A separate job from check-build, so the two builds never share a build/ directory.
+  # In four parts side by side; each test runs in exactly one.
   e2e:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -69,13 +94,13 @@ jobs:
         if: steps.browsers.outputs.cache-hit != 'true'
       - run: npx playwright install-deps chromium
         if: steps.browsers.outputs.cache-hit == 'true'
-      - run: npm run e2e:flows
+      - run: npm run e2e:flows -- --shard=${{ matrix.part }}/4
         env:
           CI: 'true'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: playwright-report
+          name: playwright-report-${{ matrix.part }}
           path: |
             playwright-report/
             test-results/

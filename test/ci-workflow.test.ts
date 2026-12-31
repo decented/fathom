@@ -38,7 +38,7 @@ describe('the CI workflows pin every action to a commit', () => {
 
 // The names list is required only on a push in the project's own repository (review 1.10): a fork's own main has no secret and must not fail on every push, and a pull request is not required to have it.
 // Nothing else tests the workflow expression, so a typo in it (a changed event name or repository) would leave every push unrequired, or every fork failing, with all tests green. The expression also has to sit
-// where it takes effect (the `env` of the step that runs `npm run check`), and the workflow has to start only on the two events the expression reasons about.
+// where it takes effect (the `env` of the step that runs `npm run check:gates`, which holds the scrub gate), and the workflow has to start only on the two events the expression reasons about.
 const REQUIRE_EXPRESSION = "${{ github.event_name == 'push' && github.repository == 'decented/fathom' && '1' || '' }}";
 const TERMS_EXPRESSION = '${{ secrets.FATHOM_SCRUB_TERMS }}';
 
@@ -60,12 +60,12 @@ function triggerKeys(text: string): string[] {
   return keys;
 }
 
-/** The `env` entries (name to value) of every step whose `run` is exactly `npm run check`: one array item per such step. */
+/** The `env` entries (name to value) of every step whose `run` is exactly `npm run check:gates`: one array item per such step. */
 function checkStepEnvs(text: string): Record<string, string>[] {
   const lines = text.split('\n');
   const found: Record<string, string>[] = [];
   lines.forEach((line, i) => {
-    if (!/^\s*-\s+run:\s+npm run check\s*$/.test(line)) return;
+    if (!/^\s*-\s+run:\s+npm run check:gates\s*$/.test(line)) return;
     const dash = indentOf(line);
     const env: Record<string, string> = {};
     let envIndent = -1;
@@ -89,7 +89,7 @@ function namesListProblems(text: string): string[] {
   const keys = triggerKeys(text);
   if (keys.slice().sort().join(',') !== 'pull_request,push') problems.push(`the workflow starts on ${keys.join(', ') || 'nothing'}, not exactly push and pull_request`);
   const steps = checkStepEnvs(text);
-  if (steps.length !== 1) problems.push(`${steps.length} steps run npm run check, not one`);
+  if (steps.length !== 1) problems.push(`${steps.length} steps run npm run check:gates, not one`);
   const env = steps[0] ?? {};
   if (env.FATHOM_SCRUB_TERMS !== TERMS_EXPRESSION) problems.push(`the check step's env has FATHOM_SCRUB_TERMS as ${env.FATHOM_SCRUB_TERMS ?? 'nothing'}`);
   if (env.FATHOM_SCRUB_REQUIRE_TERMS !== REQUIRE_EXPRESSION) problems.push(`the check step's env has FATHOM_SCRUB_REQUIRE_TERMS as ${env.FATHOM_SCRUB_REQUIRE_TERMS ?? 'nothing'}`);
@@ -106,7 +106,7 @@ describe('the CI workflow requires the private names list only on a push in the 
     expect(text).toMatch(/^on:\n {2}push:\n {4}branches: \[main\]\n {2}pull_request:/m);
   });
 
-  it('gives the one step that runs `npm run check` both the names secret and, from exactly this expression, the requirement', () => {
+  it('gives the one step that runs `npm run check:gates` both the names secret and, from exactly this expression, the requirement', () => {
     const [env, ...others] = checkStepEnvs(text);
     expect(others).toEqual([]);
     expect(env).toMatchObject({ FATHOM_SCRUB_TERMS: TERMS_EXPRESSION, FATHOM_SCRUB_REQUIRE_TERMS: REQUIRE_EXPRESSION, CI: "'true'" });
@@ -129,5 +129,37 @@ describe('the CI workflow requires the private names list only on a push in the 
     const mutated = mutate(text);
     expect(mutated).not.toBe(text);
     expect(namesListProblems(mutated)).not.toEqual([]);
+  });
+});
+
+// `npm run check` is run in two jobs, and the slow tests in parts. A part left out of a matrix, or a gate left out of the script, would leave everything green with something unchecked.
+describe('the CI workflow leaves nothing of the checks out', () => {
+  const text = readFileSync(join(WORKFLOWS, 'ci.yml'), 'utf8');
+  const { scripts } = JSON.parse(readFileSync(resolve(import.meta.dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> };
+
+  /** What is wrong with the parts of the job that runs `command`: every part from 1 to the number the command names, each once. */
+  function partProblems(yml: string, command: string): string[] {
+    const jobs = yml.split(/^(?= {2}[\w-]+:\n)/m).filter((job) => job.includes(`      - run: ${command} `));
+    if (jobs.length !== 1) return [`${jobs.length} jobs run ${command}, not one`];
+    const of = /--shard=\$\{\{ matrix\.part \}\}\/(\d+)\n/.exec(jobs[0]!), parts = /^ {8}part: \[([\d, ]+)\]\n/m.exec(jobs[0]!);
+    if (of === null || parts === null) return [`${command} is not run in parts`];
+    const wanted = Array.from({ length: Number(of[1]) }, (_, i) => i + 1).join(', ');
+    return parts[1] === wanted ? [] : [`${command} runs the parts ${parts[1]}, not ${wanted}`];
+  }
+  const SLOW = ['npm test --', 'npm run e2e:flows --'];
+
+  it('`npm run check` is its gates and all the unit tests, and the gates are all there', () => {
+    expect(scripts['check']).toBe('npm run check:gates && npm test -- --maxWorkers=2');
+    expect(scripts['check:gates']!.split(' && ')).toEqual(['sync', 'scrub', 'globals', 'purity', 'lint:literals', 'typecheck', 'check:svelte'].map((name) => `npm run ${name}`));
+  });
+
+  it.each(SLOW)('`%s` is run in every one of its parts', (command) => {
+    expect(partProblems(text, command)).toEqual([]);
+  });
+
+  it.each(SLOW)('`%s`: notices a part that is missing', (command) => {
+    const mutated = text.replace(/^( {8}part: \[[\d, ]+), \d+\]/gm, '$1]');
+    expect(mutated).not.toBe(text);
+    expect(partProblems(mutated, command)).not.toEqual([]);
   });
 });
