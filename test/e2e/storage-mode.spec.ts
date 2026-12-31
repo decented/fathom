@@ -20,7 +20,7 @@ test('a solo adult turns on mode 2 from the suggested relays after a confirmatio
   // The suggested relays are editable text, not applied unseen.
   const relays = page.getByRole('textbox', { name: 'Relays', exact: true });
   await expect(relays).toHaveValue('wss://relay.primal.net\nwss://relay.ditto.pub\nwss://relay.illuminodes.com');
-  await expect(page.getByRole('textbox', { name: 'Media servers', exact: true })).toHaveValue('https://blossom.ditto.pub\nhttps://blossom.yakihonne.com');
+  await expect(page.getByRole('textbox', { name: 'Media servers', exact: true })).toHaveValue('https://blossom.ditto.pub\nhttps://nostr.download');
   await page.getByRole('button', { name: 'Review change' }).click();
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByRole('heading', { name: 'Turn on sync?' })).toBeVisible();

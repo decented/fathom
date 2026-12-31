@@ -20,7 +20,7 @@ describe('storage form (spec 05 §1)', () => {
   // Spec 05 §1 and 17 P2, M5 task 10a: the list the app pre-fills. It only ever fills the form for a family that turns sync on; a saved family record keeps the family's own list.
   it('pins the suggested servers: three relays that take a 360 KB event, one with no NIP-77, and two media servers', () => {
     expect(SUGGESTED_RELAYS).toEqual(['wss://relay.primal.net', 'wss://relay.ditto.pub', 'wss://relay.illuminodes.com']);
-    expect(SUGGESTED_MEDIA).toEqual(['https://blossom.ditto.pub', 'https://blossom.yakihonne.com']);
+    expect(SUGGESTED_MEDIA).toEqual(['https://blossom.ditto.pub', 'https://nostr.download']);
     // Spec 05 §1 recommends at least 3 relays and 2 media servers; relay.primal.net (NIP-77 disabled) and relay.illuminodes.com (none) keep catch-up working by paging.
     expect(SUGGESTED_RELAYS.length).toBeGreaterThanOrEqual(3);
     expect(SUGGESTED_MEDIA.length).toBeGreaterThanOrEqual(2);

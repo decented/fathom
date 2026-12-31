@@ -19,7 +19,7 @@ const OWN_RELAY = process.env['FATHOM_OWN_RELAY'] ?? 'wss://localhost:47443';
 // FATHOM_PUBLIC_RELAY_LIST (comma separated) replaces the public relays, FATHOM_PUBLIC_MEDIA_LIST the media servers (to run the same flow against another set).
 const PUBLIC_RELAYS = process.env['FATHOM_PUBLIC_RELAY_LIST']?.split(',') ?? ['wss://relay.primal.net', 'wss://relay.ditto.pub'];
 const RELAYS = [OWN_RELAY, ...PUBLIC_RELAYS];
-const MEDIA = process.env['FATHOM_PUBLIC_MEDIA_LIST']?.split(',') ?? ['https://blossom.ditto.pub', 'https://blossom.yakihonne.com'];
+const MEDIA = process.env['FATHOM_PUBLIC_MEDIA_LIST']?.split(',') ?? ['https://blossom.ditto.pub', 'https://nostr.download'];
 const LOG_DIR = process.env['FATHOM_PUBLIC_LOG'] ?? 'test-results/public-relays';
 const RUN = Date.now().toString(36);
 // Entry titles carry the run id so the cleanup finds exactly this run's entries.

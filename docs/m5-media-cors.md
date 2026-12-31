@@ -2,6 +2,8 @@
 
 cdn.hzrd149.com removed 9 December 2026: uploads refused (401) on two probes, 8 and 9 December 2026; the probe output is not kept in this repository. The result below is the 2 November record and still lists it.
 
+blossom.yakihonne.com replaced by nostr.download 31 December 2026: it now refuses encrypted uploads (415, "Only image, audio and video files are accepted"). The record below still lists it. On 31 December 2026 `blossom.ditto.pub` and `nostr.download` each answered the preflight for `PUT /upload` from `https://localhost` (`Authorization`, `Content-Type`, `X-SHA-256`) with `*`, stored 1 KB of random bytes as `application/octet-stream`, gave the same bytes back, and deleted them for the uploader. The other three origins were not repeated.
+
 Run on 2 November 2026 between 22:25:19Z and 22:25:28Z from one Linux host, with `curl`. Spec 14 §10 asks self-hosters for media servers that accept the host's origin in CORS, and the shipped list should pass for the origins the apps send.
 
 **Method.** One `GET /` to each of the three servers in `src/lib/app/suggested-endpoints.json`, once for each of the four app origins, with `Origin` set to that origin: 12 requests. No other host was contacted, nothing was uploaded, no `Authorization` was sent, and the response bodies were discarded. The raw response headers for each request were kept outside the repository; the table is the result.

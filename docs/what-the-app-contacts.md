@@ -24,7 +24,7 @@ Fathom sends encrypted messages to them. A relay cannot read them; it can see th
 A family chooses its own relays and media servers in Settings, Storage; they must be `wss://` and `https://` addresses. The app pre-fills an editable list of servers run by other people (`src/lib/app/suggested-endpoints.json`):
 
 - relays: `wss://relay.primal.net`, `wss://relay.ditto.pub`, `wss://relay.illuminodes.com`
-- media servers: `https://blossom.ditto.pub`, `https://blossom.yakihonne.com`
+- media servers: `https://blossom.ditto.pub`, `https://nostr.download`
 
 What is contacted depends on the storage mode (`where.mode1` and `where.mode2` in `messages/en-GB.json`):
 
