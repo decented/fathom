@@ -38,7 +38,7 @@ describe('the banner of a restore that is finishing', () => {
     for (const detail of ['recover: child-tier-missing', 'child-tier-missing', 'recover: cut-mismatch', 'recover: stuck:fold:x', 'old-not-removed']) {
       at.waiting = [{ what: RESTORE_RECOVER_ID, reason: 'signer-refused', detail }]; const html = shown();
       expect(html, detail).toMatch(/The restore (isn't|could not be) finished\./);
-      expect(html, detail).toContain('Until the restore is done, your old device may still have access, and so may any other device you asked to remove.'); expect(buttons(html), detail).toEqual(['Try again']);
+      expect(html, detail).toContain('Until the restore is done, your old device may still have access, and so may any other device you asked to remove, and you can\'t save or change anything here.'); expect(buttons(html), detail).toEqual(['Try again']);
     }
     at.waiting = [{ what: RESTORE_RECOVER_ID, reason: 'signer-refused', detail: 'corrupt-setup' }]; expect(shown()).toContain('Your old device may still have access.');
     expect(t('restore.finishing.stopWarning')).toContain('it may go on having access');
@@ -65,6 +65,12 @@ describe('the banner of a restore that is finishing', () => {
     expect(says([{ name: 'Old laptop', device: 'd'.repeat(64) }], 0)).not.toContain('Items:'); expect(says([], 3)).not.toContain('stay removed'); expect(says([], 3)).not.toContain('More devices');
     at.waiting = [{ what: RESTORE_RECOVER_ID, reason: 'signer-refused', detail: `${WAIT_PREFIX}${JSON.stringify({ kind: 'stay', names: [], stay: [], hidden: 0, more: ['d'.repeat(64), 'e'.repeat(64)], others: false })}` }];
     expect(shown()).toContain('More devices were added for you'); expect(shown()).toContain('How many: 2'); expect(buttons(shown())).toEqual(['Go on']);
+  });
+  // Every form is locked and core refuses the save, so nothing is kept to be sent later: "held" would say it was.
+  it('says that nothing can be saved, never that new writing is held', () => {
+    at.waiting = []; expect(shown()).toContain('You can\'t save or change anything here until it is done.');
+    const all = Object.entries(JSON.parse(readFileSync('messages/en-GB.json', 'utf8')) as Record<string, unknown>).filter(([id]) => id.startsWith('restore.finishing.'));
+    expect(all.filter(([, words]) => /\bheld\b/.test(String(words))).map(([id]) => id)).toEqual([]);
   });
   it('is gone once the restore is done', () => { at.finishing = false; expect(shown()).not.toContain('banner'); });
   it('is a part of the frame that loads on demand, so its words are not in the first page', () => {
