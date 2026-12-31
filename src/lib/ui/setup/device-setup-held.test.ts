@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { helloFailureMessage, helloThrew, heldReasonOf, pendingHeldMessage, pendingHold, setupHeldMessage, targetHeldMessage } from './device-setup-held';
+import { helloFailureMessage, helloThrew, heldReasonOf, latchedMessage, pendingHeldMessage, pendingHold, setupHeldMessage, targetHeldMessage } from './device-setup-held';
 
 const away = Object.assign(new Error('away'), { name: 'KeychainUnavailable' }), wrapped = Object.assign(new Error('held'), { cause: away });
 
@@ -41,6 +41,9 @@ describe('the message for a reason', () => {
     expect(heldReasonOf(new Error('other'), null)).toBeNull(); expect(heldReasonOf(Object.assign(new Error('held'), { cause: new Error('other') }), null)).toBeNull();
     const loop: { cause?: unknown } = new Error('loop'); loop.cause = loop; expect(heldReasonOf(loop, null)).toBeNull();
   });
+  it('says a family is too large the same on either screen, since Continue cannot help', () => {
+    expect(setupHeldMessage('scope-too-large')).toBe('setup.device.heldTooLarge'); expect(setupHeldMessage('scope-too-large', 'continue')).toBe('setup.device.heldTooLarge');
+  });
   it('is nothing for a reason it does not know, including an inherited name', () => {
     for (const reason of ['expired', 'cancelled', 'invalid-qr', 'toString', 'constructor', undefined, 4, null]) expect(setupHeldMessage(reason)).toBeNull();
   });
@@ -52,6 +55,16 @@ describe('what the new-device screen says when it holds', () => {
     for (const error of [away, wrapped]) expect(targetHeldMessage({ ...held, failed: true, error })).toBe('setup.device.heldKeychain');
     expect(targetHeldMessage({ ...held, failed: true, error: new Error('x') })).toBeNull();
     expect(targetHeldMessage({ ...held, failed: true, error: 'busy', pending: { held: 'busy' } })).toBeNull();
+  });
+  it('a step that met one of this device\'s bounds, whichever class of error it was wrapped in: too large, not the general pause', () => {
+    const large = Object.assign(new Error('scope-too-large'), { reason: 'scope-too-large' }), step = Object.assign(new Error('held'), { cause: large });
+    for (const error of [large, step, Object.assign(new Error('input'), { cause: step }), new AggregateError([new Error('cleanup'), step])]) {
+      expect(targetHeldMessage({ ...held, failed: true, error })).toBe('setup.device.heldTooLarge');
+      expect(targetHeldMessage({ ...held, failed: true, phase: 'closing', error })).toBeNull();
+      expect(pendingHold({ failed: true, phase: 'held', error, initialError: null, initialPending: null })).toEqual({ keychainAway: false, reason: 'scope-too-large' });
+      expect(latchedMessage(error, 'target')).toBe('setup.device.heldTooLarge'); expect(latchedMessage(error)).toBe('setup.device.heldReload');
+    }
+    expect(targetHeldMessage({ ...held, failed: true, error: new AggregateError([away, step]) })).toBe('setup.device.heldKeychain');
   });
   it('not once the person is leaving', () => {
     for (const phase of ['closing', 'closed']) expect(targetHeldMessage({ ...held, failed: true, phase, error: wrapped })).toBeNull();

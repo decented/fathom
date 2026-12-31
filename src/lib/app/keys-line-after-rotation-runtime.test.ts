@@ -19,7 +19,7 @@
  */
 import { afterEach, expect, it } from 'vitest';
 import { setImmediate } from 'node:timers/promises';
-import { scenario } from '../../../test/fixtures/scenario';
+import { listDevices, scenario } from '../../../test/fixtures/scenario';
 import { sealedMeta } from '../../../test/sealed-meta';
 import { fakeClock } from '../../../test/fake-signer';
 import { channelHub, fakeEnv, sessionKeys } from '../../../test/fakes/runtime-fakes';
@@ -70,10 +70,10 @@ async function world(answer: Answer) {
   // Mum's vault config in the item production writes and `rotationConfig` edits (item = vault id), listing e1 of her `family` tier.
   s.fact('mumPhone', 'mum', 'private', { type: 'vault.config', item: mum.vaultId, op: 'create', set: { vault: mum.vaultId, roots: {},
     tiers: { [mum.tiers.family!]: { name: 'family', members: [mum.owner], epochs: [{ id: epochId(1, mum.root), root_fp: rootFingerprint(mum.root) }] } } } });
-  // Dad's phone binds his tablet (batched), so Mum's phone delivers to both of Dad's devices.
+  // Dad's phone binds his tablet (batched) and the record lists it, so Mum's phone delivers to both of Dad's devices.
   const tablet = newDeviceKey(insecureSeededRng('read22-dad-tablet'));
   s.fact('dadPhone', 'dad', 'family', { type: 'device', item: deviceItemId(tablet.pubkey), op: 'create', set: { device: tablet.pubkey, label: 'Device', platform: 'web' } });
-  s.batch('dadPhone');
+  s.batch('dadPhone'); listDevices(s, 'dad', tablet);
   const records: VerifiedEvent[] = [...s.fx.recordEvents, s.fx.signAs('mum', { kind: 4464, created_at: NOW, tags: [],
     content: JSON.stringify({ ...JSON.parse(s.fx.recordEvents.at(-1)!.content), version: s.fx.recordEvents.length + 1, storage: { mode: 2, relays: [RELAY_A, RELAY_B], media: [] } }) })];
 
@@ -269,11 +269,13 @@ it('P1, question 7: relay B refuses every gift wrap (the earlier delivery and th
   };
   // Rule R1 (keys line, part 2): the earlier delivery is covered by the fresh one (staged, though refused by relay B), so the lane answers `superseded` and the
   // accidental keys line goes (it was `[null, 'cannot-send']`, last `'cannot-send'`, before R1). Relay B's refused count and its note are still shown.
+  // Two of the ten are the listed tablet's from before its removal: its copy of the newest record and its keys. Two are the record's earlier versions for Dad's phone,
+  // which is sent every one it was in the family for (05 §5); the tablet's, made ready too, are never offered once it is removed.
   expect(pinned).toEqual({
     oldDeliveryLane: ['superseded'],
     keysLineAfterRotation: [null],
     keysLineLast: null,
-    relayB: [{ refused: 7, notes: ['blocked: no gift wraps here'] }],
+    relayB: [{ refused: 10, notes: ['blocked: no gift wraps here'] }],
     allTargetsRefused: 0,
   });
 }, 120_000);

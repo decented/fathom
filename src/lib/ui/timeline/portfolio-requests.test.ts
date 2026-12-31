@@ -57,6 +57,18 @@ describe('portfolio requests (spec 10 §3)', () => {
     expect(accepted(three!.content, mum)).toBe(true);
   });
 
+  it('what the form left as it opened is not put back over a change made elsewhere', () => {
+    const { s, mum } = world();
+    s.fact('mumPhone', 'mum', 'private', newPortfolioRequest(snapshotOf(s), mum, itemId(7), { ...base, items: [A] }).content as never);
+    const opened = valuesOf(portfolioDetail(snapshotOf(s), mum, itemId(7), mum)!);
+    // Meanwhile, on another device: an item added, a new title, dates and comments, a photo switch.
+    s.fact('mumPhone', 'mum', 'private', { type: 'portfolio', item: itemId(7), op: 'edit', set: { title: 'Theirs', date_from: '2026-08-01', date_to: '2026-12-01', items: [A, B], notes: { overall: 'theirs' }, include_media: { [B]: true } } });
+    const snap = snapshotOf(s);
+    expect(editPortfolioRequests(snap, mum, itemId(7), opened, mum, opened)).toEqual([]);
+    expect(editPortfolioRequests(snap, mum, itemId(7), { ...opened, title: 'Mine' }, mum, opened)[0]!.content.set).toEqual({ title: 'Mine' });
+    expect(editPortfolioRequests(snap, mum, itemId(7), { ...opened, items: [A, C] }, mum, opened)[0]!.content.set).toEqual({ items: [A, C] });
+  });
+
   it('an edit of a portfolio that is not there, and a delete of one, behave', () => {
     const { s, mum } = world();
     expect(editPortfolioRequests(snapshotOf(s), mum, itemId(7), base, mum)).toEqual([]);

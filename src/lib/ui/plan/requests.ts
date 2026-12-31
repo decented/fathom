@@ -1,6 +1,9 @@
-import { type FactType, itemKey, newId, type Rng, type SaveRequest, type Snapshot, type TierName } from '../../core';
+import { type FactType, itemKey, type Rng, type SaveRequest, type Snapshot, type TierName } from '../../core';
+import { shownFacts } from '../../core/model/dropped';
+import { keptRequests } from '../../core/model/kept';
+import type { LedgerFact } from '../../core/model/ledger';
 import { type Deadline, projectMoments, STATUS_AT_MAX } from '../../views';
-import { entryTier, projectTier, PURGE_IDS_MAX } from '../log/requests';
+import { entryTier, projectTier, purgeRequests } from '../log/requests';
 
 // What the Plan screens save (spec 08 §2-§4, 06 §4). Pure: these build the `SaveRequest`s, the screens hand them to `Fathom.save` / `saveMany`.
 // An item's tier is that of its latest accepted create (05 §7); a change of tier is a re-issue `create` plus a `purge` of the old events (08 §4).
@@ -86,22 +89,9 @@ export function newProjectRequest(snap: Snapshot, owner: string, id: string, v: 
   return { vaultOwner: owner, tierName: projectTierFor(snap, owner, share), content: { type: 'project', item: id, op: 'create', set } };
 }
 
-/** The old events of an item, as purge requests of at most `PURGE_IDS_MAX` ids each (spec 06 §4 purge row), in the new tier. */
-function purgeRequests(snap: Snapshot, owner: string, id: string, type: FactType, tier: TierName, rng: Rng): SaveRequest[] {
-  const old = [...(stateOf(snap, owner, id, type)?.factIds ?? [])];
-  const out: SaveRequest[] = [];
-  for (let i = 0; i < old.length; i += PURGE_IDS_MAX)
-    out.push({ vaultOwner: owner, tierName: tier, content: { type: 'purge', item: newId(rng), op: 'create', set: { item: id, ids: old.slice(i, i + PURGE_IDS_MAX) } } });
-  return out;
-}
-
-/** `started_at` and `status_at` for a re-issued project `create`: the project's moments as its standing facts give them (none for a project that is not known). */
-function projectTimes(snap: Snapshot, factIds: readonly string[]): Record<string, unknown> {
-  const facts = factIds.flatMap((id) => {
-    const f = snap.ledger.facts.get(id);
-    return f && !snap.model.deleted.has(id) ? [f] : [];
-  });
-  const moments = projectMoments(facts);
+/** `started_at` and `status_at` for a re-issued project `create`: the project's moments as the facts it shows give them (06 §3), so that no time of a change left out of it goes along (none for a project that is not known). */
+function projectTimes(snap: Snapshot, owner: string, id: string): Record<string, unknown> {
+  const moments = projectMoments(shownFacts(snap, owner, id, 'project'));
   const start = moments.find((m) => m.event === 'started');
   if (!start) return {};
   // The newest `STATUS_AT_MAX` only: a project toggled many times must still be shareable, and the timeline reads no more than that.
@@ -112,22 +102,23 @@ function projectTimes(snap: Snapshot, factIds: readonly string[]): Record<string
 /**
  * Moves an item to `tier` (spec 08 §4, 07 §6): a fresh `create` with its current fields (`changes` laid over them, `undefined` removing a
  * key), then a `purge` of its old events. A project's re-issue carries its start and status times (`started_at`, `status_at`). A to-do's done state lives in its `tick` fact, which the purge removes, so a done to-do gets a fresh
- * `tick` (same cites, `at` = the original's time) after the create (spec 08 §4).
+ * `tick` (same cites, `at` = the original's time) after the create (spec 08 §4). A move out of the family tier first keeps, in private, what only a share that lost to another device's held (05 §7).
+ * `ending` is what it ends beside what the item shows, when it isn't what a move out of the present tier ends (stop-sharing.ts).
  */
-function moveRequests(snap: Snapshot, owner: string, id: string, type: FactType, tier: TierName, changes: Record<string, unknown>, rng: Rng): SaveRequest[] {
+export function moveRequests(snap: Snapshot, owner: string, id: string, type: FactType, tier: TierName, changes: Record<string, unknown>, rng: Rng, ending?: readonly LedgerFact[]): SaveRequest[] {
   const fields = currentFields(snap, owner, id, type);
   const state = stateOf(snap, owner, id, type);
   if (fields === null || state === null) return [];
   // A project's start and status times live in its create and edit facts, which the purge removes: the re-issue carries them, as a
   // moved tick carries `at`, so the timeline keeps the original dates (spec 06 §4 project row, 08 §4, 10 §1).
-  const times = type === 'project' ? projectTimes(snap, state.factIds) : {};
+  const times = type === 'project' ? projectTimes(snap, owner, id) : {};
   const full: Record<string, unknown> = { ...fields, ...times };
   if (type === 'project' && !('status_at' in times)) delete full.status_at;
   for (const [k, v] of Object.entries(changes)) {
     if (v === undefined || v === null) delete full[k];
     else full[k] = v;
   }
-  const reqs: SaveRequest[] = [{ vaultOwner: owner, tierName: tier, content: { type, item: id, op: 'create', set: full } }];
+  const reqs: SaveRequest[] = [...keptRequests(snap, owner, id, type, ending), { vaultOwner: owner, tierName: tier, content: { type, item: id, op: 'create', set: full } }];
   if (type === 'todo' && state.done) {
     // The fresh tick is signed now and carries the original's time in `at`, so the done window and the timeline date don't move; never a backdated `created_at` (spec 06 §4, 08 §4).
     const original = [...state.factIds].reverse().map((f) => snap.ledger.facts.get(f)).find((f) => f?.content.op === 'tick');
@@ -137,7 +128,7 @@ function moveRequests(snap: Snapshot, owner: string, id: string, type: FactType,
       content: { type, item: id, op: 'tick', ...(state.doneCites.length > 0 ? { cites: [...state.doneCites] } : {}), ...(original ? { at: original.content.at ?? original.createdAt } : {}) },
     });
   }
-  return [...reqs, ...purgeRequests(snap, owner, id, type, tier, rng)];
+  return [...reqs, ...purgeRequests(snap, owner, id, type, tier, rng, ending)];
 }
 
 /** The live items of `owner` of a type (a tombstoned one is gone), as ids with their folded fields. */
@@ -154,7 +145,8 @@ const idList = (x: unknown): string[] => (Array.isArray(x) ? x.filter((v): v is 
 
 /**
  * Shares or unshares a project (spec 08 §4): the project, all its to-dos (done ones too) and all the entries linked to it each move to the
- * new tier by re-issue and purge, in one write. An entry still linked to another shared project stays under `family`. `changes` are the
+ * new tier by re-issue and purge, in one write. An entry still linked to another shared project stays where it is: under `family`, or private
+ * when the person kept it so, because taking a project back never gives anybody anything. `changes` are the
  * project's own edited fields, laid over its current ones in the same re-issue.
  */
 function shareRequests(snap: Snapshot, owner: string, id: string, share: boolean, changes: Record<string, unknown>, rng: Rng): SaveRequest[] {
@@ -168,7 +160,7 @@ function shareRequests(snap: Snapshot, owner: string, id: string, share: boolean
     if (!links.includes(id)) continue;
     const sharedLinked = share || links.some((pid) => pid !== id && projectShared(snap, owner, pid));
     const target = entryTier(snap, owner, sharedLinked);
-    if (tierOf(snap, owner, entry.id, 'entry') !== target) reqs.push(...moveRequests(snap, owner, entry.id, 'entry', target, {}, rng));
+    if (tierOf(snap, owner, entry.id, 'entry') !== target && (share || target === 'private')) reqs.push(...moveRequests(snap, owner, entry.id, 'entry', target, {}, rng));
   }
   return reqs;
 }
@@ -222,10 +214,10 @@ export function newTodoRequest(snap: Snapshot, owner: string, id: string, v: Tod
 
 /**
  * Edits a to-do. Only the changed keys go in `set`, `null` clears the notes and the project link. Linking it to, or away from, a shared
- * project changes its tier, which is a move (08 §4). No requests when nothing changed. With `base` (the values the form opened with, R9-01) a
+ * project changes its tier, which is a move (08 §4). A private one in a project that is shared stays private through every other edit, and through the linking too with `keepPrivate`. No requests when nothing changed. With `base` (the values the form opened with, R9-01) a
  * field counts as changed only when it differs from `base` as well as from the to-do now.
  */
-export function editTodoRequests(args: { snap: Snapshot; owner: string; id: string; values: TodoValues; base?: TodoValues; rng: Rng }): SaveRequest[] {
+export function editTodoRequests(args: { snap: Snapshot; owner: string; id: string; values: TodoValues; base?: TodoValues; keepPrivate?: boolean; rng: Rng }): SaveRequest[] {
   const { snap, owner, id, values, rng, base } = args;
   const raw = currentFields(snap, owner, id, 'todo');
   const was = tierOf(snap, owner, id, 'todo');
@@ -240,7 +232,8 @@ export function editTodoRequests(args: { snap: Snapshot; owner: string; id: stri
   if (projectChanged) changes.project_id = values.projectId === '' ? null : values.projectId;
   if (!sameDeadline(raw.deadline, values.deadline) && (base === undefined || !sameDeadline(deadlineJson(base.deadline), values.deadline))) changes.deadline = deadlineJson(values.deadline);
   if (Object.keys(changes).length === 0) return [];
-  const next = todoTier(snap, owner, projectChanged ? values.projectId : wasProject);
+  const follows = todoTier(snap, owner, projectChanged ? values.projectId : wasProject);
+  const next = was === 'private' && follows === 'family' && (!projectChanged || args.keepPrivate) ? was : follows;
   if (next !== was) return moveRequests(snap, owner, id, 'todo', next, changes, rng);
   return [{ vaultOwner: owner, tierName: was, content: { type: 'todo', item: id, op: 'edit', set: changes } }];
 }

@@ -118,8 +118,13 @@ it('does not advertise other private IDs even when the actual guardian keyring h
 it('keeps actual child local readership despite an accidentally held guardian root',async()=>{
   const h=await fixture('sam'),session=await opened(h.operation.reconcile()),step=session.exchange(emptyReply());expect(step.kind).toBe('finished');if(step.kind==='finished'){expect(step.haveIds).toContain(h.childOwn.id);expect(step.haveIds).not.toContain(h.ownPrivate.id);expect(step.haveIds).not.toContain(h.foreignPrivate.id);}await session.settled;
 });
-it('preserves eligible unsupported-time refusal before producing any initial bytes',async()=>{
-  const h=await controlled(),read=h.deps.factMetadataPage;h.deps.factMetadataPage=async(...args)=>{const page=await read(...args);return{...page,rows:page.rows.map(row=>({...row,createdAt:Number.MAX_SAFE_INTEGER+1}))};};const result=await h.operation.reconcile();expect(result).toEqual({kind:'refused',reason:'unsupported-time'});expect(result).not.toHaveProperty('operation');expect(result).not.toHaveProperty('initial');h.owner.close();
+it.each([-1,Number.MAX_SAFE_INTEGER+1])('compares without a held fact timed %d: it is never named, and a relay that holds it is not asked for it on every pass',async time=>{
+  const h=await controlled(),read=h.deps.factMetadataPage,odd=h.ownPrivate.id;h.deps.factMetadataPage=async(...args)=>{const page=await read(...args);return{...page,rows:page.rows.map(row=>row.id===odd?{...row,createdAt:time}:row)};};
+  for(let pass=0;pass<2;pass++){
+    const session=await opened(h.operation.reconcile()),wanted='e4'.repeat(32),frame=encodeFrame([{bound:{time:U64_MAX,prefix:new Uint8Array()},mode:2,ids:[fromHex(odd,32),fromHex(wanted,32)]}],32768),step=session.exchange(frame);
+    expect(step.kind).toBe('finished');if(step.kind==='finished'){expect(step.haveIds.length).toBeGreaterThan(0);expect(step.haveIds).not.toContain(odd);expect(step.needIds).toEqual([wanted]);expect(step.progress.need).toBe(1);}await session.settled;
+  }
+  h.owner.close();
 });
 it('reads no later option after an actual authority-cancelling option getter',async()=>{
   const h=await controlled(),read=vi.spyOn(h.deps,'factMetadataPage');let later=0;const result=await h.operation.reconcile({get maxItems(){h.operation.cancel();return 4096;},get frameBytes(){later++;return 32768;}});expect(result).toEqual({kind:'refused',reason:'cancelled'});expect(later).toBe(0);expect(read).not.toHaveBeenCalled();h.owner.close();

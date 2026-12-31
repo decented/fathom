@@ -1,5 +1,6 @@
 <script lang="ts">
   import WritingReaders from './WritingReaders.svelte';
+  import KeptPrivate from '../share/KeptPrivate.svelte';
   import { personNames } from '../person-names';
   import PersonCounter from '../PersonCounter.svelte';
   import { goto } from '$app/navigation';
@@ -15,6 +16,8 @@
   import MediaGallery from './MediaGallery.svelte';
   import { shell } from '../shell/shell.svelte';
   import { t } from '../t';
+  import { deletionNote } from '../wording/wording';
+  import WordingLine from '../wording/WordingLine.svelte';
 
   // One entry (spec 07 §4-§6, §8): its words, media and project links, with Edit for the owner and Delete where the authority rules
   // allow it (an adult's own entries; a child's, a guardian's). Deleting asks first. Media are decrypted only when shown.
@@ -97,6 +100,7 @@
     {#if live.value && owner === viewer}
       <WritingReaders snap={live.value} {owner} child={shell.snap.profile?.role === 'child'}
         savedId={id} kept />
+      {#if shell.snap.profile?.role !== 'child'}<KeptPrivate item={id} type="entry" />{/if}
       {#if shell.snap.profile?.role === 'child' && !detail.can.delete}
         <p>{t('entry.askRemove', { guardians: personNames(live.value.ledger.record.guardians) })}</p>
       {/if}
@@ -108,10 +112,11 @@
       {#if detail.can.delete && !readOnly}<button type="button" onclick={() => (confirming = true)}>{t('entry.delete')}</button>{/if}
       <button type="button" onclick={() => window.print()}>{t('common.print')}</button>
     </div>
+    <WordingLine {owner} item={id} type="entry" />
   </article>
 
   {#if confirming}
-    <ConfirmDialog message={t('entry.deleteConfirm')} note={deleteCopiesNote(session, shell.snap.profile?.role === 'adult')} confirmLabel={t('common.delete')} busy={deleting} onconfirm={() => void remove()} oncancel={() => (confirming = false)} />
+    <ConfirmDialog message={t('entry.deleteConfirm')} note={deletionNote(deleteCopiesNote(session, shell.snap.profile?.role === 'adult'), live.value, owner, id, 'entry', viewer)} confirmLabel={t('common.delete')} busy={deleting} onconfirm={() => void remove()} oncancel={() => (confirming = false)} />
   {/if}
 {:else if live.value}
   <p role="status">{t('errors.notFound')}</p>

@@ -1,3 +1,4 @@
+import { scenario } from '../../../../test/fixtures/scenario';
 import { afterEach, expect, test } from 'vitest';
 import { prepareWrapOriginFixture } from '../../../../test/fixtures/wrap-origin';
 import type { SessionOutbox } from './outbox-session';
@@ -21,8 +22,8 @@ const fixtures: Awaited<ReturnType<typeof prepareWrapOriginFixture>>[] = [];
 afterEach(async () => { for (const h of fixtures.splice(0)) await h.close(); });
 const CONFIG_ITEM = '81'.repeat(16);
 
-async function fixture() {
-  const h = await prepareWrapOriginFixture({ count: 1 }); fixtures.push(h);
+async function fixture(options: { dadDevices?: ReturnType<typeof newDeviceKey>[] } = {}) {
+  const h = await prepareWrapOriginFixture({ count: 1, ...options }); fixtures.push(h);
   const port = h.core.outbox() as SessionOutbox, v = h.s.fx.vaults.mum;
   const endpoint = (await port.read()).configuration.relays[0]!.id;
   const at = (wrapId: string) => ({ expectedRecord: h.head, wrapId, endpoint });
@@ -128,17 +129,17 @@ test('R1: an inventory that yields a different digest on each build stays `inval
 
 test('R1: an earlier delivery whose chunkIndex is beyond the current chunk count is judged by the same rules and does not throw', async () => {
   const f = await fixture(), { h, v } = f, e = (n: number) => epochId(n, v.root);
-  // 65 epochs: two chunks, [e1, e2..e64] and [e1, e65].
+  // 65 epochs: two chunks, filled from the highest, and the other one filled up: [e1, e2..e64] and [e1, e3..e65].
   await f.index(Array.from({ length: 65 }, (_, i) => e(i + 1)));
   expect(await f.stage()).toMatchObject({ kind: 'committed' });
   const two = (await f.staged()).filter(value => value.wrapId !== h.epochRow.id);
   const second = two.find(value => value.tuple.chunkIndex === 1)!, first = two.find(value => value.tuple.chunkIndex === 0)!;
-  expect(second.tuple.epochs).toEqual([e(1), e(65)]);
+  const rest = [e(1), ...Array.from({ length: 63 }, (_, i) => e(i + 3))]; expect([first.tuple.epochs, second.tuple.epochs]).toEqual([Array.from({ length: 64 }, (_, i) => e(i + 1)), rest]);
   // e2 goes: 64 epochs, one chunk [e1, e3..e65]. Before its delivery is staged, the second chunk's delivery keeps today's answer.
-  await f.index([e(1), ...Array.from({ length: 63 }, (_, i) => e(i + 3))]);
+  await f.index(rest);
   expect(await f.answer(second.wrapId)).toEqual({ inspected: 'invalid-local-state', prepared: 'invalid-local-state' });
   expect(await f.stage()).toMatchObject({ kind: 'committed' });
-  // Covered: e1 and e65 are in the current chunk, whose delivery to the same recipient is staged.
+  // Covered: all of its epochs are in the current chunk, whose delivery to the same recipient is staged.
   expect(await f.answer(second.wrapId)).toEqual({ inspected: 'superseded', prepared: 'superseded' });
   // The first chunk's delivery names e2, which is gone: a shrink.
   expect(await f.answer(first.wrapId)).toEqual({ inspected: 'invalid-local-state', prepared: 'invalid-local-state' });
@@ -161,11 +162,13 @@ test('R2\': the record\'s own root missing (no successor named) keeps `invalid-l
 });
 
 test('R1, condition 5: two current chunks and two recipients, staged one delivery at a time: the earlier delivery stays `invalid-local-state` until EVERY current chunk to ITS recipient is staged; the other recipient\'s deliveries never count', async () => {
-  const f = await fixture(), { h, v } = f, s = h.s, e = (n: number) => epochId(n, v.root), phone = s.fx.devices.dadPhone.pubkey;
+  const before = scenario().fx.devices.dadPhone.pubkey;
   // A second device of Dad's whose key sorts before his phone's: staging fills what is missing recipient by recipient, chunk by chunk, so all of its deliveries
   // are staged before any to the phone.
-  let other: ReturnType<typeof newDeviceKey> | undefined;
-  for (let n = 0; !other; n++) { const key = newDeviceKey(insecureSeededRng(`covered-two-recipients-${n}`)); if (key.pubkey < phone) other = key; }
+  let found: ReturnType<typeof newDeviceKey> | undefined;
+  for (let n = 0; !found; n++) { const key = newDeviceKey(insecureSeededRng(`covered-two-recipients-${n}`)); if (key.pubkey < before) found = key; }
+  const other = found!;
+  const f = await fixture({ dadDevices: [other] }), { h, v } = f, s = h.s, e = (n: number) => epochId(n, v.root), phone = s.fx.devices.dadPhone.pubkey;
   const bound = s.fact('dadPhone', 'dad', 'family', { type: 'device', item: deviceItemId(other.pubkey), op: 'create', set: { device: other.pubkey, label: 'Device', platform: 'web' } });
   const boundBatch = s.batch('dadPhone');
   expect((await h.core.receive([bound, boundBatch])).dropped).toEqual([]);

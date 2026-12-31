@@ -43,9 +43,10 @@ export function createReminderScheduler(ports: ReminderSchedulerPorts): Reminder
   let context: ReminderContext | null = null;
   let preferences: ReminderPreferences | null = null;
   let timers: (() => void)[] = [];
-  let shown: (() => void)[] = [];
+  const shown = new Set<() => void>();
   let writes = Promise.resolve();
-  const clear = (): void => { for (const cancel of timers.splice(0)) cancel(); for (const close of shown.splice(0)) close(); };
+  const cancelTimers = (): void => { for (const cancel of timers.splice(0)) cancel(); };
+  const closeShown = (): void => { for (const close of shown) close(); shown.clear(); };
   const active = (expected: number): boolean => expected === generation && context !== null && preferences?.enabled === true && context.active() && ports.notifications.permission() === 'granted';
   const plan = (): ReminderPlan => {
     if (!context || !preferences || !context.active()) return { items: [], issues: [] };
@@ -68,22 +69,30 @@ export function createReminderScheduler(ports: ReminderSchedulerPorts): Reminder
       if (!(await claimReminder(ports.settings, own.profileId, item, own.clock().nowSec, eligible)) || !eligible()) return;
       item = plan().items.find((i) => i.id === id);
       if (!item) return;
-      const displayed = generation;
       const text = ports.text(item);
-      shown.push(ports.notifications.show({ id, ...text, onclick: () => { if (active(displayed)) ports.navigate(item!.href); } }));
+      const close = ports.notifications.show({ id, ...text, onclick: () => {
+        shown.delete(close);
+        // A routine re-plan leaves it up, so the click is judged by the session, not by the plan it was shown under.
+        if (started === session && active(generation)) ports.navigate(item!.href);
+      } });
+      shown.add(close);
     });
     writes = run.catch((error) => { try { ports.onError?.(error); } catch { /* Reporting must not reopen a delivery lane or repeat a claim. */ } });
   };
   return {
     update(next, prefs) {
-      if (next !== context) session++;
-      generation++; clear(); context = next; preferences = { ...prefs };
-      if (!active(generation)) { session++; return { items: [], issues: [] }; }
+      const changed = next !== context;
+      if (changed) session++;
+      generation++; cancelTimers(); context = next; preferences = { ...prefs };
+      const on = active(generation);
+      // A shown reminder stays through a routine refresh; it goes with the context, the consent or the permission it was shown under.
+      if (changed || !on) closeShown();
+      if (!on) { session++; return { items: [], issues: [] }; }
       const result = plan(); const expected = generation;
       for (const item of result.items) timers.push(ports.timers.schedule(Math.max(0, (item.at - next.clock().nowSec) * 1000), () => fire(item.id, expected)));
       return result;
     },
-    stop() { session++; generation++; clear(); context = null; preferences = null; },
+    stop() { session++; generation++; cancelTimers(); closeShown(); context = null; preferences = null; },
     settled: () => writes,
   };
 }

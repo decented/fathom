@@ -43,7 +43,7 @@ const blobRow = (sha256: string): BlobRow => ({ sha256, bytes: new Uint8Array([1
 const outboxRow = (type: 'event' | 'blob', ref: string): OutboxRow => ({ id: `${type}:${ref}`, type, ref, relays: { 'wss://r': { state: 'pending', attempts: 0, nextAt: null } }, createdAt: 0 });
 
 function snapshotOf(s: Scenario, events: readonly VerifiedEvent[]): Promise<Snapshot | null> {
-  return rebuild({
+  return rebuild({ removals: [],
     events,
     seedRecords: s.fx.recordEvents,
     anchor: s.fx.people.mum.pubkey,
@@ -536,7 +536,7 @@ describe('erasing waits until the cause settles (spec 05 §7: confirmed, creator
     const sibling = [0, 1, 2].map((i) => s.fact('tabletAda', 'ada', 'own', { type: 'entry', item: (0x30 + i).toString(16).repeat(16), op: 'create', set: { date: '2026-01-01', mode: 'write', text: `ada ${i}` } }));
     // Sam's device holds no key for Ada's own tier (spec 16 §3).
     const adaOwn = Object.values(s.fx.vaults).find((v) => v.owner === ada.pubkey)!.tiers.own!;
-    const snapshot = (await rebuild({
+    const snapshot = (await rebuild({ removals: [],
       events: s.events,
       seedRecords: s.fx.recordEvents,
       anchor: s.fx.people.mum.pubkey,

@@ -1,32 +1,38 @@
 <script lang="ts">
   import PersonCounter from '../PersonCounter.svelte';
   import { untrack } from 'svelte';
-  import * as nip19 from 'nostr-tools/nip19';
   import { PALETTE } from '../../core';
   import type { AddChildInput } from '../../app/family';
+  import { focusWhen } from '../setup/focus';
   import { shell } from '../shell/shell.svelte';
   import type { MessageId } from '../t';
   import { t } from '../t';
-  import { COLOUR_NAMES } from './colours';
+  import { COLOUR_NAMES, firstUnusedColour } from './colours';
+  import { keepChildDraft, takeChildDraft } from './child-draft';
   import { beginProblem, dueHeld, HELD_ADD_CHILD, whileHeld } from './flow-errors';
   import { familyHost } from './family-host.svelte';
+  import { NAME_MAX, signetIdOf } from './guardian-errors';
   import GuardianLockFirst from './GuardianLockFirst.svelte';
 
   // Add a child (spec 01 §5, 15 §2): a name, a birth month and a colour; whether the child also gets a profile on this device now; and, under Advanced, the
   // case where the guardian's keys are on a Heartwood without the phone-served route (spec 02 §3), where the guardian link is skipped and the child's Signet
   // ID is entered. Starting asks the person to confirm in a dialog (spec 01 §2); adding a profile asks for the guardian's own lock first (spec 15 §3).
-  const NAME_MAX = 40;
   const BIRTH = /^\d{4}-(0[1-9]|1[0-2])$/;
 
-  let name = $state('');
-  let birth = $state('');
-  let colour = $state<string>(PALETTE[0]!);
-  let withProfile = $state(true);
-  let skipLink = $state(false);
-  let persona = $state('');
+  // Cancelling the question the flow asks brings the form back as it was, so a wrong month can be put right without typing it all again.
+  const kept = untrack(() => (shell.snap.session === null ? null : takeChildDraft(shell.snap.session, shell.snap.people)));
+  let name = $state(kept?.name ?? '');
+  let birth = $state(kept?.birth ?? '');
+  // Until the person chooses, a colour nobody has yet, so two people's things don't look alike.
+  let chosen = $state<string | null>(kept?.colour ?? null);
+  const colour = $derived(chosen ?? firstUnusedColour(shell.snap.people ?? []));
+  let withProfile = $state(kept === null || kept.profile !== undefined);
+  let skipLink = $state(kept?.links === 'skip');
+  let persona = $state(kept?.persona ?? '');
   let errors = $state<{ name: boolean; birth: boolean; persona: boolean }>({ name: false, birth: false, persona: false });
   let problem = $state<MessageId | null>(null);
   let needLock = $state(false);
+  let lockCancelled = $state(false);
   let busy = $state(false);
   // A press made while the restore is still finishing is kept, and goes ahead as a fresh press when the restore is done (as the alert says). Changing the form drops it.
   let held = $state<AddChildInput | null>(null);
@@ -36,20 +42,8 @@
 
   const thisMonth = new Date().toISOString().slice(0, 7);
 
-  /** A Signet ID is an `npub1…` or 64 hex characters. */
-  function personaHex(text: string): string | null {
-    const s = text.trim();
-    if (/^[0-9a-f]{64}$/.test(s)) return s;
-    try {
-      const d = nip19.decode(s);
-      return d.type === 'npub' ? d.data : null;
-    } catch {
-      return null;
-    }
-  }
-
   function input(): AddChildInput | null {
-    const hex = skipLink ? personaHex(persona) : null;
+    const hex = skipLink ? signetIdOf(persona) : null;
     errors = { name: name.trim().length < 1 || name.trim().length > NAME_MAX, birth: !BIRTH.test(birth) || birth > thisMonth, persona: skipLink && hex === null };
     if (errors.name || errors.birth || errors.persona) {
       queueMicrotask(() => summary?.focus());
@@ -71,12 +65,16 @@
     problem = null;
     held = null;
     try {
+      const session = shell.snap.session;
+      if (session !== null) keepChildDraft(session, v);
       const r = await familyHost.startAddChild(v);
+      if (!r.ok && session !== null) takeChildDraft(session, []); // it did not start, so this form is still here with what was typed
       if (r.ok) {
         needLock = false;
         name = birth = persona = '';
+        chosen = null;
         skipLink = false;
-      } else if (r.reason === 'needs-guardian-lock') needLock = true;
+      } else if (r.reason === 'needs-guardian-lock') { lockCancelled = false; needLock = true; }
       else if (r.reason === 'finishing-restore') { problem = HELD_ADD_CHILD; held = v; }
       else problem = r.reason === 'unavailable' ? 'family.begin.generic' : beginProblem(r.reason);
     } catch { problem = 'family.begin.generic'; }
@@ -105,7 +103,7 @@
 {#if needLock}
   <GuardianLockFirst
     name={name.trim()}
-    oncancel={() => (needLock = false)}
+    oncancel={() => { lockCancelled = true; needLock = false; }}
     onset={async () => {
       const v = untrack(input);
       needLock = false;
@@ -138,7 +136,7 @@
       <div class="swatches">
         {#each PALETTE as c (c)}
           <label class="choice swatch" data-colour={c}>
-            <input type="radio" name="child-colour" value={c} bind:group={colour} />
+            <input type="radio" name="child-colour" value={c} checked={colour === c} onchange={() => (chosen = c)} />
             <PersonCounter colour={c} />
             <span>{t(COLOUR_NAMES[c]!)}</span>
           </label>
@@ -167,7 +165,7 @@
 
     {#if shown}<p class="problem" role="alert">{t(shown)}</p>{/if}
     <div class="actions">
-      <button type="submit" class="primary" aria-disabled={busy}>{t('family.add.action')}</button>
+      <button type="submit" class="primary" use:focusWhen={lockCancelled} aria-disabled={busy}>{t('family.add.action')}</button>
     </div>
   </form>
 {/if}

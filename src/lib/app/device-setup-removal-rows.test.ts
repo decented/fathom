@@ -1,3 +1,4 @@
+import { DEVICE_SETUP_IMAGE_LIMITS } from '../core/sync/device-setup-store';
 import { IDBKeyRange } from 'fake-indexeddb';
 import { afterEach, expect, it, vi } from 'vitest';
 import { deviceSetupPairFixture } from '../../../test/fixtures/device-setup-pair';
@@ -129,15 +130,15 @@ it.each([false, 0, '', undefined])('preserves first falsy shared physical visit 
 it.each([false, 0, '', undefined])('preserves first falsy shared physical byte failure %s', async failure => {
   const h = await harness(), work = vi.fn(async () => {}); await expect(h.run(work, { charge() { throw failure; } })).rejects.toBe(failure); expect(work).not.toHaveBeenCalled();
 });
-it('enforces the actual combined read budget across protected capture and every physical cell', async () => {
+it('enforces the actual read budget across every physical cell', async () => {
   const h = await harness(); for (const fact of h.h.s.events.slice(0, 15)) await h.append(fact);
-  const work = vi.fn(async () => {}); await expect(h.run(work, { reserveReads: 8170 })).rejects.toMatchObject({ reason: 'scope-too-large' }); expect(work).not.toHaveBeenCalled();
+  const work = vi.fn(async () => {}); await expect(h.run(work, { reserveReads: DEVICE_SETUP_IMAGE_LIMITS.reads - 8 })).rejects.toMatchObject({ reason: 'scope-too-large' }); expect(work).not.toHaveBeenCalled();
 });
 it('enforces the actual combined byte budget across protected capture and captured fact ciphertext', async () => {
   const h = await harness();
   const event = h.h.s.fact('mumPhone', 'mum', 'family', { type: 'entry', item: '96'.repeat(16), op: 'create', set: { date: '2026-10-22', mode: 'write', title: 'large captured row', text: 'x'.repeat(50000) } });
   await h.append(event); const work = vi.fn(async () => {});
-  await expect(h.run(work, { reserveBytes: 8 * 1024 * 1024 - 65536 })).rejects.toMatchObject({ reason: 'scope-too-large' }); expect(work).not.toHaveBeenCalled();
+  await expect(h.run(work, { reserveBytes: DEVICE_SETUP_IMAGE_LIMITS.bytes - 65536 })).rejects.toMatchObject({ reason: 'scope-too-large' }); expect(work).not.toHaveBeenCalled();
 });
 it.each([false, 0, '', undefined])('preserves first falsy whole-image callback failure %s through detached root cleanup', async failure => {
   const h = await harness(); await h.append(h.delivery().event);

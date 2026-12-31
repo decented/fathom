@@ -5,7 +5,7 @@ import { tempDir } from './fixtures/exports';
 import { createRelay } from './fixtures/relay';
 import { makeSyncFamilyFixture } from './fixtures/sync-family';
 import { addDeviceByCamera, createHarness } from './fixtures/two-device';
-import { nav, writeEntry } from './helpers';
+import { nav, writeEntry, pressRestoreIt, restoreOver } from './helpers';
 
 // Spec 02 §3 with a calendar audience on the family: the source makes a calendar event the ordinary way (the editor creates the audience, which adds an `a:<tier id>` tier to
 // the family record and the vault configuration), and only then adds a device over relays, through to the new device syncing. Nothing else in the end-to-end set goes past issuing a
@@ -35,8 +35,9 @@ test('a family with a calendar audience adds a device over relays: B installs th
   const [chooser] = await Promise.all([a.waitForEvent('filechooser'), a.getByRole('button', { name: 'Choose your file' }).click()]);
   await chooser.setFiles(seed);
   await a.getByRole('button', { name: 'Restore', exact: true }).click();
+  await pressRestoreIt(a); // how old the backup is (05 §9)
   await expect(a.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
-  await expect(a.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0, { timeout: 60_000 });
+  await restoreOver(a);
   await expect.poll(() => relays.every((relay) => relay.events().some((event) => event.kind === 4460 && event.tags[0]?.[0] === 'v' && event.tags[0]?.[1] === privateTier)),
     { timeout: 60_000 }).toBe(true);
 
@@ -51,7 +52,7 @@ test('a family with a calendar audience adds a device over relays: B installs th
   await a.getByRole('button', { name: 'Save event', exact: true }).click();
   const dialog = a.getByRole('dialog');
   await expect(dialog.getByRole('heading', { name: 'Set up your calendar', exact: true })).toBeVisible();
-  await dialog.getByRole('button', { name: 'Create audience', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Continue', exact: true }).click();
   await expect(a).toHaveURL(/\/calendar\/event\/[0-9a-f]{64}\/[0-9a-f]{32}$/);
   await expect(a.getByRole('heading', { level: 1, name: 'Dentist appointment', exact: true })).toBeVisible();
 

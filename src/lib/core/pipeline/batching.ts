@@ -31,10 +31,11 @@ export const bookkeepingContent = (content: { type: string }): boolean => !count
 /**
  * How many rows of the device are held past the end of its valid chain, however they fared: what a removal at its last batch would cut (spec 02 §2). `countedContent` leaves out a batch and a session, and a row that
  * can't be read, or that the ledger didn't accept, counts, except the twin of a row at the same counter that the ledger kept (`duplicate-counter`). Not what makes a batch due (`batchDue` reads accepted facts).
+ * `end`: the counter a removal really cuts at, where one is made already and later batches are past it.
  */
-export function heldPastChain(s: Snapshot, device: string, person: string): number {
+export function heldPastChain(s: Snapshot, device: string, person: string, end?: number): number {
   const chain = s.ledger.chainFor(device, person);
-  const lastEnd = chain[chain.length - 1]?.range[1] ?? 0;
+  const lastEnd = end ?? chain[chain.length - 1]?.range[1] ?? 0;
   // Of two rows at one counter the ledger keeps one and refuses the other `duplicate-counter`; the person wrote one item there, so the refused twin is not told (as `cutAway` and `HeldFact.beyondCut` have it).
   return s.ledger.heldFacts(device).filter((f) => f.counter > lastEnd && !(f.status.kind === 'refused' && f.status.reason === 'duplicate-counter') && (f.content === null || countedContent(f.content))).length;
 }
@@ -77,6 +78,9 @@ function waitingFacts(s: Snapshot, device: string, person: string): WaitingFacts
 
 /** How many of a device's facts no batch of its valid chain covers yet, as a person is told it (`countedContent`). */
 export const unconfirmedCount = (s: Snapshot, device: string, person: string): number => waitingFacts(s, device, person).counted;
+
+/** Whether anything of the device's waits for a batch that isn't one itself: asked where a flow comes by again and again, as each batch it signs is a fact of its own that the next would cover (`notWaiting`). */
+export const waitsForBatch = (s: Snapshot, device: string, person: string): boolean => waitingFacts(s, device, person).facts > 0;
 
 /** Whether the device should ask for a batch now (spec 03 §3 cadence): `batchCadence` over its facts past the end of its chain. `lastBatchAtSec` null means it has never batched. */
 export function batchDue(s: Snapshot, device: string, person: string, nowSec: number, lastBatchAtSec: number | null): boolean {

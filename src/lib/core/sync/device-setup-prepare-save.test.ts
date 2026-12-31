@@ -29,7 +29,7 @@ async function harness() {
   await store.commit({ events: { put: s.events.map(event => ({ id: event.id, wire: wireJson(event), kind: event.kind, author: event.pubkey,
     v: readFactTags(event)!.tierId, c: readFactTags(event)!.counter, authored: event.pubkey === device.pubkey, storedAt: 100 })) } });
   for (const vault of Object.values(s.fx.vaults)) await keyStore.put(rootKeyName(vault.vaultId, rootFingerprint(vault.root)), fromHex(vault.root, 32));
-  const snapshot = (await rebuild({ events: s.events, seedRecords: s.fx.recordEvents, anchor: person, familyId: s.fx.familyId,
+  const snapshot = (await rebuild({ removals: [], events: s.events, seedRecords: s.fx.recordEvents, anchor: person, familyId: s.fx.familyId,
     keys: async () => ({ keyFor: s.fx.keyFor, tierIndex: s.fx.tierIndex }), caches: { verify: new Set(), open: new Map() } }))!;
   const source: SessionInternals = {
     store, device, clock: fixedClock(1800000000), rng: insecureSeededRng('setup-save'), writable: true, snapshot: () => snapshot, mode: () => 2,
@@ -49,7 +49,7 @@ async function harness() {
         keyStore: { get: name => guard.trackRead(() => { const method = keyStore.get; guard.assertCurrent(); return method.call(keyStore, name); }),
           put: async () => { throw Error('candidate put'); }, delete: async () => { throw Error('candidate delete'); } }, signal: guard.scope.signal }), value => value.close());
       guard.assertCurrent();
-      return await rebuild({ events: [...rows.events.map(row => trustStored(parseWire(row.wire))!), ...extra], seedRecords: s.fx.recordEvents,
+      return await rebuild({ removals: [], events: [...rows.events.map(row => trustStored(parseWire(row.wire))!), ...extra], seedRecords: s.fx.recordEvents,
         anchor: person, familyId: s.fx.familyId, keys: async () => ring!, caches: guard.caches! });
     } finally { ring?.close(); }
   });

@@ -31,7 +31,7 @@ function dadKeys(s: Scenario): KeyLookup {
   return (tier, epoch) => s.fx.tierIndex(tier)?.vaultOwner === s.fx.people.dad.pubkey ? s.fx.keyFor(tier, epoch) : null;
 }
 async function baseline(s: Scenario, keyFor = dadKeys(s)): Promise<Snapshot> {
-  return (await rebuild({ events: s.events, seedRecords: s.fx.recordEvents, anchor: s.fx.people.mum.pubkey,
+  return (await rebuild({ removals: [], events: s.events, seedRecords: s.fx.recordEvents, anchor: s.fx.people.mum.pubkey,
     familyId: s.fx.familyId, keys: async () => ({ keyFor, tierIndex: s.fx.tierIndex }), caches: emptyCaches() }))!;
 }
 function envelope(s: Scenario, snapshot: Snapshot, options: { epochs?: number[]; sender?: 'mumPhone' | 'dadPhone' | 'samPhone'; senderDevice?: DeviceKey; binding?: string; tierName?: 'family' | 'audience' } = {}) {
@@ -257,16 +257,31 @@ describe('private device epoch proof against the accepted record chain', () => {
       const accepted: KeyLookup = (t, e) => fresh.keyFor(t, e) ?? dadKeys(s)(t, e);
       expect(openFact(hidden, accepted)).toMatchObject({ ok: false, reason: 'no-key' });
       expectReason(() => trial(s, snapshot, { baseline: accepted }), 'missing-proof'); fresh.check();
-      const ledger = buildLedger({ events: s.events, records: snapshot.records, keyFor: accepted, tierIndex: s.fx.tierIndex });
-      const config = foldedConfigs({ records: snapshot.records, model: buildModel(ledger) }); expect(config.has(v.vaultId)).toBe(true);
+      const ledger = buildLedger({ removals: [], events: s.events, records: snapshot.records, keyFor: accepted, tierIndex: s.fx.tierIndex });
+      const config = foldedConfigs({ records: snapshot.records, model: buildModel(ledger), ledger }); expect(config.has(v.vaultId)).toBe(true);
       const expanded = await loadKeyRing({ records: [s.fx.record], keyStore: store, record: s.fx.record, vaultConfigs: config, recipientPerson: s.fx.people.dad.pubkey });
       try {
         expect(openFact(hidden, expanded.keyFor).ok).toBe(true);
-        const complete = buildLedger({ events: s.events, records: snapshot.records, keyFor: (t, e) => expanded.keyFor(t, e) ?? dadKeys(s)(t, e), tierIndex: s.fx.tierIndex });
+        const complete = buildLedger({ removals: [], events: s.events, records: snapshot.records, keyFor: (t, e) => expanded.keyFor(t, e) ?? dadKeys(s)(t, e), tierIndex: s.fx.tierIndex });
         expect(complete.identityCuts(s.fx.devices.mumPhone.pubkey, s.fx.people.mum.pubkey)).toHaveLength(1);
       } finally { expanded.close(); }
       expect(snapshot.ledger.devices.has(s.fx.devices.mumPhone.pubkey)).toBe(false);
     } finally { scope.cancel(); actual.close(); await reads.drain(); }
+  });
+});
+
+// 02 §4: what an unfinished removal here holds back is only what would be sent to such a device.
+describe('an audience delivery from a device that this one only holds back', () => {
+  it('is proved and taken as before, while nothing would be sent to that device', async () => {
+    const s = scenario({}, { audience: audienceRecord }); s.standardFamily();
+    const all: KeyLookup = (tier, epoch) => s.fx.keyFor(tier, epoch), read = await baseline(s, all), phone = s.fx.devices.mumPhone.pubkey, frozen = { ...read, ledger: { ...read.ledger, heldBack: new Set([phone]) } };
+    const scope = new OpeningScope(), caches = emptyCaches(), device = s.fx.devices.dadPhone.pubkey, person = s.fx.people.dad.pubkey;
+    try {
+      expect(removalNamedDevices(frozen.ledger).has(phone)).toBe(true);
+      const opened = openDeviceEpochEnvelope(envelope(s, frozen, { tierName: 'audience', epochs: [1] }), s.fx.devices.dadPhone, scope);
+      const proof = proveDeviceEpoch({ snapshot: frozen, events: s.events, barriers: [], person, device, envelope: opened, vaultConfigs: foldedConfigs(frozen), baseline: all, tierIndex: s.fx.tierIndex, caches, scope });
+      expect(() => checkEpochRefold({ frozen, candidate: frozen, proof, person, device, envelope: opened, barriers: [], caches, scope })).not.toThrow();
+    } finally { scope.cancel(); }
   });
 });
 
@@ -280,7 +295,7 @@ describe('an audience delivery at refold', () => {
       const opened = openDeviceEpochEnvelope(envelope(s, frozen, { tierName: 'audience', epochs: [1] }), s.fx.devices.dadPhone, scope);
       const proof = proveDeviceEpoch({ snapshot: frozen, events: s.events, barriers: [], person, device, envelope: opened, vaultConfigs: foldedConfigs(frozen), baseline: all,
         tierIndex: s.fx.tierIndex, caches, scope });
-      const refold = (candidate: Snapshot | null) => () => checkEpochRefold({ frozen, candidate, proof, person, device, envelope: opened, barriers: [], vaultConfigs: foldedConfigs(frozen), caches, scope });
+      const refold = (candidate: Snapshot | null) => () => checkEpochRefold({ frozen, candidate, proof, person, device, envelope: opened, barriers: [], caches, scope });
       expect(refold(await baseline(s, all))).not.toThrow();
       // A removal of Mum's phone that no batch carries yet: pending, so the phone is still bound but named.
       s.fact('mumPhone', 'mum', 'family', { type: 'device', item: deviceItemId(s.fx.devices.mumPhone.pubkey), op: 'edit', set: { removal: { by: 'device', cut: '0' } } });

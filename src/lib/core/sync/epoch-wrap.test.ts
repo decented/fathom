@@ -26,7 +26,7 @@ function harness(count = 1, proofNumber = 1) {
   const inventory: SourceEpochInventory = { plan: { familyId: f.familyId, head: f.record.eventId, person: v.owner, device: source.pubkey,
     vault: v.vaultId, tier: v.tiers.family!, binding: 'ab'.repeat(32), proofEpoch, tierClass: 'family', owner: v.owner, tierName: 'family', readers: null, bindingTier: v.tiers.family!, bindingEpoch: proofEpoch,
     metadata: { config: null, currentRoot: rootFingerprint(v.root), epochs: [...keys.keys()], roots: [rootFingerprint(v.root)], removed: [] }, roots: [rootFingerprint(v.root)] },
-    currentEpoch: epochId(count, v.root), keys, chunks, digest: 'cd'.repeat(32) };
+    currentEpoch: epochId(count, v.root), keys, chunks, digest: 'cd'.repeat(32), left: 0, lacking: 0 };
   const scope = new OpeningScope(), providerArrays: Uint8Array[] = [], stream = insecureSeededRng('epoch-wire');
   const rng: Rng = { bytes(n) { const bytes = stream.bytes(n); providerArrays.push(bytes); return bytes; } };
   const args = { inventory, chunkIndex: 0, device: source, recipient: recipient.pubkey, recipientBinding: 'ef'.repeat(32), rng, clock: fixedClock(NOW), scope, check: () => {} };

@@ -59,6 +59,12 @@
       void shell.reload();
     } else shell.retryWork();
   }
+
+  /** Every step is saved, so the person can leave a Signet that does not answer: the list of people has Continue and Remove for this set-up (spec 01 §4). Nothing is removed here. */
+  async function later(): Promise<void> {
+    await shell.showPicker();
+    shell.navigate('/');
+  }
 </script>
 
 <svelte:head>
@@ -78,6 +84,11 @@
     <p class="status" role="status">{statusId ? t(signerWords(statusId, shell.snap.sessionState?.signerLink === 'nip55')) : ''}</p>
     <p class="status" role="status">{slow && !failed && view.kind === 'working' ? t(signerWords('setup.work.slow', shell.snap.sessionState?.signerLink === 'nip55')) : ''}</p>
     <SignerAskLine />
+    {#if slow && !failed && view.kind === 'working'}
+      <div class="actions">
+        <button type="button" onclick={() => void later()}>{t('setup.later')}</button>
+      </div>
+    {/if}
 
     {#if failed}
       <p class="problem" role="alert">{t('profile.openFailed')}</p>
@@ -89,6 +100,7 @@
       <div class="actions">
         <button type="button" onclick={tryAgain}>{t('common.retry')}</button>
         {#if view.what === 'setup.wait.needsSigner' || view.what === 'setup.wait.cantReach' || view.what === 'setup.wait.refusedReconnect' || setupLinkOutOfReach(shell.snap.sessionState)}<button type="button" onclick={() => (removing = true)}>{t('setup.remove.action')}</button>{/if}
+        <button type="button" onclick={() => void later()}>{t('setup.later')}</button>
       </div>
     {:else if view.kind === 'refused'}
       <h2>{t('setup.refused.title')}</h2>

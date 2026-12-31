@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { scenario } from '../../../test/fixtures/scenario';
-import { itemId, withCreatedAt, withL } from '../../../test/fixtures/views';
+import { itemId, utc, withCreatedAt, withL } from '../../../test/fixtures/views';
 import { shuffled } from '../../../test/shuffle';
 import { buildLedger, buildModel, epochId, tierKey, type Snapshot, type VerifiedEvent } from '../core';
 import { addDays, expandEvent, exportCalendar, exportCalendarFile } from '../core/calendar';
+import { DEFAULT_REMINDER_PREFERENCES, reminderPlan } from '../app/reminders';
+import { guidanceContext } from './guidance';
 import { calendarEventDetail, calendarRange, calendarSources, calendarView, type CalendarAccess, type CalendarViewOptions } from './calendar';
 
 const MUM_AUD = 'a1'.repeat(16);
@@ -69,7 +71,9 @@ describe('calendar access and authenticated source identity', () => {
     w.override('mum', itemId(2), { summary: 'Old-tier exception' });
     w.s.fx.vaults.mum.tiers.audience = MUM_OTHER_AUD;
     w.s.fact('mumPhone', 'mum', 'audience', { type: 'cal.event', item: itemId(1), op: 'edit', set: { summary: 'Cross-tier private edit' } });
-    expect(calendarSources(w.snapshot(), w.sam, w.access)).toEqual([]);
+    // The edit is in another tier than the event, so the event is drawn without it.
+    const before = calendarSources(w.snapshot(), w.sam, { canReadAudience: ({ tierId }) => tierId === MUM_AUD })[0]!;
+    expect([before.event.summary === 'Cross-tier private edit', before.event.description, before.tierId]).toEqual([false, 'Old private detail', MUM_AUD]);
     w.event('mum', itemId(1), { summary: 'New audience copy', audience: MUM_OTHER_AUD, rrule: 'FREQ=DAILY;COUNT=2' });
     const onlyNew: CalendarAccess = { canReadAudience: ({ tierId }) => tierId === MUM_OTHER_AUD };
     const source = calendarSources(w.snapshot(), w.sam, onlyNew)[0]!;
@@ -206,13 +210,76 @@ describe('calendar views, deadlines and markers', () => {
     expect(calendarView(w.snapshot(), w.mum, { ...DAY, filters: { types: [] } }).rows).toEqual([]);
   });
 
-  it('reports a whole-series expansion issue instead of partial rows or a misleading default zone', () => {
+  it('leaves out a change to a date the series does not have, and reports an event that cannot be drawn at all', () => {
     const w = setup(); w.event('mum', itemId(1), { start: { date: '2026-10-12' }, rrule: 'FREQ=WEEKLY;COUNT=3' });
     w.override('mum', itemId(2), { recurrence_id: '2026-10-13', summary: 'Not an occurrence' });
     w.event('mum', itemId(3), { summary: 'Unsupported zone', start: { date: DAY.date, time: '10:00', tz: 'Mars/Base' } });
-    const result = calendarView(w.snapshot(), w.mum, DAY, w.access);
-    expect(result.events).toEqual([]); expect(result.exportView.events).toEqual([]);
-    expect(result.issues.map((i) => i.id).sort()).toEqual([itemId(1), itemId(3)]);
+    w.event('mum', itemId(4), { summary: 'Repeats in an unsupported zone', start: { date: '2026-10-12', time: '10:00', tz: 'Mars/Base' }, rrule: 'FREQ=WEEKLY' });
+    w.override('mum', itemId(5), { event_id: itemId(4), recurrence_id: '2026-10-13', summary: 'Not an occurrence' });
+    const result = calendarView(w.snapshot(), w.mum, { ...DAY, view: 'week' }, w.access);
+    expect(result.events.map((r) => [r.summary, r.date])).toEqual([['mum event', '2026-10-12']]);
+    expect(result.issues.map((i) => i.id).sort()).toEqual([itemId(3), itemId(4)]);
+  });
+});
+
+describe('a change to one date that no longer fits its series (two devices, one event)', () => {
+  const FEB = { view: 'agenda', date: '2027-02-01', tz: 'UTC', range: { from: '2027-02-01', to: '2027-03-01' } } as const;
+  /** "Swimming" every Tuesday from 5 January 2027; one guardian cancels Tuesday 9 February while another, who has not seen that, edits the series. */
+  function race(edit: Record<string, unknown>, over: Record<string, unknown> = { status: 'cancelled' }, first: Record<string, unknown> = {}) {
+    const w = setup();
+    w.event('mum', itemId(1), { summary: 'Swimming', start: { date: '2027-01-05' }, rrule: 'FREQ=WEEKLY', reminders: [0], ...first });
+    w.s.fact('dadPhone', 'mum', 'audience', { type: 'cal.override', item: itemId(2), op: 'create', set: { event_id: itemId(1), recurrence_id: '2027-02-09', ...over } });
+    w.s.fact('mumPhone', 'mum', 'audience', { type: 'cal.event', item: itemId(1), op: 'edit', set: edit });
+    return w;
+  }
+  const dates = (w: ReturnType<typeof setup>, viewer: string, options: CalendarViewOptions = FEB) => {
+    const result = calendarView(w.snapshot(), viewer, options, w.access);
+    expect(result.issues).toEqual([]);
+    return result.events.map((r) => r.date);
+  };
+
+  it('draws the moved series on every screen and in the file, and keeps the change that no longer applies for the event page', () => {
+    const w = race({ start: { date: '2027-01-06' } });
+    const wednesdays = ['2027-02-03', '2027-02-10', '2027-02-17', '2027-02-24'];
+    for (const viewer of [w.mum, w.dad, w.sam]) expect(dates(w, viewer)).toEqual(wednesdays);
+    const snap = w.snapshot(), detail = calendarEventDetail(snap, w.dad, w.mum, itemId(1), w.access)!;
+    expect(detail.lapsed).toEqual([{ recurrenceId: '2027-02-09', status: 'cancelled' }]);
+    expect([detail.event.overrides, detail.overrideItems]).toEqual([undefined, []]);
+    const file = exportCalendarFile(calendarView(snap, w.mum, FEB, w.access).exportView, stamp);
+    expect(file.skipped).toEqual([]);
+    expect(file.ics).toContain('SUMMARY:Swimming'); expect(file.ics).not.toContain('CANCELLED');
+    // Today is the calendar's day view.
+    expect(dates(w, w.sam, { view: 'day', date: '2027-02-10', tz: 'UTC' })).toEqual(['2027-02-10']);
+    expect(dates(w, w.sam, { view: 'day', date: '2027-02-09', tz: 'UTC' })).toEqual([]);
+    // Reminders and the day's context for the journal read the same projection.
+    const clock = { nowSec: utc(2027, 2, 10, 8), tz: 'UTC' };
+    const plan = reminderPlan(snap, w.sam, clock, { ...DEFAULT_REMINDER_PREFERENCES, enabled: true }, w.access, { idKey: new Uint8Array(32).fill(7) });
+    expect(plan.issues).toEqual([]);
+    expect(plan.items.map((r) => [r.recurrenceId, r.at])).toContainEqual(['2027-02-10', utc(2027, 2, 10, 9)]);
+    const evening = { nowSec: utc(2027, 2, 11, 1), tz: 'UTC' };
+    expect(guidanceContext(snap, w.mum, evening, undefined, w.access).events.map((e) => e.title)).toEqual(['Swimming']);
+  });
+
+  it('draws the dates before the series ends when the change is for a date after its end', () => {
+    const w = race({ rrule: 'FREQ=WEEKLY;UNTIL=20270201' });
+    expect(dates(w, w.mum, { ...FEB, range: { from: '2027-01-01', to: '2027-03-01' } })).toEqual(['2027-01-05', '2027-01-12', '2027-01-19', '2027-01-26']);
+  });
+
+  it('leaves out a changed time that no longer matches a timed or an all-day event, its end included', () => {
+    const timed = { date: '2027-02-09', time: '10:00', tz: 'UTC' };
+    const w = race({ start: { date: '2027-01-05' } }, { start: timed, summary: 'Later' }, { start: { date: '2027-01-05', time: '09:00', tz: 'UTC' } });
+    expect(dates(w, w.mum)).toEqual(['2027-02-02', '2027-02-09', '2027-02-16', '2027-02-23']);
+    const end = race({ start: { date: '2027-01-05' } }, { end: { ...timed, time: '11:00' } }, { start: { date: '2027-01-05', time: '09:00', tz: 'UTC' } });
+    expect(dates(end, end.mum)).toHaveLength(4);
+    expect(calendarEventDetail(end.snapshot(), end.mum, end.mum, itemId(1), end.access)!.lapsed.map((o) => o.recurrenceId)).toEqual(['2027-02-09']);
+  });
+
+  it('still applies every change that fits, and a change applies again when its date comes back', () => {
+    const w = race({ start: { date: '2027-01-06' } });
+    w.s.fact('dadPhone', 'mum', 'audience', { type: 'cal.override', item: itemId(3), op: 'create', set: { event_id: itemId(1), recurrence_id: '2027-02-17', status: 'cancelled' } });
+    expect(dates(w, w.mum)).toEqual(['2027-02-03', '2027-02-10', '2027-02-24']);
+    w.s.fact('mumPhone', 'mum', 'audience', { type: 'cal.event', item: itemId(1), op: 'edit', set: { start: { date: '2027-01-05' } } });
+    expect(dates(w, w.mum)).toEqual(['2027-02-02', '2027-02-16', '2027-02-23']);
   });
 });
 
@@ -291,5 +358,24 @@ describe('a long timed series (the calendar rows review)', () => {
     expect(file.skipped).toEqual([{ eventId: `${w.mum}:${itemId(1)}`, summary: 'Swimming' }]);
     expect(file.ics).toContain('SUMMARY:Football');
     expect(file.ics).not.toContain('SUMMARY:Swimming');
+  });
+});
+
+describe('an export beside events that reach the last supported date', () => {
+  it('still holds the other events: an end on that date, a repeat until it, and an occurrence moved to it', () => {
+    const w = setup();
+    w.event('mum', itemId(1));
+    w.event('mum', itemId(2), { summary: 'Ends last', end: { date: '9999-12-31' } });
+    w.event('mum', itemId(3), { summary: 'Repeats until last', start: { date: '2026-10-15', time: '09:00', tz: 'America/New_York' }, rrule: 'FREQ=DAILY;UNTIL=99991231' });
+    w.event('mum', itemId(4), { summary: 'Moved to last', rrule: 'FREQ=DAILY;COUNT=3' });
+    w.override('mum', itemId(5), { event_id: itemId(4), recurrence_id: '2026-10-16', start: { date: '9999-12-31' } });
+    const view = calendarView(w.snapshot(), w.mum, DAY, w.access);
+    expect(view.issues).toEqual([]);
+    expect(view.exportView.events).toHaveLength(4);
+    const file = exportCalendarFile(view.exportView, stamp);
+    expect(file.ics).toContain('SUMMARY:mum event\r\n');
+    expect(file.ics).toContain('DTSTART;VALUE=DATE:20261015\r\nDURATION:P2912156D\r\nSUMMARY:Ends last');
+    expect(file.ics).toContain('UNTIL=99991231T235959Z');
+    expect(file.skipped.map((s) => s.summary)).toEqual(['Moved to last']);
   });
 });

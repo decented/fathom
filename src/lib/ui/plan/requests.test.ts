@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { openMumPhone } from '../../../../test/fixtures/open-real';
 import { scenario } from '../../../../test/fixtures/scenario';
 import { itemId, snapshotOf, utc, withCreatedAt } from '../../../../test/fixtures/views';
-import { sealedMeta } from '../../../../test/sealed-meta';
-import { fromHex, inProcessLocks, memoryKeyStore, memoryStore, META, openFathom, readFactTags, rootFingerprint, rootKeyName, type SaveRequest, type VerifiedEvent, wireJson } from '../../core';
-import { fixedClock, insecureSeededRng } from '../../core/ports';
+import { itemKey, type SaveRequest } from '../../core';
+import { insecureSeededRng } from '../../core/ports';
 import { entryDetail, projectDetail, projects, timeline, todos } from '../../views';
 import { deleteItemRequest, editProjectRequests, editTodoRequests, newProjectRequest, newTodoRequest, projectStatusRequest, tickRequest, tierOf, todoTier } from './requests';
 
@@ -364,25 +364,7 @@ describe('sharing moves at scale and through the real save (spec 08 §4, 06 §4 
     s.fact('mumPhone', 'mum', 'private', { type: 'entry', item: itemId(4), op: 'create', set: { date: '2026-10-14', mode: 'write', text: 'linked', project_ids: [itemId(1)] } });
     // The scenario signs at 1_700_000_000; the moving device's clock is earlier than that, so the old tick's time is "in the future".
     const clockSec = 1_699_990_000;
-    const store = memoryStore();
-    const keyStore = memoryKeyStore();
-    for (const v of Object.values(s.fx.vaults)) await keyStore.put(rootKeyName(v.vaultId, rootFingerprint(v.root)), fromHex(v.root, 32));
-    const mumDev = s.fx.devices.mumPhone.pubkey;
-    const row = (ev: VerifiedEvent) => {
-      const tags = readFactTags(ev)!;
-      return { id: ev.id, wire: wireJson(ev), kind: ev.kind, author: ev.pubkey, v: tags.tierId, c: tags.counter, authored: ev.pubkey === mumDev, storedAt: 0 };
-    };
-    const counters = s.events.filter((e) => e.pubkey === mumDev).map((e) => readFactTags(e)!.counter);
-    await store.commit({
-      events: { put: s.events.map(row) },
-      meta: await sealedMeta(keyStore, {
-        [META.anchor]: mum,
-        [META.familyId]: s.fx.familyId,
-        [META.records]: JSON.stringify(s.fx.recordEvents.map(wireJson)),
-        [META.counter]: String(Math.max(...counters)),
-      }),
-    });
-    const f = await openFathom({ store, keyStore, locks: inProcessLocks(), clock: fixedClock(clockSec), rng: insecureSeededRng('plan-real'), device: s.fx.devices.mumPhone, person: mum, signer: null });
+    const f = await openMumPhone(s, clockSec);
     const snap = f.snapshot()!;
     const reqs = shareOf(snap, mum, insecureSeededRng('plan-ids'), true);
     expect(reqs.find((r) => r.content.op === 'tick')!.content.at).toBe(1_700_000_000);
@@ -402,6 +384,42 @@ describe('sharing moves at scale and through the real save (spec 08 §4, 06 §4 
     const tick = r.events.find((e) => after.ledger.facts.get(e.id)?.content.op === 'tick')!;
     expect(after.ledger.facts.get(tick.id)!.content.at).toBe(tick.created_at);
     expect(tick.created_at).toBe(clockSec);
+    await f.close();
+  });
+
+  // Within the seven days before the first move's old facts are erased, moving back leaves that move's purge in the tier the item has just left (05 §7).
+  it('a project shared from this device can be unshared from it, and shared again, and every fact a move replaced stays dropped', async () => {
+    const { s, mum } = world();
+    s.fact('mumPhone', 'mum', 'private', { type: 'project', item: itemId(1), op: 'create', set: { title: 'Bridge', owner: mum, status: 'active', deadline: { kind: 'none' } } });
+    s.fact('mumPhone', 'mum', 'private', { type: 'todo', item: itemId(3), op: 'create', set: { title: 'Glue', owner: mum, deadline: { kind: 'none' }, project_id: itemId(1) } });
+    s.fact('mumPhone', 'mum', 'private', { type: 'todo', item: itemId(3), op: 'tick' });
+    s.fact('mumPhone', 'mum', 'private', { type: 'entry', item: itemId(4), op: 'create', set: { date: '2026-10-14', mode: 'write', text: 'linked', project_ids: [itemId(1)] } });
+    const f = await openMumPhone(s, 1_700_000_100), moved = [itemId(1), itemId(3), itemId(4)], replaced = new Set<string>();
+    const facts = () => moved.flatMap((item) => (['project', 'todo', 'entry'] as const).flatMap((type) => f.snapshot()!.model.items.get(itemKey(mum, item, type))?.result.state?.factIds ?? []));
+    for (const [turn, shared] of [true, false, true, false].entries()) {
+      const before = facts();
+      const r = await f.saveMany(editProjectRequests({ snap: f.snapshot()!, owner: mum, id: itemId(1), values: { title: 'Bridge', description: '', deadline: none }, shared, rng: insecureSeededRng(`turn-${turn}`) }));
+      expect(r.ok, `turn ${turn}: ${JSON.stringify(r)}`).toBe(true);
+      for (const id of before) replaced.add(id);
+      const snap = f.snapshot()!, tier = shared ? 'family' : 'private';
+      expect([tierOf(snap, mum, itemId(1), 'project'), tierOf(snap, mum, itemId(3), 'todo'), tierOf(snap, mum, itemId(4), 'entry')]).toEqual([tier, tier, tier]);
+      expect([...replaced].filter((id) => !snap.model.deleted.has(id))).toEqual([]);
+      expect(facts().every((id) => snap.ledger.facts.get(id)!.tierName === tier)).toBe(true);
+      expect(snap.model.items.get(itemKey(mum, itemId(3), 'todo'))!.result.state!.done).toBe(true);
+    }
+    await f.close();
+  });
+
+  it('a to-do put in a shared project can be taken out of it again within the week, and put back', async () => {
+    const { s, mum } = world();
+    s.fact('mumPhone', 'mum', 'family', { type: 'project', item: itemId(1), op: 'create', set: { title: 'Bridge', owner: mum, status: 'active', shared: true, deadline: { kind: 'none' } } });
+    s.fact('mumPhone', 'mum', 'private', { type: 'todo', item: itemId(3), op: 'create', set: { title: 'Glue', owner: mum, deadline: { kind: 'none' } } });
+    const f = await openMumPhone(s, 1_700_000_100);
+    for (const [turn, projectId] of [itemId(1), '', itemId(1)].entries()) {
+      const r = await f.saveMany(editTodoRequests({ snap: f.snapshot()!, owner: mum, id: itemId(3), values: { title: 'Glue', notes: '', projectId, deadline: none }, rng: insecureSeededRng(`todo-${turn}`) }));
+      expect(r.ok, `turn ${turn}: ${JSON.stringify(r)}`).toBe(true);
+      expect(tierOf(f.snapshot()!, mum, itemId(3), 'todo')).toBe(projectId ? 'family' : 'private');
+    }
     await f.close();
   });
 });

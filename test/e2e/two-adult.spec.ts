@@ -149,8 +149,8 @@ test('Rowan creates a calendar event before Sam is a guardian', async () => {
   await a.locator('#event-zone').fill('Europe/London');
   await a.getByRole('button', { name: 'Save event', exact: true }).click();
   const dialog = a.getByRole('dialog');
-  await expect(dialog.getByRole('heading', { name: 'Create this calendar audience?' })).toBeVisible(SLOW);
-  await dialog.getByRole('button', { name: 'Create audience', exact: true }).click();
+  await expect(dialog.getByRole('heading', { name: 'Share these events?' })).toBeVisible(SLOW);
+  await dialog.getByRole('button', { name: 'Continue', exact: true }).click();
   await expect(a).toHaveURL(/\/calendar\/event\/[0-9a-f]{64}\/[0-9a-f]{32}$/, SLOW);
   await expect(a.getByRole('heading', { level: 1, name: 'School play', exact: true })).toBeVisible();
 });
@@ -258,9 +258,7 @@ test('Sam opens both shared photos in order and cannot open Rowan’s private no
   }
   await a.getByRole('button', { name: 'Done', exact: true }).click();
   await a.getByRole('button', { name: /^Garden from Rowan/ }).click();
-  const share = a.getByRole('dialog', { name: /Let the family read/ });
-  await expect(share).toContainText('Sam can read it');
-  await share.getByRole('button', { name: 'Link it', exact: true }).click();
+  await expect(a.locator('.projects').getByText(/Sam.* can read this\./)).toBeVisible();
   await a.locator('.actions button.primary').click();
   await expect(a).toHaveURL(/\/log\/[0-9a-f]+\?saved=1$/);
 
@@ -355,7 +353,7 @@ test('Sam removes that device: Sam re-roots, Rowan lists the new root from Sam\'
   const row = b.locator('li').filter({ has: b.getByRole('button', { name: 'Remove this device' }) });
   await expect(row).toHaveCount(1);
   await row.getByRole('button', { name: 'Remove this device' }).click();
-  await b.getByRole('dialog').getByRole('button', { name: 'Remove the device' }).click();
+  await b.getByRole('dialog').getByRole('button', { name: 'Remove it now' }).click(); // the question is there before all is read (02 §4)
   await expect(b.getByText(/is removed and Fathom changed your keys/)).toBeVisible({ timeout: 120_000 });
   // The baseline is taken before Rowan's device has acted on anything (it signs only when its inbox reads Sam's root hello, below), so the rotation's own epoch
   // deliveries are inside the window checked at the end.

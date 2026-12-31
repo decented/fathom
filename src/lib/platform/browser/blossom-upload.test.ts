@@ -276,8 +276,14 @@ describe('native request and descriptor boundary checks', () => {
     if (kind === 'fetch-reject') vi.mocked(f.ports.fetch).mockRejectedValue(new Error('CORS/network/redirect rejected'));
     else vi.mocked(f.ports.fetch).mockResolvedValue(res);
     const op = f.start(); expect(await op.result).toEqual({ kind: 'error', code: kind === 'fetch-reject' || kind === 'read-reject' ? 'connection' : 'upload-response-invalid' });
-    // An errored stream cannot prove cancellation cleanup; all other cases retire normally.
-    if (kind !== 'read-reject') await op.settled;
+    await flush(); expect((await observed(op.settled)).done).toBe(true);
+  });
+
+  it.each(['unread', 'reading'] as const)('holds the lane when a sound response body cannot be cancelled (%s)', async (when) => {
+    const f = fixture(), stream = new ReadableStream<Uint8Array>({ cancel() { throw new Error('still running'); } });
+    vi.mocked(f.ports.fetch).mockResolvedValue(response(stream, when === 'unread' ? { status: 401 } : {}));
+    const op = f.start(); await flush(); if (when === 'reading') op.cancel();
+    await op.result; await flush(); expect((await observed(op.settled)).done).toBe(false);
   });
 
   it('does not accept complete JSON before EOF, and never reads again after cancellation', async () => {

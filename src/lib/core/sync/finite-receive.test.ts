@@ -493,6 +493,17 @@ describe('conjunctive requested fact IDs', () => {
     expect(await op.ingest(wireJson(base))).toMatchObject({ kind: 'processed', admitted: 0 }); expect(commits).not.toHaveBeenCalled();
   });
 
+  it('reads some of the devices it may ask for by themselves: only narrower, never one it may not ask for', async () => {
+    const h = await harness(), whole = await h.open({}), all = [...whole.query.filter.authors], tiers = whole.query.filter['#v']; whole.cancel();
+    const dad = h.s.fx.devices.dadPhone.pubkey, mum = h.s.fx.devices.mumPhone.pubkey; expect(all).toEqual(expect.arrayContaining([dad, mum]));
+    const his = h.s.fact('dadPhone', 'dad', 'family', entry()), hers = h.s.fact('mumPhone', 'mum', 'family', entry('Hers', 'be'.repeat(16)));
+    const op = await h.open({ authors: [dad] }); expect(op.query.filter.authors).toEqual([dad]); expect(op.query.filter['#v']).toEqual(tiers);
+    expect(await op.ingest(wireJson(hers))).toMatchObject({ kind: 'processed', admitted: 0, dropped: 1 }); expect(await op.ingest(wireJson(his))).toMatchObject({ kind: 'processed', admitted: 1 }); op.cancel();
+    const stranger = newDeviceKey(insecureSeededRng('a stranger')).pubkey, refused = (input: unknown) => h.f.openFiniteFactReceive(input as OpenFiniteFactReceiveOptions);
+    for (const authors of [[stranger], [dad, stranger]]) expect(await refused({ authors })).toMatchObject({ kind: 'refused', reason: 'nothing-to-query' });
+    for (const authors of [[], ['x'], 'a'.repeat(64)]) expect(await refused({ authors })).toMatchObject({ kind: 'refused', reason: 'invalid-options' });
+  });
+
   it('captures IDs before codec and queued-lock callbacks, and keeps default attempt budget independent', async () => {
     const h = await ownerHarness(), ids = Array.from({ length: 256 }, (_, n) => (n + 1).toString(16).padStart(64, '0')), expected = [...ids];
     h.normalizeHook(() => { ids.fill('ff'.repeat(32)); });

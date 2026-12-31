@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { type Page, expect, test } from '@playwright/test';
 import { createAppOrigin } from '../e2e/fixtures/app-origin';
 import { tempDir } from '../e2e/fixtures/exports';
+import { deviceKeys } from '../e2e/fixtures/two-device';
 import { createRelay } from '../e2e/fixtures/relay';
 import { makeSyncFamilyFixture } from '../e2e/fixtures/sync-family';
 import { selfSignedTls } from '../e2e/fixtures/tls';
@@ -20,6 +21,7 @@ async function browserRestore(page: Page, file: string): Promise<void> {
   await chooser.setFiles(file);
   await expect(page.getByText(/\.fathom \(/)).toBeVisible();
   await page.getByRole('button', { name: 'Restore', exact: true }).click();
+  await page.getByRole('button', { name: 'Restore it', exact: true }).click(); // how old the backup is (05 §9)
   await expect(page.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
   await expect(page.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0, { timeout: 60_000 });
 }
@@ -51,11 +53,8 @@ test('mode 2: an entry written on the desktop shell reaches a browser device and
 
     const dir = tempDir('desktop-spike');
     mkdirSync(dir, { recursive: true });
-    const { path: seed } = await makeSyncFamilyFixture(dir, 'seed.fathom', { relays: relays.map((r) => r.endpoint), otherDevice: keys[0]!, facts: 2 });
+    const { path: seed } = await makeSyncFamilyFixture(dir, 'seed.fathom', { relays: relays.map((r) => r.endpoint), listed: [{ device: (await deviceKeys(a))[0]!, label: 'Browser' }, { device: keys[0]!, label: 'Desktop' }], facts: 2 });
     await browserRestore(a, seed);
-    const list = a.getByRole('dialog').getByRole('button', { name: 'List the device' });
-    await list.click({ timeout: 60_000 });
-    await expect(a.getByRole('dialog')).toHaveCount(0);
     const fromA = await exportToFile(a, dir);
 
     // The shell restores A's export (the native file dialog is answered with the file's path; the dialog itself is checked apart).
@@ -63,7 +62,7 @@ test('mode 2: an entry written on the desktop shell reaches a browser device and
     desktop.answer(fromA);
     await desktop.run(`await desk.click('button', /Choose your file/);
       await desk.until(() => /\\.fathom \\(/.test(desk.text()), 'the chosen file', 30000);
-      await desk.click('button', /^\\s*Restore\\s*$/);
+      await desk.click('button', /^\\s*Restore\\s*$/); await desk.click('button', /^\\s*Restore it\\s*$/);
       await desk.until(() => [...document.querySelectorAll('h1')].some((h) => /^Today/.test(h.textContent)), 'Today', 120000);
       await desk.until(() => !/Finishing your restore|could not be finished/.test(desk.text()), 'the restore recovery', 60000); return true;`, 240_000);
     evidence['shellRestored'] = true;

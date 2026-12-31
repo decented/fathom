@@ -15,7 +15,7 @@ import { captureCalendarReadFilter, parseHostSyncMessage, parseWorkerSyncMessage
 import type { CalendarGrant, CalendarReadResult, CalendarReadStop, CalendarTransport } from '../../app/calendar-transport';
 import { SyncWorkerRetirementError } from './sync-worker-retirement';
 import { captureSyncQuery } from './finite-facts-parser';
-import type { SyncQuery } from '../../core/sync/finite-receive-types';
+import { LIVE_SUBSCRIPTIONS_MAX, type SyncQuery } from '../../core/sync/finite-receive-types';
 import { createFactPublicationHost, type FactPublicationHost, type OwnedFactTransport } from './sync-worker-publication-host';
 
 export interface SyncNegentropyTransport {
@@ -403,6 +403,15 @@ export function createSyncWorkerPool(ports: SyncWorkerPoolPorts): SyncWorkerPool
     if (worker && worker.generation === job.generation) safe(() => post(worker, { type: 'cancel', scope: worker.scope, request: job.request }));
     idle();
   }
+  /** One shared socket: every view's driver learns it. Every live publication there rides that socket (the Worker names at most the first; the others, of any view, go
+   * out on it too), so each view hears its own and does not supersede them (spec 05 §5). */
+  function tellConnected(worker: RunningWorker, endpoint: string, connectionId: string): void {
+    const riding = [...jobs.values()].filter((other): other is EventJob => other.kind === 'event' && other.endpoint === endpoint && live(other));
+    for (const view of [...views]) {
+      const eventIds = riding.filter((other) => other.view === view).map((other) => other.eventId);
+      for (const fn of [...view.listeners]) safe(() => fn({ endpoint, connectionId: `${worker.scope.instance}-${connectionId}`, ...(eventIds.length > 0 ? { eventIds } : {}) }));
+    }
+  }
   function receive(worker: RunningWorker, value: unknown): void {
     if (worker !== running || worker.generation !== generation) return;
     const message = parseWorkerSyncMessage(value);
@@ -422,6 +431,7 @@ export function createSyncWorkerPool(ports: SyncWorkerPoolPorts): SyncWorkerPool
       if (read && read.worker === worker) endRead(read, { stop: message.stop, events: [...message.events] }, true);
       return;
     }
+    if (message.type === 'opened') { if (allowlist().relays.includes(message.endpoint)) tellConnected(worker, message.endpoint, message.connectionId); return; }
     for (const view of [...views]) if (view.factLane.receive(worker, message)) return;
     if(message.type==='neg-exchange'||message.type==='neg-authenticate'||message.type==='neg-result'||message.type==='neg-settled'||message.type==='neg-retirement-failed'){for(const view of [...views])view.negLane.receive(worker,message);return;}
     const job = jobs.get(message.request);
@@ -483,14 +493,8 @@ export function createSyncWorkerPool(ports: SyncWorkerPoolPorts): SyncWorkerPool
       return;
     }
     if (message.type === 'connected') {
-      // One shared socket: every view's driver learns it; the event job attests the endpoint. Every live publication there rides that socket (the
-      // Worker names only the first; the others, of any view, go out on it too), so each view hears its own and does not supersede them (spec 05 §5).
-      if (job.kind !== 'event' || message.endpoint !== job.endpoint || !live(job)) return;
-      const riding = [...jobs.values()].filter((other): other is EventJob => other.kind === 'event' && other.endpoint === message.endpoint && live(other));
-      for (const view of [...views]) {
-        const eventIds = riding.filter((other) => other.view === view).map((other) => other.eventId);
-        for (const fn of [...view.listeners]) safe(() => fn({ endpoint: message.endpoint, connectionId: `${worker.scope.instance}-${message.connectionId}`, ...(eventIds.length > 0 ? { eventIds } : {}) }));
-      }
+      // The event job attests the endpoint.
+      if (job.kind === 'event' && message.endpoint === job.endpoint && live(job)) tellConnected(worker, message.endpoint, message.connectionId);
       return;
     }
     if (!live(job)) return;
@@ -717,7 +721,7 @@ export function createSyncWorkerPool(ports: SyncWorkerPoolPorts): SyncWorkerPool
       if (viewClosed()) return refused('closed');
       // One finite query or NEG pool-wide; publications and live subscriptions on the same relay do not block it.
       if (!standing && (admittingQuery || queryOutstanding || [...views].some((each) => each.negLane.busy))) return refused('busy');
-      if (standing && [...jobs.values()].filter((job) => job.kind === 'query' && job.live).length >= 8) return refused('busy');
+      if (standing && [...jobs.values()].filter((job) => job.kind === 'query' && job.live).length >= LIVE_SUBSCRIPTIONS_MAX) return refused('busy');
       const admitting = !standing; if (admitting) admittingQuery = true;
       try {
         const configuration = currentConfiguration(view);
@@ -843,8 +847,9 @@ export function createSyncWorkerPool(ports: SyncWorkerPoolPorts): SyncWorkerPool
           if (!targets.some((target) => target.id === input.endpoint.id && target.url === input.endpoint.url)) return Promise.resolve({ kind: 'error', code: 'protocol' });
           if (blob && (!input.authorizeUpload || !ports.takeUploadBody || !browserEndpointCodec.mediaAuthHost!(input.endpoint.id))) return Promise.resolve({ kind: 'unavailable', reason: 'authorization-unavailable' });
           const eventId = input.payload.kind === 'event' ? input.payload.eventId : '';
-          if (blob && admittingBlob || (blob ? [...jobs.values()].filter((job) => job.kind === 'blob' && !job.download).length >= 1 : eventCount() >= 4)
-            || !blob && eventBusy(input.endpoint.id, eventId)) return Promise.resolve({ kind: 'error', code: 'protocol' });
+          // Two holders share the one upload slot (the publish lane and a repair): the one turned away is told so, as no server was asked.
+          if (blob && (admittingBlob || [...jobs.values()].some((job) => job.kind === 'blob' && !job.download))) return Promise.resolve({ kind: 'error', code: 'upload-slot-busy' });
+          if (!blob && (eventCount() >= 4 || eventBusy(input.endpoint.id, eventId))) return Promise.resolve({ kind: 'error', code: 'protocol' });
           if (blob) { admittingBlob = true; ownsAdmission = true; }
           if (view.revision !== null && view.revision !== configuration.revision) pauseView(view);
           if (poisoned) return Promise.resolve(unavailable(view));

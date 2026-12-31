@@ -5,10 +5,12 @@ import type { ModelJob, ModelReply } from '../../platform/browser/model-worker';
 import { browserImageCodec } from '../../platform/browser/capture';
 import { fitWithin, stripJpegMetadata } from '../../platform/browser/media';
 
+/** `sent` is told the moment the job is handed over: from then on the provider may have the request, whatever becomes of the reply. */
 export async function modelJob(
   job: ModelJob,
   signal: AbortSignal,
   allowed: () => boolean,
+  sent?: () => void,
 ): Promise<ModelReply | { recognized: string }> {
   const controller = new AbortController();
   const abort = () => controller.abort();
@@ -51,7 +53,10 @@ export async function modelJob(
           else resolve(reply as ModelReply);
         });
         if (signal.aborted || controller.signal.aborted || !allowed() || !post) fail();
-        else post(job);
+        else {
+          sent?.();
+          post(job);
+        }
       });
     } finally {
       worker.terminate();

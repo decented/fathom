@@ -75,6 +75,8 @@ Rules:
   `application/octet-stream`, `.ics` as `text/calendar`, `.fathom-proof` as `application/octet-stream` (opaque, so Android adds no `.json` to the name; the check still opens an older `.fathom-proof.json`). Never a hosted link.
 
 The core session's `proofBundle(selection)` builds it (`core/proof/collect.ts`, loaded on first use); the app layer's `makeProof` encodes it as UTF-8.
+The screen calls `exportProof(session, selection)`, which asks the open session for its store alone. It needs no signer and none of the family's keys, so a child makes the
+file in their own profile, whose session refuses `withHost`.
 
 ## The verify screen
 
@@ -178,7 +180,7 @@ device shows as not confirmed when the child exports.
   no problems; the summary; the key scan; refusals (`no-items`, `no-batches`).
 - `src/lib/app/proof-export-child.test.ts`: a family on one device through the real sessions: the child writes on their tablet profile, their linked guardian signs the
   closing batches and removes the old device (with the guardian's identity removal), and the guardian's evidence file for the child verifies with no problem, every
-  version saying the guardian signed it; with the link replaced by one not signed by the child, or one naming another guardian, nothing is tied to the child.
+  version saying the guardian signed it; with the link replaced by one not signed by the child, or one naming another guardian, nothing is tied to the child. The child also makes the file in their own profile, and from their own portfolio, with no signer.
 - `src/lib/ui/shell/start-gate.test.ts`: the layout never starts the app on `/verify`, and starts it once on any other route.
 - `src/lib/platform/android/files.test.ts` and `android/app/src/test/.../SaveAllowListTest.kt`: Android's save picker takes `.fathom-proof` as `application/octet-stream`, and
   each of its three kinds only with its own type.

@@ -25,6 +25,20 @@ describe('openIdbStore commit durability', () => {
       expect(await store.meta('a:strict')).toBe('value');
     } finally { spy.mockRestore(); await store.close(); }
   });
+
+  const fact = (id: string, authored: boolean) => ({ id, wire: '{}', kind: 4460, author: DEVICE, v: null, c: 7, authored, storedAt: 1 }), queued = (ref: string) => ({ id: `event:${ref}`, type: 'event' as const, ref, relays: {}, createdAt: 1 });
+  it.each([
+    ['a fact signed here, with its place in the queue', { events: { put: [fact('mine', true)] }, outbox: { put: [queued('mine')] }, meta: { counter: '7' } }, { durability: 'strict' }],
+    ['the same among others', { events: { put: [fact('theirs', false), fact('mine', true)] }, outbox: { put: [queued('mine')] } }, { durability: 'strict' }],
+    ['a fact signed here where nothing is sent', { events: { put: [fact('mine', true)] }, meta: { counter: '7' } }, undefined],
+    ['a fact that was received', { events: { put: [fact('theirs', false)] } }, undefined],
+    ['a message without a counter that is queued', { events: { put: [fact('message', false)] }, outbox: { put: [queued('message')] } }, undefined],
+    ['how far the sending has got', { outbox: { put: [queued('mine')] } }, undefined],
+  ])('is strict without being asked for what may leave the device under its counter, and for nothing else: %s', async (_what, write, expected) => {
+    const store = await openIdbStore({ factory: new IDBFactory(), devicePubkey: DEVICE }), seen: unknown[] = [], original = IDBDatabase.prototype.transaction;
+    const spy = vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementation(function (this: IDBDatabase, ...args: Parameters<typeof original>) { if (args[1] === 'readwrite') seen.push(args[2]); return original.apply(this, args); });
+    try { await store.commit(write); expect(seen).toEqual([expected]); } finally { spy.mockRestore(); await store.close(); }
+  });
 });
 
 describe('openIdbStore drafts (spec 07 §7)', () => {

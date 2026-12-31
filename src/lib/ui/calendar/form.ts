@@ -52,17 +52,26 @@ export function readCalendarForm(raw: unknown): CalendarForm | null {
 }
 
 /** Moving a start carries an explicitly chosen end by the same duration; raw invalid input remains editable. */
-export function moveCalendarStart(form: CalendarForm, change: { date?: string; time?: string }): CalendarForm {
-  const next = { ...form, startDate:change.date ?? form.startDate, startTime:change.time ?? form.startTime };
+export function moveCalendarStart(form: CalendarForm, change: { date?: string; time?: string; zone?: string; allDay?: boolean }): CalendarForm {
+  const next = { ...form, startDate:change.date ?? form.startDate, startTime:change.time ?? form.startTime, zone:change.zone ?? form.zone, allDay:change.allDay ?? form.allDay };
   if (!form.hasEnd) return next;
   try {
-    if (form.allDay) next.endDate = addDays(form.endDate,daysBetween(form.startDate,next.startDate));
+    if (form.allDay || next.allDay) next.endDate = addDays(form.endDate,daysBetween(form.startDate,next.startDate));
     else {
       const old = wallToInstant({date:form.startDate,time:form.startTime,tz:form.zone});
-      const moved = wallToInstant({date:next.startDate,time:next.startTime,tz:form.zone});
+      const moved = wallToInstant({date:next.startDate,time:next.startTime,tz:next.zone});
       const end = wallToInstant({date:form.endDate,time:form.endTime,tz:form.endZone});
       if (old !== null && moved !== null && end !== null && end > old) { const shifted = instantToWall(end + moved - old,form.endZone); next.endDate = shifted.date; next.endTime = shifted.time; }
     }
   } catch { /* Incomplete dates/zones stay in the draft and are validated on save. */ }
   return next;
+}
+
+/** A review's form: what a post or a file gave, laid over what the form had. Where it gives a start and no end, the end the form had moves with the start. */
+export function withCaptured(form: CalendarForm, fields: Partial<CalendarForm>): CalendarForm {
+  const { startDate, startTime, zone, allDay } = fields;
+  if (fields.hasEnd || !form.hasEnd || !startDate) return { ...form, ...fields };
+  // A zone left blank is for the person to choose: the end is worked out in the one the form had.
+  const moved = moveCalendarStart(form, { date: startDate, time: startTime || undefined, zone: zone || undefined, allDay });
+  return { ...moved, ...fields };
 }

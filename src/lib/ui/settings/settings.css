@@ -185,7 +185,10 @@
   overflow-wrap: anywhere;
 }
 .settings input[type='month'],
-.settings input[type='number'] {
+.settings input[type='number'],
+.settings input[type='url'],
+.settings input:not([type]),
+.settings textarea {
   min-height: var(--target);
   padding: 0.5rem 0.75rem;
   border: 1px solid var(--border);
@@ -222,4 +225,9 @@
   display: block;
   color: var(--text-muted);
   font-size: 0.9375rem;
+}
+.settings .leaves > summary {
+  min-height: var(--target);
+  align-content: center;
+  cursor: pointer;
 }

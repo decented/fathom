@@ -24,7 +24,7 @@ async function harness(count = 65) {
   const inventory: SourceEpochInventory = { plan: { familyId: f.familyId, head: f.record.eventId, person: v.owner, device: f.devices.mumPhone.pubkey,
     vault: v.vaultId, tier: v.tiers.family!, binding: 'ab'.repeat(32), proofEpoch, tierClass: 'family', owner: v.owner, tierName: 'family', readers: null, bindingTier: v.tiers.family!, bindingEpoch: proofEpoch,
     metadata: { config: null, currentRoot: rootFingerprint(v.root), epochs: [...keys.keys()], roots: [rootFingerprint(v.root)], removed: [] }, roots: [rootFingerprint(v.root)] },
-    currentEpoch: epochId(count, v.root), keys, chunks, digest: 'cd'.repeat(32) };
+    currentEpoch: epochId(count, v.root), keys, chunks, digest: 'cd'.repeat(32), left: 0, lacking: 0 };
   const target = { person: f.people.dad.pubkey, device: f.devices.dadPhone.pubkey, binding: 'ef'.repeat(32) };
   const targets: EpochFanoutTargets = { familyId: f.familyId, head: f.record.eventId, sourcePerson: v.owner, sourceDevice: f.devices.mumPhone.pubkey,
     sourceBinding: inventory.plan.binding, tierClass: 'family', owner: v.owner, readers: null, excluded: [], recipients: [target], waitingForBindings: 0, attested: [] };

@@ -36,6 +36,7 @@
             {#if check && when}
               {#if check.checkedAtSec !== null}<p class="help">{t('sync.panel.relayChecked', { time: when(check.checkedAtSec) })}</p>{/if}
               {#if check.paged}<p class="help">{t('sync.panel.relayPaged')}</p>{/if}
+              {#if check.noNotices}<p class="help">{t('sync.panel.relayNoNotices')}</p>{/if}
             {/if}
             {#if target.problem === 'invalid-address'}<p class="problem">{t(personal('storage.invalidAddress', 'solo.storage.invalidAddress'))}</p>{/if}
             {#if aliases.length > 0}

@@ -140,7 +140,7 @@ test('a guardian follows a shared calendar by a pasted code, sees its entries, l
     await expect(page.locator('#event-summary')).toHaveValue('Swim lessons');
     await expect(page.locator('#event-start-date')).toHaveValue(o.swimDay);
     await page.getByRole('button', { name: 'Save event', exact: true }).click();
-    await page.getByRole('dialog').getByRole('button', { name: 'Create audience' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Continue', exact: true }).click();
     await expect(page.getByRole('heading', { level: 1, name: 'Swim lessons' })).toBeVisible();
     const family = new URL(page.url()).pathname;
     expect(family).toMatch(/^\/calendar\/event\//);

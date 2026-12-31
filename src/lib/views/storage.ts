@@ -1,4 +1,5 @@
-import type { Snapshot } from '../core';
+import { type Snapshot, syncBefore } from '../core';
+import { listedDevice, removedHere } from '../core/bindings/signer-only';
 import type { EndpointCodec } from '../core/sync/outbox';
 
 export interface StorageEndpointView {
@@ -75,4 +76,21 @@ export function storageView(snapshot: Snapshot, viewer: string, codec: EndpointC
     return { ...result, relays: [...new Set(storage.relays)].map((value) => invalid('relay', value)),
       media: [...new Set(storage.media)].map((value) => invalid('media', value)) };
   }
+}
+
+/** Whether only the messages to the person can bring this device a version: an adult's device that the record doesn't list, and that isn't removed. */
+export function readsIdentity(snapshot: Snapshot, person: string, device: string): boolean {
+  const { ledger } = snapshot, { record } = ledger;
+  return record.guardians.some((guardian) => guardian.pubkey === person) && !listedDevice(record, person, device) && !removedHere(ledger, device);
+}
+
+/**
+ * The relays "Look for it now" asks (spec 05 §1 "Sync turned off, and on again"), named on the screen before the press; none where it isn't offered. It is offered where the newest version has sync off
+ * and an earlier one had it on, but not on a device removed here, nor to the managing guardian where the record lists no other device of theirs: nobody else can turn sync on, and there it is "Turn on sync".
+ */
+export function relaysToLookAt(snapshot: Snapshot, person: string, device: string): readonly string[] {
+  const { ledger, records } = snapshot, before = syncBefore(records);
+  if (!before || removedHere(ledger, device)) return [];
+  if (ledger.record.managing === person && !(ledger.record.devices[person] ?? []).some((other) => other !== device)) return [];
+  return before.relays;
 }

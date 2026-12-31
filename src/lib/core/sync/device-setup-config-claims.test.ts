@@ -4,7 +4,7 @@ import { buildLedger } from '../model/ledger';
 import { buildModel } from '../model/model';
 import { epochId, rootFingerprint } from '../keys/vault';
 import { foldedConfigItems } from '../keys/vault-configs';
-import { captureDeviceSetupConfigClaims, DeviceSetupHistoryWork } from './device-setup-config-claims';
+import { captureDeviceSetupConfigClaims, DEVICE_SETUP_TARGET_HISTORY_WORK, DeviceSetupHistoryWork } from './device-setup-config-claims';
 import { audienceRecordContent as audience } from '../../app/calendar-audience';
 
 const A = '10'.repeat(16), B = 'f0'.repeat(16), ROOT2 = '42'.repeat(32), ROOT3 = '43'.repeat(32), FP2 = rootFingerprint(ROOT2), FP3 = rootFingerprint(ROOT3);
@@ -104,6 +104,14 @@ describe('canonical selected setup configuration history claims', () => {
     expect(() => work.charge(0)).toThrow(expect.objectContaining({ reason: 'scope-too-large' }));
     const oversized = new DeviceSetupHistoryWork(() => {});
     expect(() => oversized.charge(16385)).toThrow(); expect(() => oversized.visit()).toThrow();
+  });
+
+  it('gives a new device room for the most rows a packet holds, and still ends', () => {
+    // 21 for each row in a proof of one round and 81 in one of four, measured over whole set-ups; more than eight rounds' worth of the most rows is refused.
+    expect(DEVICE_SETUP_TARGET_HISTORY_WORK).toBeGreaterThan(16384 * 21 * 8);
+    const work = new DeviceSetupHistoryWork(() => {}, DEVICE_SETUP_TARGET_HISTORY_WORK); let trials = 0;
+    expect(() => { for (;; trials++) work.charge(16384); }).toThrow(expect.objectContaining({ reason: 'scope-too-large' }));
+    expect(trials).toBe(Math.floor(DEVICE_SETUP_TARGET_HISTORY_WORK / 16384)); expect(trials).toBeLessThan(1000); expect(() => work.visit()).toThrow();
   });
 
   it.each(['root', 'epoch'] as const)('refuses a trailing newline in an actual applied %s fingerprint', kind => {

@@ -1,7 +1,9 @@
 <script lang="ts">
+  import PartFailed from '../shell/PartFailed.svelte';
   import { liveSnapshot } from '../log/live.svelte';
   import { openableProfiles } from '../profile/openable-profiles';
   import { MEMBER_EDIT_FLOW } from '../../app/family';
+  import { focusOnMount, focusWhen } from '../setup/focus';
   import { shell } from '../shell/shell.svelte';
   import { t, type MessageId } from '../t';
   import { beginProblem, whileHeld } from './flow-errors';
@@ -10,6 +12,7 @@
 
   let { member, label }: { member: { pubkey: string; name: string; colour: string }; label?: string } = $props();
   let open = $state(false);
+  let cancelled = $state(false);
   let name = $state('');
   let colour = $state('');
   let busy = $state(false);
@@ -36,6 +39,7 @@
     name = member.name;
     colour = member.colour;
     problem = null;
+    cancelled = false;
     open = true;
   }
 
@@ -76,18 +80,20 @@
   <form onsubmit={save} class="member-editor">
     <div class="field">
       <label for={'member-name-' + member.pubkey}>{t('family.edit.name')}</label>
-      <input id={'member-name-' + member.pubkey} bind:value={name} maxlength="40" required autocomplete="off" />
+      <input id={'member-name-' + member.pubkey} type="text" use:focusOnMount bind:value={name} maxlength="40" required autocomplete="off" />
     </div>
     {#await import('./ColourPicker.svelte') then picker}
       <picker.default {member} people={shell.snap.people} self={member.pubkey === shell.snap.profile?.person} bind:colour />
+    {:catch}
+      <PartFailed />
     {/await}
     <div class="actions">
       <button type="submit" class="primary" disabled={busy || shell.editsHeld}>{t('family.edit.save')}</button>
-      <button type="button" disabled={busy} onclick={() => (open = false)}>{t('common.cancel')}</button>
+      <button type="button" disabled={busy} onclick={() => { cancelled = true; open = false; }}>{t('common.cancel')}</button>
     </div>
   </form>
 {:else}
-  <button type="button" disabled={shell.editsHeld || familyHost.editing !== null} onclick={edit} aria-label={label ?? t('family.edit.actionFor', { name: member.name })}>{label ?? t('family.edit.action')}</button>
+  <button type="button" use:focusWhen={cancelled} disabled={shell.editsHeld || familyHost.editing !== null} onclick={edit} aria-label={label ?? t('family.edit.actionFor', { name: member.name })}>{label ?? t('family.edit.action')}</button>
 {/if}
 <div aria-live="polite">
   {#if changed}

@@ -43,7 +43,7 @@ test('projects and to-dos: create a project, add a to-do in it, tick it, undo th
   await expect(page.getByText('Buy seeds')).toBeVisible();
 });
 
-test('an entry stays personal until its writer accepts the shared project link', async ({ page }) => {
+test('an entry stays personal until its writer shares it by name', async ({ page }) => {
   await firstRun(page, { name: 'Alex', family: true, style: 'journal' });
   await addChildWithProfile(page, { name: 'Sam', birth: '2015-01' });
   await nav(page, '/plan');
@@ -61,20 +61,33 @@ test('an entry stays personal until its writer accepts the shared project link',
   await page.getByRole('button', { name: 'Done', exact: true }).click();
   const project = page.getByRole('button', { name: 'Swimming club', exact: true });
   await project.click();
-  const dialog = page.getByRole('dialog', { name: 'Let the family read this entry?' });
-  await expect(dialog).toContainText('Sam can read it');
-  // A native modal removes the underlying chips from the accessible tree until it closes.
-  await expect(page.locator('.projects button.chip').filter({ hasText: 'Swimming club' })).toHaveAttribute('aria-pressed', 'false');
-  await dialog.getByRole('button', { name: 'Keep it private' }).click();
-  await expect(project).toHaveAttribute('aria-pressed', 'false');
-  await project.click();
-  await dialog.getByRole('button', { name: 'Link it' }).click();
+  // A new entry says who will read it beside its projects, and asks nothing more.
   await expect(project).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.projects').getByText('Sam can read this.')).toBeVisible();
+  await project.click();
+  await expect(project).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('.projects').getByText(/can read this/)).toHaveCount(0);
   await page.getByRole('button', { name: 'Save entry', exact: true }).click();
   await expect(page).toHaveURL(/\/log\/[0-9a-f]+\?saved=1$/);
   await expect(page.getByRole('heading', { name: 'Swimming notes', exact: true })).toBeVisible();
-  await expect(page.getByText('A new swimming milestone.', { exact: true })).toBeVisible();
-  await expect(page.getByText(/Only you can read this/)).toHaveCount(0);
+
+  // Linking the stored one asks at the save, by name.
+  const link = async (): Promise<void> => {
+    await page.getByRole('link', { name: 'Edit entry', exact: true }).click();
+    await page.getByRole('button', { name: 'Done', exact: true }).click();
+    await project.click();
+    await page.getByRole('button', { name: 'Save entry', exact: true }).click();
+  };
+  await link();
+  const dialog = page.getByRole('dialog', { name: 'Share this with Sam?' });
+  await expect(dialog.getByRole('button', { name: 'Keep it private' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Save entry', exact: true })).toBeFocused();
+  await page.getByRole('button', { name: 'Save entry', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Keep it private' }).click();
+  await expect(page).toHaveURL(/\/log\/[0-9a-f]+\?saved=1$/);
+  await expect(page.getByText(/Only you can read this/)).toBeVisible();
 });
 test('the Done step of a plain entry ticks an open to-do and keeps the existing untick action', async ({ page }) => {
   await firstRun(page, { name: 'Riley', style: 'journal' });

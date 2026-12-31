@@ -68,6 +68,14 @@ export function createRecoveryPort(args: RecoveryPortDeps, signer: IdentitySigne
       }
       return out;
     },
+    allRows: async () => { const { events, parked } = await store.readAll(); return [...events, ...parked]; },
+    epochHeld: (owner, tierName, epoch) => {
+      const tier = internals.writeTier(owner, tierName); tier?.key.fill(0);
+      // Also where the current epoch can't be written, as a save under a named one goes there too (save.ts `tierFor`).
+      const tierId = tier?.tierId ?? args.snapshot()?.ledger.record.vaults.find((v) => v.pubkey === owner)?.tiers[tierName], key = tierId === undefined ? null : internals.epochKey?.(tierId, epoch) ?? null; key?.fill(0);
+      return key !== null;
+    },
+    epochNow: (owner, tierName) => { const tier = internals.writeTier(owner, tierName); tier?.key.fill(0); return tier?.epochId ?? null; },
     deletedRows: (author) => store.deletedRows(author),
     latestRelaySec: () => latestRelaySec(store),
     restoreIncomplete: async () => (await store.meta(RESTORE_MARKER)) !== null,
@@ -78,7 +86,7 @@ export function createRecoveryPort(args: RecoveryPortDeps, signer: IdentitySigne
       return vault !== undefined && (args.ring()?.hasCurrentRoot(vault.vaultId) ?? false);
     },
     writeTierHeld: (vaultOwner, tierName) => {
-      const t = args.ring()?.writeTier(vaultOwner, tierName);
+      const t = args.ring()?.writeTier(vaultOwner, tierName, undefined, args.snapshot()?.ledger);
       t?.key.fill(0);
       return t !== null && t !== undefined;
     },

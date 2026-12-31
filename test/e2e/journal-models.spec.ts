@@ -23,7 +23,7 @@ test('a writer sees the exact request, chooses each feature model and keeps thei
 }) => {
   test.slow();
   const uploads: Buffer[] = [];
-  let localQuestionsUnavailable = false;
+  let localQuestionsUnavailable = false, localQuestionsMalformed = false;
   const bodies: { model: string; messages: { role: string; content: string }[] }[] = [];
   const server = createServer(selfSignedTls(), async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -68,7 +68,8 @@ test('a writer sees the exact request, chooses each feature model and keeps thei
         : body.model === 'questions'
           ? { ...suggestions, say: 'What did you notice about the kite?', done: false }
         : { ...suggestions, title: 'Kite day', summary: 'The writer built and flew a kite.' };
-    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }] }));
+    const content = localQuestionsMalformed && body.model === 'questions' ? 'Here is a question: what next?' : JSON.stringify(reply);
+    res.end(JSON.stringify({ choices: [{ message: { content } }] }));
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   try {
@@ -113,7 +114,7 @@ test('a writer sees the exact request, chooses each feature model and keeps thei
     await page.getByRole('button', { name: 'Keep suggested title and summary' }).click();
     expect(bodies.map((b) => b.model)).toEqual(['questions', 'summaries']);
     expect(bodies[1]!.messages[1]!.content).toContain('It flew over the field.');
-    await page.getByRole('button', { name: /^(Record entry|Save entry|Save note)$/ }).click();
+    await page.getByRole('button', { name: /^(Save log entry|Save entry|Save note)$/ }).click();
     // The saved entry's own page, as below: a nav before the save moves on is overridden by it (seen on hosted CI).
     await expect(page).toHaveURL(/\/log\/[0-9a-f]+\?saved=1$/);
     await expect(page.getByRole('heading', { name: 'Kite day' })).toBeVisible();
@@ -160,14 +161,27 @@ test('a writer sees the exact request, chooses each feature model and keeps thei
     await page.getByRole('button', { name: 'Use model', exact: true }).click();
     await expect(page.getByRole('status').filter({ hasText: 'Saved.' })).toBeVisible();
 
-    localQuestionsUnavailable = true;
+    localQuestionsMalformed = true;
     await nav(page, '/log');
     await page.locator('a[href="/log/new?guided=1"]').click();
     await page.locator('#guide-answer').fill('I walked along the river.');
     const hostedFallback = page.getByRole('button', { name: 'Use fallback hosted-questions', exact: true });
     await expect(hostedFallback).toHaveCount(0);
     expect(bodies.map(({ model }) => model)).toEqual(['questions', 'summaries']);
+    // A reply that isn't in the form asked for is dropped without a word (spec 12 §4), and the other model is offered all the same.
     await page.getByRole('button', { name: 'Use questions', exact: true }).click();
+    await expect(hostedFallback).toBeVisible();
+    await expect(page.locator('.model [role=status]')).toHaveText('');
+    await expect(page.locator('#guide-answer')).toHaveValue('I walked along the river.');
+    bodies.pop();
+    // Writing on withdraws the offer; a request that fails says so, and makes it again.
+    localQuestionsMalformed = false;
+    localQuestionsUnavailable = true;
+    await page.locator('#guide-answer').fill('I walked along the river');
+    await expect(hostedFallback).toHaveCount(0);
+    await page.locator('#guide-answer').fill('I walked along the river.');
+    await page.getByRole('button', { name: 'Use questions', exact: true }).click();
+    await expect(page.locator('.model [role=status]')).not.toHaveText('');
     await expect(hostedFallback).toBeVisible();
     await expect(page.getByText(/Writing service · hosted-questions · Cloud/)).toBeVisible();
     await expectNoSeriousViolationsInBothSchemes(page, 'guided session, the hosted fallback offered');

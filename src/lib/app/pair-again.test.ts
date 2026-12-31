@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { clientKeyFromSecret, toHex, utf8 } from '../core';
+import { clientKeyFromSecret, fromHex, toHex, utf8 } from '../core';
 import { insecureSeededRng } from '../core/ports';
 import { npubShort } from '../views';
 import { SESSION_KEY_NAME, SIGNER_KEY_NAME } from './key-names';
-import { type PairAgainContext, type PairAgainPorts, runPairAgain } from './pair-again';
+import { type PairAgainContext, type PairAgainPorts, runPairAgain, stagedSlots } from './pair-again';
 import type { SessionSigner } from './runtime-ports';
 
 const PERSON = 'cd'.repeat(32);
@@ -268,5 +268,35 @@ describe('a give-up and a commit that meet', () => {
     expect(h.logouts).toBe(0);
     // The failed first check and the one retry that began the commit: the second press joined it and asked nothing.
     expect(checks()).toBe(2);
+  });
+});
+
+// A link that is replaced while it may still be good (a removal waits for a signer that doesn't answer, spec 01 §2).
+describe('a new link in the place of one that is there', () => {
+  const OLD_LINK = 'bunker://' + 'ef'.repeat(32) + '?relay=wss%3A%2F%2Frelay.example', text = (value: Uint8Array | undefined) => value === undefined ? null : new TextDecoder().decode(value);
+  const replacing = () => {
+    const h = harness(), order: string[] = [], seen = { ...h.ks }; h.slots.set(SESSION_KEY_NAME, otherValue()); h.slots.set(SIGNER_KEY_NAME, utf8(OLD_LINK));
+    h.ks.put = async (name, value) => { order.push(`put ${name}`); await seen.put(name, value); }; h.ks.delete = async (name) => { order.push(`delete ${name}`); await seen.delete(name); };
+    return { h, order, ctx: { ...h.ctx, ks: stagedSlots(h.ks) }, old: () => sameKey(h.slots) && text(h.slots.get(SIGNER_KEY_NAME)) === OLD_LINK };
+  };
+  it('the old one stays as it is until the new one is made and checked, then both slots change together', async () => {
+    const x = replacing(); let client = ''; const kept: boolean[] = [];
+    const r = await runPairAgain(x.ctx, { pair: async (key) => { client = key.pubkey; kept.push(x.old()); return { signer: x.h.signer, bunkerUri: BUNKER }; }, checkAllowAlways: async () => { kept.push(x.old()); } });
+    expect({ r, kept, attached: x.h.attached, order: x.order }).toEqual({ r: { ok: true }, kept: [true, true], attached: 1, order: [`delete ${SIGNER_KEY_NAME}`, `put ${SESSION_KEY_NAME}`, `put ${SIGNER_KEY_NAME}`] });
+    expect(text(x.h.slots.get(SIGNER_KEY_NAME))).toBe(BUNKER); expect(clientKeyFromSecret(fromHex(text(x.h.slots.get(SESSION_KEY_NAME))!, 32)).pubkey).toBe(client);
+  });
+  it('an attempt that fails, is given up, or reaches someone else leaves it as it was, and writes nothing', async () => {
+    const other = { ...harness().signer, pubkey: 'dd'.repeat(32), close: () => undefined, logout: async () => undefined } as unknown as SessionSigner;
+    const failing = replacing(); expect(await runPairAgain(failing.ctx, { pair: async () => { throw Object.assign(new Error('x'), { name: 'TimeoutError' }); }, checkAllowAlways: async () => undefined })).toMatchObject({ ok: false, reason: 'pairing-failed' });
+    const someone = replacing(); expect(await runPairAgain(someone.ctx, { pair: async () => ({ signer: other, bunkerUri: BUNKER }), checkAllowAlways: async () => undefined })).toMatchObject({ ok: false, reason: 'different-identity' });
+    const stopped = replacing(), r = await runPairAgain(stopped.ctx, { pair: async () => ({ signer: stopped.h.signer, bunkerUri: BUNKER }), checkAllowAlways: async () => { throw Object.assign(new Error('x'), { name: 'SignerRejected' }); } });
+    if (r.ok || !('retry' in r)) throw new Error('expected stuck'); await r.cancel();
+    for (const x of [failing, someone, stopped]) expect({ old: x.old(), order: x.order, attached: x.h.attached }).toEqual({ old: true, order: [], attached: 0 });
+  });
+  it('a write that fails puts it back, and the connection that was made is named', async () => {
+    const x = replacing(), put = x.h.ks.put; let failed = false;
+    x.h.ks.put = async (name, value) => { if (name === SIGNER_KEY_NAME && !failed) { failed = true; throw new Error('full'); } await put(name, value); };
+    const r = await runPairAgain(x.ctx, { pair: async () => ({ signer: x.h.signer, bunkerUri: BUNKER }), checkAllowAlways: async () => undefined });
+    expect(r).toMatchObject({ ok: false, reason: 'pairing-failed', disconnect: { shortNpub: expect.any(String) as string } }); expect({ failed, old: x.old(), logouts: x.h.logouts, attached: x.h.attached }).toEqual({ failed: true, old: true, logouts: 1, attached: 0 });
   });
 });

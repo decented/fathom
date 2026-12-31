@@ -34,7 +34,7 @@ test('media on the desktop shell: fetch a photo from a media server, show it, up
     desktop.answer(seed.path);
     await desktop.run(`await desk.click('button', /Choose your file/);
       await desk.until(() => /\\.fathom \\(/.test(desk.text()), 'the chosen file', 30000);
-      await desk.click('button', /^\\s*Restore\\s*$/);
+      await desk.click('button', /^\\s*Restore\\s*$/); await desk.click('button', /^\\s*Restore it\\s*$/);
       await desk.until(() => [...document.querySelectorAll('h1')].some((h) => /^Today/.test(h.textContent)), 'Today', 120000);
       await desk.until(() => !/Finishing your restore|could not be finished/.test(desk.text()), 'the restore recovery', 60000); return true;`, 240_000);
 

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ADA, addChild, familyWorld, SAM } from '../../../test/fakes/family-world';
+import { SignerUnavailable } from '../../../test/fake-signer';
+import { ADA, addChild, familyWorld, listDevice, SAM } from '../../../test/fakes/family-world';
 import { browserEndpointCodec } from '../platform/browser/sync-endpoint';
 import { newDeviceKey, type DeviceKey } from '../core/events/fact-event';
 import { OpeningScope } from '../core/opening';
@@ -9,7 +10,7 @@ import { parseChildDeviceSetupQr } from '../core/sync/device-setup-qr';
 import { proveChildDeviceSetup } from '../core/sync/child-device-setup';
 import { memoryStore } from '../core/store/memory';
 import { installChildDevice } from './child-device-setup';
-import { removeChildDevice } from './child-devices';
+import { finishChildRemovals, removeChildDevice, unsignedChildRemovals } from './child-devices';
 import { familyFact, latestRecordEvent, nextRecord, signRecord } from './records';
 import type { ProfileSession } from './runtime';
 import { pendingRotations } from './tier-rotation';
@@ -21,8 +22,8 @@ import { itemKey } from '../core/model/context';
 
 const RELAYS = ['wss://relay.one.example', 'wss://relay.two.example'];
 
-async function guardianWithChild() {
-  const w = familyWorld({ outboxEndpoints: browserEndpointCodec });
+async function guardianWithChild(approve?: (req: { kind?: number }) => boolean) {
+  const w = familyWorld({ outboxEndpoints: browserEndpointCodec, ...(approve ? { approve } : {}) });
   const row = await w.setUpGuardian(undefined, { lock: false });
   const s = await w.open(w.main.runtime, row);
   await addChild(w, s, 'sam', { ...SAM, profile: undefined });
@@ -47,6 +48,7 @@ async function bind(s: ProfileSession, w: ReturnType<typeof familyWorld>, child:
   if (confirmed.kind !== 'bound') throw new Error('confirm refused: ' + confirmed.reason);
   const packet = await f.childDeviceSetupPacket(issued.ceremony);
   if (packet.kind !== 'packet') throw new Error('packet refused: ' + packet.reason);
+  await listDevice(w, s, child, target.pubkey);
   return { qr, target, packet };
 }
 
@@ -91,6 +93,7 @@ describe('removing a child\'s device over relays (M4 task 10)', () => {
     const scope = new OpeningScope();
     const proof = proveChildDeviceSetup({ qr: stays.qr, device: stays.target, wires: stays.packet.wires, scope });
     const installed = await installChildDevice({ db: w.db, rng: w.rng, clock: w.clock, locks: w.locks, keyStoreFor: w.keyStoreFor,
+      deleteStore: async () => { throw new Error('nothing is replaced here'); },
       openStore: async (device) => { if (!w.stores.has(device)) w.stores.set(device, memoryStore()); return w.stores.get(device)!; } }, { qr: stays.qr, device: stays.target, proof });
     scope.cancel();
     if (!installed.ok) throw new Error(installed.reason);
@@ -135,6 +138,57 @@ describe('removing a child\'s device over relays (M4 task 10)', () => {
     expect(cf.canReadEpoch(ownTier, `e2-${childFp8}`)).toBe(true);
     expect(cf.canReadEpoch(familyTier, `e2-${mineFp8}`)).toBe(true);
     await cs.close();
+  });
+
+  it('isn\'t finished until the guardian has signed it too: known after a reload, finished by itself then, and a refused request is made again only by hand (02 §4)', async () => {
+    let answer = false, asked = 0;
+    const { w, s, row, child } = await guardianWithChild((req) => { if (req.kind !== 4469) return true; asked++; return answer; }), gone = await bind(s, w, child);
+    const by = () => s.fathom().snapshot()!.ledger.devices.get(gone.target.pubkey)!.by, owed = () => unsignedChildRemovals(s.fathom().snapshot()!, row.device, row.person);
+    const remove = () => s.withHost((host) => removeChildDevice(host, { db: w.db, confirm: async () => true }, { device: gone.target.pubkey }, new AbortController().signal));
+    expect(await remove()).toEqual({ status: 'refused', detail: 'removal-not-signed' });
+    expect({ by: by(), owed: owed(), asked }).toEqual({ by: 'device', owed: [gone.target.pubkey], asked: 1 });
+    expect(pendingRotations(s.fathom().snapshot(), row.person, () => true), 'the keys have moved on').toEqual([]);
+    expect(await s.withHost((host) => finishChildRemovals(host, new AbortController().signal))).toEqual({ status: 'refused', detail: 'removal-not-signed' });
+    expect(asked).toBe(1);
+    answer = true;
+    expect(await remove()).toEqual({ status: 'done' });
+    expect({ by: by(), owed: owed(), readable: await s.fathom().removalReadable(gone.target.pubkey, child) }).toEqual({ by: 'identity', owed: [], readable: true });
+    await s.close();
+  });
+
+  it('more that comes in while the question is open isn\'t asked about again where it said that some may be lost', async () => {
+    const { w, s, child } = await guardianWithChild(), gone = await bind(s, w, child), there = familyWorld({ seed: 'there' }), scope = new OpeningScope();
+    // Sam's own phone, on which something is written that no batch covers yet.
+    const proof = proveChildDeviceSetup({ qr: gone.qr, device: gone.target, wires: gone.packet.wires, scope });
+    const installed = await installChildDevice({ db: there.db, rng: there.rng, clock: w.clock, locks: there.locks, keyStoreFor: there.keyStoreFor,
+      deleteStore: async () => { throw new Error('nothing is replaced here'); },
+      openStore: async (device) => { if (!there.stores.has(device)) there.stores.set(device, memoryStore()); return there.stores.get(device)!; } }, { qr: gone.qr, device: gone.target, proof });
+    scope.cancel(); if (!installed.ok) throw new Error(installed.reason);
+    const cs = await there.open(there.tab().runtime, installed.profile);
+    expect((await cs.fathom().save({ vaultOwner: child, tierName: 'own', content: { type: 'entry', item: '8'.padStart(32, '0'), op: 'create', set: { date: '2026-10-30', mode: 'write', text: 'den' } } })).ok).toBe(true);
+    const wires = (await there.store(installed.profile).events()).filter((e) => e.author === gone.target.pubkey).map((e) => JSON.parse(e.wire) as unknown); await cs.close();
+    const asked: unknown[] = [];
+    await s.withHost((host) => removeChildDevice(host, { db: w.db, confirm: async (r) => { asked.push('unread' in r && r.unread, 'count' in r && r.count); await host.fathom().receive(wires); return true; } }, { device: gone.target.pubkey }, new AbortController().signal));
+    expect(asked).toEqual(['short', 0]);
+    await s.close();
+  });
+
+  it('a batch made before the removal is saved first: the removal asks for its own, and the keys move on in the same step', async () => {
+    const { w, s, row, child } = await guardianWithChild(), gone = await bind(s, w, child);
+    await s.settled();
+    await s.withHost(async (host) => {
+      const f = host.fathom(), signer = host.signer as { signEvent(t: { kind: number }): Promise<unknown> }, real = signer.signEvent;
+      // My Signet doesn't answer for the batch over what is written first, so that batch stays in the queue as it is.
+      signer.signEvent = async (t) => { if (t.kind === 4461) throw new SignerUnavailable('asleep'); return real.call(signer, t); };
+      expect((await f.save({ vaultOwner: row.person, tierName: 'private', content: { type: 'entry', item: '7'.padStart(32, '0'), op: 'create', set: { date: '2026-10-30', mode: 'write', text: 'before' } } })).ok).toBe(true);
+      expect((await f.requestBatch())?.state).toBe('requested');
+      signer.signEvent = real; w.clock.advance(301_000);
+      expect(await removeChildDevice(host, { db: w.db, confirm: async () => true }, { device: gone.target.pubkey }, new AbortController().signal)).toEqual({ status: 'done' });
+      const own = [...f.snapshot()!.ledger.facts.values()].filter((x) => x.author === row.device && (x.content.set?.['removal'] as { by?: string } | undefined)?.by === 'device');
+      expect(own.map((x) => x.batchN !== null)).toEqual([true]);
+      expect(pendingRotations(f.snapshot(), row.person, () => true)).toEqual([]);
+    });
+    await s.close();
   });
 
   it('one child\'s scope that cannot be staged holds up only itself: the other child\'s wraps are staged and the failure is reported', async () => {
@@ -189,19 +243,25 @@ describe('removing a child\'s device over relays (M4 task 10)', () => {
     const scope = new OpeningScope();
     const proof = proveChildDeviceSetup({ qr: stays.qr, device: stays.target, wires: stays.packet.wires, scope });
     const installed = await installChildDevice({ db: w.db, rng: w.rng, clock: w.clock, locks: w.locks, keyStoreFor: w.keyStoreFor,
+      deleteStore: async () => { throw new Error('nothing is replaced here'); },
       openStore: async (device) => { if (!w.stores.has(device)) w.stores.set(device, memoryStore()); return w.stores.get(device)!; } }, { qr: stays.qr, device: stays.target, proof });
     scope.cancel();
     if (!installed.ok) throw new Error(installed.reason);
+    await s.fathom().ensureRecordFanout({ expectedRecord: s.fathom().snapshot()!.ledger.record.eventId });
     const { withChild: withSam, without } = await audiences(s, w, row.person, child);
     const f = s.fathom(), before = new Set((await w.store(row).events()).map((event) => event.id));
     expect(await f.ensureChildEpochFanout({ expectedRecord: f.snapshot()!.ledger.record.eventId })).toMatchObject({ kind: 'committed' });
     const fresh = (await w.store(row).events()).filter((event) => !before.has(event.id) && event.kind === 1059).map((event) => event.wire);
+    await f.ensureRecordFanout({ expectedRecord: f.snapshot()!.ledger.record.eventId });
+    const records = (await w.store(row).events()).filter((event) => event.kind === 1059 && !fresh.includes(event.wire) && (JSON.parse(event.wire) as { tags: string[][] }).tags.some((tag) => tag[1] === stays.target.pubkey)).map((event) => event.wire);
     const tiers = new Set(opened(fresh, stays.target).map((d) => d.tier));
     expect(tiers.has(withSam)).toBe(true);
     expect(tiers.has(without)).toBe(false);
     await s.close();
     await w.main.runtime.closeProfile();
     const cs = await w.open(w.tab().runtime, installed.profile), cf = cs.fathom(), fp8 = cf.snapshot()!.ledger.record.vaults.find((v) => v.pubkey === row.person)!.rootFp.slice(0, 8);
+    // The records since its set-up come first: the one that lists the device, then the one with the audiences.
+    for (const wire of [...records, ...records]) await cf.acceptDeviceRecordEnvelope(wire, { expectedRecord: cf.snapshot()!.ledger.record.eventId });
     for (const wire of fresh) await cf.acceptDeviceEpochEnvelope(wire, { expectedRecord: cf.snapshot()!.ledger.record.eventId });
     expect(cf.canReadEpoch(withSam, `e1-${fp8}`)).toBe(true);
     expect(cf.canReadEpoch(without, `e1-${fp8}`)).toBe(false);

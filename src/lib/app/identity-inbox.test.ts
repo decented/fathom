@@ -10,7 +10,7 @@ import { fakeClock } from '../../../test/fake-signer/clock';
 import { createNegentropyResponder } from '../../../test/e2e/fixtures/negentropy-responder';
 import { itemKey, type Fathom } from '../core';
 import type { FiniteFactReceiveSummary } from './finite-receive';
-import { createIdentityInbox, INBOX_BACKOFF_SEC, INBOX_ROOT_GRACE_SEC, INBOX_GONE_KEPT, INBOX_JUNK_KEPT, INBOX_NEWEST_PER_PASS, INBOX_SETTLED_MAX, INBOX_SHELF_KEPT, INBOX_UNPARKED_PER_PASS, pruneSettled, INBOX_MAX_TRIES, INBOX_NEG_RETRY_SEC, INBOX_OPEN_PER_PASS, INBOX_PAGE, INBOX_PAGES, INBOX_SIGNER_PARK_SEC, INBOX_SIGNER_WAIT_MS, INBOX_WRAP_MAX_BYTES, readInboxProgress, type InboxProgress } from './identity-inbox';
+import { createIdentityInbox, RECEIVE_ONLY_HOOKS, INBOX_BACKOFF_SEC, INBOX_EARLIER_PER_DAY, INBOX_ROOT_GRACE_SEC, INBOX_GONE_KEPT, INBOX_JUNK_KEPT, INBOX_NEWEST_PER_PASS, INBOX_SETTLED_MAX, INBOX_SHELF_KEPT, INBOX_UNPARKED_PER_PASS, pruneSettled, INBOX_MAX_TRIES, INBOX_NEG_RETRY_SEC, INBOX_OPEN_PER_PASS, INBOX_PAGE, INBOX_PAGES, INBOX_SIGNER_PARK_SEC, INBOX_SIGNER_WAIT_MS, INBOX_WRAP_MAX_BYTES, readInboxProgress, type InboxLook, type InboxPress, type InboxProgress } from './identity-inbox';
 import { type IdentityWrapHooks, WRAP_OVERLAP_SEC } from './wrap-router';
 import { buildBatchTemplate } from '../core/batches/batch';
 import { wireJson } from '../core/events/wire';
@@ -47,11 +47,13 @@ interface Options {
   signer?: (wire: string) => 'ok' | 'refuse' | 'hang';
   adult?: boolean;
   /** A root lock's judgement: installed, `not-current`, or `sender-not-a-root-holder` (from `SENDER`, a device key no one has bound). */
-  outcome?: (wire: string) => 'done' | 'retry' | 'sender';
+  outcome?: (wire: string) => 'done' | 'retry' | 'sender' | 'unlisted';
   /** No other device of this person is bound (by default one is, so a device delivery of a missing root could be on its way). */
   alone?: boolean;
   /** Root hellos to a managing guardian who also holds the vault's roots: `root-not-held` until another wrap (its root lock) is accepted, which moves key access. */
   hello?: (wire: string) => boolean;
+  /** Whether the record lists the device a root hello came from (by default it does). */
+  helloListed?: () => boolean;
   /** Spec 05 §6 "only when missing": this device's key (given, the gate applies; omitted, every wrap is opened, as before), who manages the family (default this
    * person), whether the directory lists this device, whether the record names a root of this person's (`VAULT`, `ROOT`) and whether this device holds it, the
    * wraps whose root lock installs that root, and the wraps this device staged itself (its outbox rows). */
@@ -72,39 +74,56 @@ interface Options {
   pairedAt?: () => number | null;
   /** When the person last pressed to ask the signer ("Open My Signet", seconds). */
   pressedAt?: () => number | null;
+  /** The wraps this session still holds that wait on the signer (a press's pass opens them with no relay read). */
+  kept?: Map<string, string>;
+  /** The person's press to have what waits opened. */
+  waitingFor?: () => InboxPress | null;
   /** While this gives a promise, every relay read waits for it first (a slow relay, or one Fathom hides during). */
   readGate?: () => Promise<void> | null;
   /** Wraps that carry a setup hello (06 §5 (d)): its signed inner event and sender, handed to the `setup` hook. */
+  soon?: boolean;
   setupHello?: (wire: string) => { inner: string; from: string } | null;
   setup?: NonNullable<IdentityWrapHooks['setup']>;
+  /** The devices the person said no to. */
+  declined?: NonNullable<IdentityWrapHooks['declined']>;
   /** Other members' devices the record lists, and the identity removals the ledger holds (`ledger.identityCuts(device, person)`, keyed by `cutKey`): both may change between passes. */
   listedFor?: Record<string, string[]>;
   cuts?: Set<string>;
+  /** The members whose new device this one follows because of a waiting hello (`followedKeys`); it may change between passes. */
+  followed?: Set<string>;
+  /** Whose facts this device can't open (`ledger.unopened`); it may change between passes. */
+  shut?: Set<string>;
+  /** The epochs of the vault under which something lies here that has no key (`ledger.unopenedEpochs`), and roots that an earlier version of the record names; both may change between passes. */
+  keyless?: Set<string>;
+  earlier?: string[];
+  /** The root that a wrap brings, installed when it is opened. */
+  brings?: (wire: string) => string | undefined;
 }
 function harness(options: Options = {}) {
   const clock = fakeClock(NOW * 1000);
   const relays = options.relays ?? { [R1]: [], [R2]: [] };
   const reads: { endpoint: string; filter: Record<string, unknown> }[] = [], compared: string[] = [], opened: string[] = [], received: unknown[] = [];
   let readWaiting = false;
+  let look: InboxLook | null = null;
   let saved: InboxProgress | null = null, record = 'e'.repeat(64), access = 's:0';
-  const devices = new Map<string, { device: string; person: string; bindingFactId: string; cut: string | null }>(), conflicts = new Set<string>();
+  const devices = new Map<string, { device: string; person: string; bindingFactId: string; cut: string | null; cuts: never[] }>(), conflicts = new Set<string>();
   const tokens = new Map<object, string>(), indexes = new WeakMap<string[], Map<string, string>>();
   // The roots this device holds, the record's root, and the newest root named (by the record or a `vault.config` successor note): a root lock installs that one.
   const held = new Set<string>(options.rootHeld ? [ROOT] : []), items = new Map<string, unknown>(), facts = new Map<string, unknown>(), status = new Map<string, unknown>();
   let recordRoot = ROOT, recordN = 1, latest = ROOT;
   const rootHeld = (): boolean => held.has(latest);
-  if (!options.alone) devices.set(OTHER, { device: OTHER, person: PERSON, bindingFactId: 'f'.repeat(64), cut: null });
+  if (!options.alone) devices.set(OTHER, { device: OTHER, person: PERSON, bindingFactId: 'f'.repeat(64), cut: null, cuts: [] });
   if (options.signerOnly && options.device) {
     facts.set('f0', { id: 'f0', content: { type: 'device', item: 'i0', op: 'create' }, vaultOwner: PERSON, author: options.device });
     facts.set('f1', { id: 'f1', content: { type: 'device', item: 'i0', op: 'edit', set: { signer_only: true } }, vaultOwner: PERSON, author: options.device });
     status.set('f1', { kind: 'accepted' });
-    devices.set(options.device, { device: options.device, person: PERSON, bindingFactId: 'f0', cut: null });
+    devices.set(options.device, { device: options.device, person: PERSON, bindingFactId: 'f0', cut: null, cuts: [] });
   }
   const core = {
-    person: PERSON, writable: true, get keyAccessRevision() { return access; },
-    snapshot: () => ({ ledger: { record: { eventId: record, storage: { mode: 2 }, guardians: options.adult === false ? [] : [{ pubkey: PERSON }], children: [],
+    person: PERSON, writable: true, get keyAccessRevision() { return access; }, followedKeys: () => [...options.followed ?? []].map(member => ({ member, device: '4'.repeat(64) })),
+    snapshot: () => ({ records: (options.earlier ?? []).map(rootFp => ({ vaults: [{ pubkey: PERSON, vaultId: VAULT, rootFp }] })), ledger: { unopened: () => new Set(options.shut ?? []), unopenedEpochs: () => new Set(options.keyless ?? []), record: { eventId: record, storage: { mode: 2 }, guardians: options.adult === false ? [] : [{ pubkey: PERSON }], children: [],
       managing: options.managing ?? PERSON, handoverTo: options.handover ?? null, devices: { ...options.listedFor, [PERSON]: options.listed === false || !options.device ? [] : [options.device] },
-      vaults: options.vault ? [{ pubkey: PERSON, vaultId: VAULT, rootFp: recordRoot, rootN: recordN, tiers: {} }] : [] }, devices, conflicts, facts, status,
+      vaults: options.vault ? [{ pubkey: PERSON, vaultId: VAULT, rootFp: recordRoot, rootN: recordN, tiers: options.keyless ? { private: 'a'.repeat(32) } : {} }] : [] }, devices, conflicts, facts, status,
       identityCuts: (device: string, person: string) => options.cuts?.has(cutKey(person, device)) ? ['1:x'] : [] },
       model: { items } }),
     outbox: () => ({ read: async () => ({ configuration: { mode: 2, revision: 'c', relays: Object.keys(relays).map(id => ({ id, url: id, aliases: [id] })), media: [], invalid: [] },
@@ -123,10 +142,12 @@ function harness(options: Options = {}) {
       const setup = options.setupHello?.(wire);
       if (setup) return { kind: 'setup', ...setup };
       if (options.hello?.(wire)) return { kind: 'root-hello', hello: { vaultId: VAULT, rootFp: ROOT, n: 2, from: 'd'.repeat(64) },
-        verdict: rootHeld() ? { ok: true, vaultId: VAULT, rootFp: ROOT, n: 2 } : { ok: false, reason: 'root-not-held' } };
+        verdict: options.helloListed?.() === false ? { ok: false, reason: 'sender-not-listed' } : rootHeld() ? { ok: true, vaultId: VAULT, rootFp: ROOT, n: 2 } : { ok: false, reason: 'root-not-held' } };
       const outcome = options.outcome?.(wire) ?? 'done';
       if (outcome === 'sender') return { kind: 'root', lock: { vaultId: VAULT, rootFp: ROOT, from: SENDER }, result: { ok: false, reason: 'sender-not-a-root-holder' } };
+      if (outcome === 'unlisted') return { kind: 'root', lock: { vaultId: VAULT, rootFp: ROOT, from: SENDER }, result: { ok: false, reason: 'sender-not-listed' } };
       if (outcome === 'retry') return { kind: 'root', lock: { vaultId: VAULT, rootFp: ROOT, from: 'd'.repeat(64) }, result: { ok: false, reason: 'not-current' } };
+      const root = options.brings?.(wire); if (root) { held.add(root); access += '+'; }
       if ((options.hello || options.installs?.(wire)) && !rootHeld()) { held.add(latest); access += '+'; }
       return { kind: 'root', lock: { vaultId: VAULT, rootFp: ROOT, from: 'd'.repeat(64) }, result: { ok: true, vaultId: VAULT, rootFp: ROOT } };
     }),
@@ -176,11 +197,11 @@ function harness(options: Options = {}) {
   };
   const release = vi.fn();
   const panel: ({ opened: number; total: number } | null)[] = [];
-  const run = async (during?: (inbox: ReturnType<typeof createIdentityInbox>) => Promise<void>) => {
+  const run = async (during?: (inbox: ReturnType<typeof createIdentityInbox>) => Promise<void>, quick = false) => {
     const inbox = createIdentityInbox({ current: () => core, clock, timers: clock, acquireNetwork: async () => ({ release }), load: async () => transport as never,
-      progress: { read: async () => saved, write: async value => { saved = structuredClone(value); } }, report: state => panel.push(state), hooks: { rootHello: async () => 'done', ...(options.setup ? { setup: options.setup } : {}) },
-      ...(options.device ? { device: options.device } : {}), ...(options.connected ? { signer: { connected: options.connected, pairedAt: options.pairedAt ?? (() => null), ...(options.pressedAt ? { pressedAt: options.pressedAt } : {}) } } : {}),
-      onError: error => { throw error; } });
+      progress: { read: async () => saved, write: async value => { saved = structuredClone(value); } }, report: state => panel.push(state), looked: value => { look = value; }, ...(quick ? { quick } : {}), ...(options.soon ? { soon: true } : {}), hooks: { rootHello: async () => 'done', ...(options.setup ? { setup: options.setup } : {}), ...(options.declined ? { declined: options.declined } : {}) },
+      ...(options.device ? { device: options.device } : {}), ...(options.connected ? { signer: { connected: options.connected, pairedAt: options.pairedAt ?? (() => null), ...(options.pressedAt ? { pressedAt: options.pressedAt } : {}), ...(options.waitingFor ? { waitingFor: options.waitingFor } : {}) } } : {}),
+      ...(options.kept ? { kept: options.kept } : {}), onError: error => { throw error; } });
     inbox.start();
     if (during) await during(inbox);
     const result = await inbox.operation.result; await inbox.operation.settled;
@@ -188,14 +209,18 @@ function harness(options: Options = {}) {
   };
   const tryOf = (wire: string) => saved?.tries.find(([id]) => id === idOf(wire));
   const settledIds = () => new Set(saved?.settled.map(([, id]) => id));
-  return { readWaiting: () => readWaiting, core, transport, reads, compared, opened, received, panel, release, run, clock, progress: () => saved, tryOf, settledIds,
-    setProgress(value: unknown) { saved = value as InboxProgress; }, changeRecord() { record = 'f'.repeat(64); }, devices, conflicts,
+  return { look: () => look, relays: relays as Record<string, string[]>, now: () => clock.nowSeconds(), readWaiting: () => readWaiting, core, transport, reads, compared, opened, received, panel, release, run, clock, progress: () => saved, tryOf, settledIds,
+    setProgress(value: unknown) { saved = value as InboxProgress; }, changeRecord(to = 'f') { record = to.repeat(64); }, devices, conflicts, facts,
     setAccess(value: string) { access = value; }, installRoot() { held.add(latest); access += '+'; }, dropRoot() { held.clear(); }, after: (seconds: number) => clock.advance(seconds * 1000),
     /** A re-root to `rootFp` (count 2), named by the record, or only by the accepted `vault.config` successor note (04 §6 step 4: before the record does). */
     reroot(rootFp: string, by: 'record' | 'config') {
       latest = rootFp;
       if (by === 'record') { recordRoot = rootFp; recordN = 2; record = 'f'.repeat(64); }
-      else items.set(itemKey(PERSON, VAULT, 'vault.config'), { result: { state: { fields: { vault: VAULT, tiers: {}, roots: { [ROOT]: { current: false, n: 1 }, [rootFp]: { current: true, n: 2 } } }, tombstoned: false, factIds: ['c'.repeat(64)] } } });
+      else {
+        const fields = { vault: VAULT, tiers: {}, roots: { [ROOT]: { current: false, n: 1 }, [rootFp]: { current: true, n: 2 } } }, id = 'c'.repeat(64);
+        items.set(itemKey(PERSON, VAULT, 'vault.config'), { result: { state: { fields, tombstoned: false, factIds: [id] } } });
+        facts.set(id, { id, l: '1', content: { type: 'vault.config', item: VAULT, op: 'create', set: fields }, vaultOwner: PERSON, author: OTHER });
+      }
     } };
 }
 
@@ -364,15 +389,78 @@ describe('identity inbox (spec 05 §6)', () => {
     // A new session (key access moves), a root installed, another device bound, a new accepted record: none is what it waits on.
     h.setAccess('t:0'); await h.run();
     h.installRoot(); await h.run();
-    h.devices.set('d'.repeat(64), { device: 'd'.repeat(64), person: 'b'.repeat(64), bindingFactId: 'c'.repeat(64), cut: null }); await h.run();
+    h.devices.set('d'.repeat(64), { device: 'd'.repeat(64), person: 'b'.repeat(64), bindingFactId: 'c'.repeat(64), cut: null, cuts: [] }); await h.run();
     h.changeRecord(); await h.run();
     expect(h.opened).toEqual([]);
     // Its sender bound: one more try, then parked again.
-    h.devices.set(SENDER, { device: SENDER, person: 'b'.repeat(64), bindingFactId: 'c'.repeat(64), cut: null });
+    h.devices.set(SENDER, { device: SENDER, person: 'b'.repeat(64), bindingFactId: 'c'.repeat(64), cut: null, cuts: [] });
     await h.run();
     expect(h.opened).toEqual([idOf(lock)]);
     h.opened.length = 0; await h.run();
     expect(h.opened).toEqual([]);
+  });
+
+  it('on a phone that isn\'t bound yet, as while a restore finishes, a root lock from a device it doesn\'t know is tried again once the record names another root for that vault', async () => {
+    const lock = wrap(NOW - 900), h = harness({ relays: { [R1]: [lock] }, outcome: () => 'sender', device: '6'.repeat(64), vault: true, listed: false });
+    await h.run(); expect(h.opened).toEqual([idOf(lock)]); h.opened.length = 0;
+    await h.run(); expect(h.opened).toEqual([]); // backing off
+    h.reroot('1'.repeat(64), 'record'); await h.run(); expect(h.opened).toEqual([idOf(lock)]);
+    await park(h); h.opened.length = 0; h.changeRecord('a'); await h.run(); expect(h.opened).toEqual([]);
+    h.reroot('2'.repeat(64), 'record'); await h.run(); expect(h.opened).toEqual([idOf(lock)]); // one that was parked too
+  });
+
+  it('a root lock from a removed device is tried again once a version that counts shows that it made a root of that vault itself, and not for another\'s or for a copy', async () => {
+    const lock = wrap(NOW - 900);
+    const h = harness({ relays: { [R1]: [lock] }, vault: true, rootHeld: true, outcome: () => 'sender' });
+    h.devices.set(SENDER, { device: SENDER, person: PERSON, bindingFactId: 'c'.repeat(64), cut: '1:x', cuts: [] });
+    await park(h); h.opened.length = 0; await h.run(); expect(h.opened).toEqual([]);
+    const note = (id: string, author: string, more: object = {}) => h.facts.set(id, { id, l: '2', content: { type: 'vault.config', item: VAULT, op: 'edit', set: { roots: { [ROOT2]: { current: true, n: 2, ...more } } } }, vaultOwner: PERSON, author });
+    note('n1', OTHER); note('n2', SENDER, { by: [OTHER] }); await h.run(); expect(h.opened).toEqual([]);
+    note('n3', SENDER); await h.run(); expect(h.opened).toEqual([idOf(lock)]);
+    h.opened.length = 0; await h.run(); expect(h.opened).toEqual([]);
+  });
+
+  it('a root lock from a device the record doesn\'t list is kept, parked too, and taken in once a record version lists it; nothing else makes it try again', async () => {
+    const lock = wrap(NOW - 900); let listed = false;
+    const h = harness({ relays: { [R1]: [lock] }, outcome: () => (listed ? 'done' : 'unlisted') });
+    await park(h);
+    expect(h.tryOf(lock)![2]).toBe(INBOX_MAX_TRIES);
+    h.opened.length = 0;
+    h.setAccess('t:0'); await h.run(); h.installRoot(); await h.run();
+    expect(h.opened).toEqual([]);
+    // Another change of the record first: tried once, and still kept.
+    h.changeRecord(); await h.run(); expect(h.opened).toEqual([idOf(lock)]); expect(h.tryOf(lock)).toBeDefined();
+    h.opened.length = 0; listed = true; h.changeRecord('e'); await h.run();
+    expect(h.opened).toEqual([idOf(lock)]); expect(h.tryOf(lock)).toBeUndefined();
+  });
+
+  it('a root hello from a device the record doesn\'t list is opened eight times, then once for each change of the record, and settled once a version lists the device', async () => {
+    const hello = wrap(NOW - 900); let listed = false;
+    const h = harness({ relays: { [R1]: [hello] }, hello: () => true, helloListed: () => listed, rootHeld: true });
+    await park(h); await h.run(); expect(h.opened.length).toBe(INBOX_MAX_TRIES); expect(h.tryOf(hello)![4]).toBe('c');
+    h.opened.length = 0; h.setAccess('t:0'); await h.run(); expect(h.opened).toEqual([]);
+    for (const to of ['a', 'c', 'b']) { h.changeRecord(to); await h.run(); await h.run(); } expect(h.opened.length).toBe(3);
+    listed = true; h.changeRecord('9'); await h.run(); await h.run(); expect(h.opened.length).toBe(4); expect(h.tryOf(hello)).toBeUndefined();
+  });
+
+  it('a root hello from a device the person said no to is laid aside: no change and no restart opens it again, until a record version lists the device, and then once', async () => {
+    const hello = wrap(NOW - 900), from = 'd'.repeat(64), dad = 'b'.repeat(64), listedFor: Record<string, string[]> = { [dad]: [] }; let no = false;
+    const h = harness({ relays: { [R1]: [hello] }, hello: () => true, helloListed: () => listedFor[dad]!.includes(from), rootHeld: true, listedFor, declined: (device) => no && device === from });
+    await h.run(); expect(h.opened.length).toBe(1); expect(h.tryOf(hello)![4]).toBe('c');
+    no = true; h.changeRecord('a'); await h.run(); expect(h.opened.length).toBe(2); expect([h.tryOf(hello)![4], h.tryOf(hello)![5] !== '']).toEqual([`l:${from}`, true]);
+    // Opened again after a restart, with the no no longer known: it still lies where it was, and is read from the saved progress.
+    no = false; h.setProgress(readInboxProgress(structuredClone(h.progress())));
+    for (const to of ['c', 'e', '9']) { h.setAccess(`t:${to}`); h.changeRecord(to); await h.run(); await h.after(86_400); } listedFor[dad] = ['e'.repeat(64)]; h.changeRecord('8'); await h.run();
+    expect(h.opened.length).toBe(2); expect(h.settledIds().has(idOf(hello))).toBe(false);
+    listedFor[dad] = [from]; h.changeRecord('7'); await h.run(); await h.run(); expect(h.opened.length).toBe(3); expect(h.tryOf(hello)).toBeUndefined(); expect(h.settledIds()).toEqual(new Set([idOf(hello)]));
+  });
+
+  it('such a hello has the usual tries once the device is listed: My Signet not answering then doesn\'t lay it aside again', async () => {
+    const hello = wrap(NOW - 900), from = 'd'.repeat(64), dad = 'b'.repeat(64), listedFor: Record<string, string[]> = { [dad]: [] }; let refuses = false;
+    const h = harness({ relays: { [R1]: [hello] }, hello: () => true, helloListed: () => listedFor[dad]!.includes(from), rootHeld: true, listedFor, declined: (device) => device === from, signer: () => (refuses ? 'refuse' : 'ok') });
+    await h.run(); expect(h.tryOf(hello)![4]).toBe(`l:${from}`);
+    refuses = true; listedFor[dad] = [from]; h.changeRecord('a'); await h.run(); expect([h.tryOf(hello)![4], h.tryOf(hello)![5]]).toEqual(['t', '']);
+    refuses = false; await h.after(INBOX_BACKOFF_SEC[1]); await h.run(); expect(h.settledIds()).toEqual(new Set([idOf(hello)]));
   });
 
   it('a root hello parked waiting for its root\'s lock is tried again when that root is installed, not on a restart or a record change', async () => {
@@ -422,7 +510,7 @@ describe('identity inbox (spec 05 §6)', () => {
     expect(h.tryOf(stuck)).toBeUndefined();
     expect(h.progress()!.gone).toContain(idOf(stuck).slice(0, 16));
     // What it waited on changes, and the relay still serves it: tombstoned, it is not opened again.
-    h.devices.set(SENDER, { device: SENDER, person: 'b'.repeat(64), bindingFactId: 'c'.repeat(64), cut: null });
+    h.devices.set(SENDER, { device: SENDER, person: 'b'.repeat(64), bindingFactId: 'c'.repeat(64), cut: null, cuts: [] });
     h.opened.length = 0; await h.after(INBOX_BACKOFF_SEC[0]);
     await h.run();
     expect(h.opened).not.toContain(idOf(stuck));
@@ -448,6 +536,13 @@ describe('identity inbox (spec 05 §6)', () => {
     expect(h.tryOf(hello)).toEqual([idOf(hello), NOW - 900, 1, NOW + INBOX_BACKOFF_SEC[0], `r:${VAULT}:${ROOT}`, '', NOW, expect.any(String)]);
   });
 
+  it('a wrap backing off is tried at the next pass also once its sender, which nothing here binds, is removed here', async () => {
+    const lock = wrap(NOW - 900), cuts = new Set<string>(), member = 'b'.repeat(64);
+    const h = harness({ relays: { [R1]: [lock] }, outcome: () => 'sender', listedFor: { [member]: [SENDER] }, cuts });
+    expect(await h.run()).toMatchObject({ opened: 1, remaining: 1 }); expect(await h.run()).toMatchObject({ opened: 0, remaining: 1 });
+    cuts.add(cutKey(member, SENDER)); expect(await h.run()).toMatchObject({ opened: 1, remaining: 1 });
+  });
+
   it('a wrap backing off is tried at the next pass once what it waits on changes (the sender\'s binding became readable), not only after its back-off', async () => {
     const lock = wrap(NOW - 900), other = wrap(NOW - 600);
     let bound = false;
@@ -459,7 +554,7 @@ describe('identity inbox (spec 05 §6)', () => {
     expect(await h.run()).toEqual({ kind: 'finished', opened: 0, remaining: 1, stopped: null });
     expect(h.opened).toEqual([]);
     // The sender's binding is readable now (the family's epochs arrived): the next pass, well inside the back-off, opens it again and it settles.
-    h.devices.set(SENDER, { device: SENDER, person: 'a'.repeat(64), bindingFactId: 'b'.repeat(64), cut: null });
+    h.devices.set(SENDER, { device: SENDER, person: 'a'.repeat(64), bindingFactId: 'b'.repeat(64), cut: null, cuts: [] });
     bound = true;
     await h.after(30);
     expect(await h.run()).toEqual({ kind: 'finished', opened: 1, remaining: 0, stopped: null });
@@ -539,6 +634,27 @@ describe('identity inbox (spec 05 §6)', () => {
     }
   });
 
+  it('hellos waiting for removals are read once more after the app was opened again, parked ones too, and then rest: two of one member don\'t wake each other (02 §2)', async () => {
+    const dad = '9'.repeat(64), old = '5'.repeat(64), pair = [wrap(NOW - 900), wrap(NOW - 800)], followed = new Set<string>(), shut = new Set<string>();
+    const h = harness({ relays: { [R1]: pair }, listedFor: { [dad]: [old] }, cuts: new Set(), followed, shut, setupHello: wire => pair.includes(wire) ? { inner: 'hello', from: 'd'.repeat(64) } : null,
+      // As the Runtime's hook: the hello waits, and its key is followed from then on.
+      setup: async () => { followed.add(dad); return { on: { on: 'removals', member: dad } }; } });
+    const again = async (): Promise<number> => { h.opened.length = 0; await h.after(30); await h.run(); return h.opened.length; };
+    await h.run(); expect(h.opened).toHaveLength(2);
+    expect([await again(), await again()]).toEqual([0, 0]);
+    // Opened again: nothing is followed until the hellos are read.
+    followed.clear();
+    expect([await again(), await again(), await again()]).toEqual([2, 0, 0]);
+    for (let n = 0; n < 10; n++) { await h.after(86_400); await h.run(); }
+    expect(pair.map(wire => h.tryOf(wire)?.[5])).toEqual([expect.stringMatching(/./), expect.stringMatching(/./)]);
+    expect([await again(), await again()]).toEqual([0, 0]);
+    followed.clear();
+    expect([await again(), await again()]).toEqual([2, 0]);
+    // A fact of the member's that doesn't open holds the fetching back: the hellos are read again when it comes, and when it opens.
+    shut.add(old); expect([await again(), await again()]).toEqual([2, 0]);
+    shut.clear(); expect([await again(), await again()]).toEqual([2, 0]);
+  });
+
   it('a change of what wraps backing off wait on (the vault\'s config naming a successor) releases them, at most the per-pass cap of them', async () => {
     const wires = Array.from({ length: INBOX_UNPARKED_PER_PASS + 2 }, (_, n) => wrap(NOW - 1000 + n));
     let waiting = true;
@@ -604,6 +720,8 @@ describe('identity inbox (spec 05 §6)', () => {
     // Four short pages of junk: not the end (a short page proves nothing), so the sweep stops at its resume point.
     expect(await h.run()).toEqual({ kind: 'finished', opened: 0, remaining: 0, stopped: null });
     expect(h.reads).toHaveLength(INBOX_PAGES);
+    // Pages are left, though nothing that could be opened is: the messages haven't been read yet.
+    expect([h.look()!.reading, h.look()!.read]).toEqual([[R1], false]);
     const state = h.progress()!.relays[R1]!;
     // `until` is inclusive, so each page after the first repeats one wrap: 31 new a page.
     expect(state).toEqual({ since: 0, until: NOW - 100 - (cap - 1) * INBOX_PAGES, top: NOW - 100 });
@@ -876,6 +994,44 @@ describe('identity inbox: only when missing (spec 05 §6)', () => {
     expect(h.opened).toEqual([]);
   });
 
+  describe('the person presses to have what waits opened (05 §5)', () => {
+    const waitingFor = (n: number, o: Partial<Options> = {}) => {
+      const wraps = Array.from({ length: n }, (_, k) => wrap(NOW - 9_000 + k)); let press: InboxPress | null = null;
+      const h = harness({ relays: { [R1]: wraps }, negentropy: [R1], device: DEVICE, managing: MANAGER, vault: true, rootHeld: true, connected: () => true, waitingFor: () => press, ...o });
+      return { h, wraps, press: (left = 16) => (press = { at: h.now(), left }) };
+    };
+
+    it('sixteen a press, those that waited then and none that came later, and nothing more without another press', async () => {
+      const { h, wraps, press } = waitingFor(20);
+      await h.run(); expect({ opened: h.opened, quiet: h.look()!.quiet }).toEqual({ opened: [], quiet: 20 });
+      h.after(60); press(); h.after(60); const later = wrap(NOW + 100); h.relays[R1]!.push(later);
+      for (let n = 0; n < 4; n++) { await h.run(); h.after(300); }
+      expect(h.opened).toHaveLength(16); expect(h.opened).not.toContain(idOf(later)); expect(h.look()!.quiet).toBe(5);
+      press(); await h.run(); expect(h.opened).toHaveLength(21); expect(new Set(h.opened)).toEqual(new Set([...wraps, later].map(idOf))); expect(h.look()!.quiet).toBe(0);
+    });
+
+    it('fetched by id first, before a relay is read, so that My Signet asks at once', async () => {
+      const { h, wraps, press } = waitingFor(3);
+      await h.run(); h.after(60); press(); const compared = h.compared.length;
+      expect(await h.run(undefined, true)).toMatchObject({ opened: 3 }); expect(h.opened.sort()).toEqual(wraps.map(idOf).sort()); expect(h.compared).toHaveLength(compared);
+      h.after(300); expect(await h.run(undefined, true)).toMatchObject({ opened: 0 });
+    });
+
+    it('a no in My Signet ends it: nothing else is asked until the next press', async () => {
+      const { h, press } = waitingFor(3, { signer: () => 'refuse' });
+      await h.run(); h.after(60); press();
+      for (let n = 0; n < 5; n++) { await h.run(); h.after(3_600); }
+      expect(h.opened).toHaveLength(1);
+      press(); await h.run(); expect(h.opened).toHaveLength(2);
+    });
+
+    it('counts nothing while no signer is connected, and opens them once one is', async () => {
+      let on = false; const { h, press } = waitingFor(2, { connected: () => on });
+      await h.run(); h.after(60); const p = press(); await h.run(); expect({ opened: h.opened, left: p.left }).toEqual({ opened: [], left: 16 });
+      on = true; h.after(300); await h.run(); expect(h.opened).toHaveLength(2);
+    });
+  });
+
   it('the managing guardian, and the guardian a hand-over names, still open every wrap (hellos are theirs to act on)', async () => {
     for (const options of [{ managing: PERSON }, { managing: MANAGER, handover: PERSON }]) {
       const a = wrap(NOW - 600), b = wrap(NOW - 300);
@@ -932,6 +1088,12 @@ describe('identity inbox: only when missing (spec 05 §6)', () => {
     expect(await h.run()).toEqual({ kind: 'finished', opened: 1, remaining: 0, stopped: null });
     expect(h.settledIds().has(idOf(lock))).toBe(true);
     // Another device of theirs, cut or contested, could not deliver either; a live one could, and then the grace applies (the test above).
+  });
+
+  it('and so where the only other device of this person is removed here', async () => {
+    const lock = wrap(NOW - 2 * 86_400);
+    const h = harness({ relays: { [R1]: [lock] }, device: DEVICE, managing: MANAGER, vault: true, cuts: new Set([cutKey(PERSON, OTHER)]), installs: wire => wire === lock });
+    expect(await h.run()).toEqual({ kind: 'finished', opened: 1, remaining: 0, stopped: null });
   });
 
   it('a missing root: a flood first seen after the root went missing does not hold back the lock first seen before', async () => {
@@ -1011,6 +1173,24 @@ describe('identity inbox: only when missing (spec 05 §6)', () => {
     expect(await h.run()).toMatchObject({ kind: 'finished', opened: 1 });
     expect(h.opened).toEqual([idOf(lock)]);
     expect(await h.core.holdsRoot(VAULT, ROOT2)).toBe(true);
+  });
+
+  it('an earlier root that isn\'t here is looked for while something here lies under it and has no key, after the grace, and no longer than that', async () => {
+    const other = wrap(NOW - 900), lock = wrap(NOW - 86_400), keyless = new Set<string>();
+    const h = harness({ relays: { [R1]: [other, lock] }, device: DEVICE, managing: MANAGER, vault: true, rootHeld: true, earlier: [ROOT2], keyless, brings: wire => wire === lock ? ROOT2 : undefined });
+    await h.run(); h.after(INBOX_ROOT_GRACE_SEC); await h.run(); expect(h.opened).toEqual([]);
+    keyless.add(`e2-${ROOT.slice(0, 8)}`).add('e1-00000000'); await h.run(); h.after(INBOX_ROOT_GRACE_SEC); await h.run(); expect(h.opened, 'under a root that is here, or one nothing names').toEqual([]);
+    keyless.add(`e1-${ROOT2.slice(0, 8)}`); await h.run(); expect(h.opened).toEqual([]);
+    h.after(INBOX_ROOT_GRACE_SEC); await h.run(); expect(h.opened).toEqual([lock, other].map(idOf).slice(0, 1)); expect(h.progress()!.need).toBeUndefined();
+    h.after(86_400); await h.run(); expect(h.opened).toHaveLength(1);
+  });
+  it('for an earlier root that nobody brings at most sixteen messages are opened a day; a current one that is missing isn\'t held back by that', async () => {
+    const all = Array.from({ length: 40 }, (_, i) => wrap(NOW - 900 - i));
+    const h = harness({ relays: { [R1]: all }, device: DEVICE, managing: MANAGER, vault: true, rootHeld: true, earlier: [ROOT2], keyless: new Set([`e1-${ROOT2.slice(0, 8)}`]) });
+    await h.run(); h.after(INBOX_ROOT_GRACE_SEC);
+    for (let i = 0; i < 5; i++) { await h.run(); h.after(3_600); } expect(h.opened).toHaveLength(INBOX_EARLIER_PER_DAY); expect(INBOX_EARLIER_PER_DAY).toBe(16);
+    h.after(86_400 - 5 * 3_600); for (let i = 0; i < 5; i++) { await h.run(); h.after(3_600); } expect(h.opened).toHaveLength(32);
+    h.reroot('5'.repeat(64), 'record'); await h.run(); h.after(INBOX_ROOT_GRACE_SEC); await h.run(); expect(h.opened).toHaveLength(40);
   });
 
   it('a successor root the accepted vault.config names before the record does counts as missing', async () => {
@@ -1168,5 +1348,48 @@ describe('identity inbox: only when missing (spec 05 §6)', () => {
     expect(await h.run()).toMatchObject({ kind: 'finished', opened: 0 });
     expect(h.opened).toEqual([]);
     expect(h.progress()!.need).toBeUndefined();
+  });
+
+  it('says that the messages were read only once a pass has read them all: not with more waiting than it opens, and not after a press, which reads no relay', async () => {
+    const all = Array.from({ length: 20 }, (_, n) => wrap(NOW - 900 + n)), h = harness({ relays: { [R1]: all, [R2]: all } });
+    await h.run(); expect([h.opened.length, h.look()!.read]).toEqual([16, false]);
+    await h.run(); expect([h.opened.length, h.look()!.read]).toEqual([20, true]);
+    let answers = false, pressed: number | null = null;
+    const some = [wrap(NOW - 900), wrap(NOW - 800), wrap(NOW - 700)], x = harness({ relays: { [R1]: some, [R2]: some }, signer: () => answers ? 'ok' : 'refuse', connected: () => true, pressedAt: () => pressed, kept: new Map() });
+    await x.run(); await x.after(20); answers = true; pressed = x.now(); const reads = x.reads.length;
+    await x.run(undefined, true); expect([x.opened.length, x.reads.length - reads, x.look()!.read]).toEqual([2, 0, false]);
+  });
+
+  it('says which relays refused, and that a wrap still waits on the signer after the pass that asked', async () => {
+    let answers = false;
+    const h = harness({ relays: { [R1]: [wrap(NOW - 900)], [R2]: 'auth' }, signer: () => answers ? 'ok' : 'refuse' });
+    await h.run();
+    expect(h.look()).toEqual({ unread: [R2], reading: [], held: true, quiet: 0, read: true });
+    // The next pass doesn't ask for it: it is backing off, not done.
+    expect(await h.run()).toMatchObject({ kind: 'finished', stopped: null });
+    expect(h.look()).toMatchObject({ held: true });
+    answers = true;
+    await h.after(INBOX_BACKOFF_SEC[0]!);
+    await h.run();
+    expect(h.look()).toEqual({ unread: [R2], reading: [], held: false, quiet: 0, read: true });
+  });
+
+  it('asks the signer again at the next pass while a restore waits, twice, then backs off', async () => {
+    const options: Options = { relays: { [R1]: [wrap(NOW - 900)] }, signer: () => 'refuse', soon: true }, h = harness(options);
+    const asked: number[] = [];
+    for (let i = 0; i < 4; i++) { h.opened.length = 0; await h.run(); asked.push(h.opened.length); }
+    expect(asked).toEqual([1, 1, 1, 0]);
+  });
+
+  it('keeps a new device\'s hello while a restore is finishing, and hands it on once the record changes', async () => {
+    const hello = wrap(NOW - 900), calls: string[] = [];
+    const options: Options = { relays: { [R1]: [hello] }, setupHello: wire => wire === hello ? { inner: 'hello', from: 'd'.repeat(64) } : null, setup: RECEIVE_ONLY_HOOKS.setup! };
+    const h = harness(options);
+    await h.run();
+    expect(h.settledIds().size).toBe(0);
+    options.setup = async inner => { calls.push(inner); return 'done'; };
+    h.changeRecord();
+    await h.run();
+    expect(calls).toEqual(['hello']);
   });
 });

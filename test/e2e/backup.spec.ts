@@ -4,7 +4,7 @@ import { expect, test } from './base';
 import { expectNoSeriousViolations } from './axe';
 import { makeFixture, tempDir } from './fixtures/exports';
 import { deviceKeys } from './fixtures/two-device';
-import { exportToFile, firstRun, nav, plantBlobsIn, png, profileDatabases, restoreFile, startRestore, writeEntry } from './helpers';
+import { confirmDownload, exportToFile, firstRun, nav, plantBlobsIn, png, profileDatabases, restoreFile, startRestore, writeEntry, pressRestoreIt, restoreOver } from './helpers';
 
 // Plan Task 21 round 2: export from one browser, restore into another with no storage in common (spec 05 §9), and the anchor question when the file names another managing guardian
 // (spec 01 §3, 05 §9). The first test exports a real profile made in the browser; the second restores a file made in Node with the real core and the fake My Signet
@@ -57,7 +57,7 @@ test('export, restore, re-export and restore again: writing, photo and successiv
     // The photo's bytes really came across: the browser decoded the picture.
     await expect.poll(() => page2.getByRole('img', { name: 'Attached photo' }).evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(64);
     // The recovery behind the restore (closing batch, the old key's removal, self-binding) finishes, and then the restored profile takes new entries (they are held until it has).
-    await expect(page2.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0);
+    await restoreOver(page2);
     const [replacement] = await deviceKeys(page2);
     expect(replacement).toBeDefined();
     expect(replacement).not.toBe(exporter);
@@ -169,7 +169,7 @@ test('a damaged blob (spec 05 §9): a file holding one restores everything else 
   await nav(page, '/log');
   await expect(page.getByRole('link', { name: /Fixture entry 2/ })).toBeVisible();
   // An export waits for the recovery behind the restore; the damaged blob doesn't hold that up.
-  await expect(page.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0);
+  await restoreOver(page);
 
   const held = await page.evaluate(async () => {
     const names = (await indexedDB.databases()).map((d) => d.name ?? '');
@@ -210,6 +210,7 @@ test('restore a file whose managing guardian is someone else: the anchor questio
 
   // Again, and "Yes": the restore goes ahead on the key the file names.
   await page.getByRole('button', { name: 'Restore', exact: true }).click();
+  await pressRestoreIt(page); // how old the backup is (05 §9)
   await expect(page.getByRole('heading', { name: 'Is this the right guardian?' })).toBeVisible({ timeout: 60_000 });
   await page.getByRole('button', { name: 'Yes, that is right' }).click();
   await expect(page.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
@@ -217,8 +218,29 @@ test('restore a file whose managing guardian is someone else: the anchor questio
   await expect(page.getByRole('link', { name: /Fixture entry 3/ })).toBeVisible();
   await expect(page.getByRole('link', { name: /Fixture entry 1/ })).toBeVisible();
   // Not the managing guardian, so the recovery ends without listing the device itself (the managing guardian's profile does that), and new entries are taken.
-  await expect(page.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0);
+  await restoreOver(page);
   await writeEntry(page, { title: 'After the restore', text: 'Written after trusting Casey.' });
+});
+
+test('restore while the family still lists another device: it is named, and removed with the old one once the person says it is gone', async ({ page }) => {
+  const made = await makeFixture(tempDir('second-device'), 'second-device.fathom', { facts: 3, otherDevice: { label: 'Old laptop', listed: true } });
+  await startRestore(page, made.path);
+  const banner = page.getByRole('status').filter({ hasText: 'Your family still lists another device of yours, “Old laptop”' });
+  await expect(banner).toBeVisible({ timeout: 120_000 });
+  await expect(banner.getByRole('button', { name: 'Give this restore up' })).toBeVisible();
+
+  // "No" leaves everything as it was, and asks again.
+  await banner.getByRole('button', { name: 'I no longer have that device' }).click();
+  await expect(banner).toContainText('“Old laptop” is removed along with your old device.');
+  await banner.getByRole('button', { name: 'No, I still have it' }).click();
+  await banner.getByRole('button', { name: 'I no longer have that device' }).click();
+  await banner.getByRole('button', { name: 'Yes, remove it' }).click();
+
+  await restoreOver(page);
+  await writeEntry(page, { title: 'After the restore', text: 'Written once the old laptop was gone.' });
+  await nav(page, '/settings');
+  await page.locator('a[href="/settings/devices"]').first().click();
+  await expect(page.locator('li').filter({ hasText: 'Old laptop' })).toContainText('Removed');
 });
 
 test('the backup explains its scope and restores the saved entry without the local draft', async ({ page, browser, baseURL }) => {
@@ -310,7 +332,7 @@ for (const failure of ['refuses', 'never answers'] as const) {
     expect(await download.failure()).toBeNull();
     const file = `${tempDir('export-without-estimate')}/${download.suggestedFilename()}`;
     await download.saveAs(file);
-    await expect(page.getByText(/^Saved fathom-.*\.fathom/)).toBeVisible();
+    await confirmDownload(page);
     await expect(page.locator('section[aria-labelledby="last-h"] p')).toContainText('Last export');
 
     const fresh = await browser.newContext({ baseURL });
@@ -388,7 +410,17 @@ test('a large backup warns in a dialog, returns focus on Escape and exports only
   expect(await download.failure()).toBeNull();
   await expect(dialog).toHaveCount(0);
   await expect(start).toBeFocused();
+  // A download that only started is no backup yet (it may have been cancelled): the date moves when the person says the file is there, from the keyboard too.
+  const there = page.getByRole('button', { name: 'The file is there' });
+  await expect(there).toBeVisible();
+  await expect(page.getByText('You have not exported yet.')).toBeVisible();
+  await page.keyboard.press('Tab');
+  await expect(there).toBeFocused();
+  await page.keyboard.press('Enter');
   await expect(page.getByText(/^Saved fathom-.*\.fathom/)).toBeVisible();
+  await expect(there).toHaveCount(0);
+  await expect(start).toBeFocused();
+  await expect(page.locator('section[aria-labelledby="last-h"] p')).toContainText('Last export');
   expect(downloads).toBe(1);
 });
 
@@ -435,7 +467,7 @@ test('backup reminder settings recover from a failed read without interrupting a
   await expect(start).toBeEnabled();
   const [download] = await Promise.all([page.waitForEvent('download'), start.click()]);
   expect(await download.failure()).toBeNull();
-  await expect(page.getByText(/^Saved fathom-.*\.fathom/)).toBeVisible();
+  await confirmDownload(page);
   await expect(page.getByText(readProblem)).toHaveCount(0);
   await expect(choice).toBeChecked();
   await expect(page.locator('section[aria-labelledby="last-h"] p')).toContainText('Last export');
@@ -536,6 +568,14 @@ for (const mode of ['mode2', 'mode3'] as const) {
     await page.routeWebSocket(/^wss:\/\/[^/]+\.status\.example\b/, (ws) => { void ws.close(); });
     await page.route(/^https:\/\/[^/]+\.status\.example\b/, (route) => route.abort());
     await restoreFile(page, await makeStatusFixture(tempDir('backup-cadence-' + mode), mode));
+    if (mode === 'mode2') {
+      // None of its relays answers, so the restore waits, says which, and goes on only after a yes (02 §2).
+      await expect(page.getByText(/hasn't finished reading what your old device sent to: .*alpha\.status\.example/)).toBeVisible({ timeout: 60_000 });
+      await page.getByRole('button', { name: 'Go on without it', exact: true }).click();
+      await expect(page.getByText(/will be hidden on every phone in your family/)).toBeVisible();
+      await page.getByRole('button', { name: 'Yes, go on without it', exact: true }).click();
+      await expect(page.getByText(/until the restore is done|until it is done/)).toHaveCount(0, { timeout: 60_000 });
+    }
     await writeEntry(page, { title: 'Beach', text: 'Found a shell.' });
     await page.clock.setFixedTime(new Date(Date.now() + 32 * 86_400_000));
     await nav(page, '/');

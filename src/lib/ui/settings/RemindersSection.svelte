@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PartFailed from '../shell/PartFailed.svelte';
   import { tick } from 'svelte';
   import { focusOnMount } from '../setup/focus';
   import { shell } from '../shell/shell.svelte';
@@ -40,7 +41,7 @@
 <svelte:head><title>{t('settings.reminders')}</title></svelte:head>
 <h1 tabindex="-1" use:focusOnMount>{t('settings.reminders')}</h1>
 <p>{t('reminders.help')}</p>
-{#if import.meta.env.VITE_FATHOM_TARGET === 'android'}<TrialNotice kind="reminders" /><ReminderNotes exactAlarms={reminderHost.exactAlarms} exactAlarmsSettable={reminderHost.exactAlarmsSettable} permission={reminderHost.permission} enabled={reminderHost.preferences.enabled} open={(page) => void reminderHost.openSystemSettings(page)} askAgain={() => void reminderHost.askAgain()} />{:else if import.meta.env.VITE_FATHOM_TARGET === 'desktop'}{#await import('../desktop/ReminderNotes.svelte') then { default: DesktopNotes }}<DesktopNotes kind="notice" />{/await}{:else}<p class="help">{t('reminders.webNotice')}</p>
+{#if import.meta.env.VITE_FATHOM_TARGET === 'android'}<TrialNotice kind="reminders" /><ReminderNotes exactAlarms={reminderHost.exactAlarms} exactAlarmsSettable={reminderHost.exactAlarmsSettable} permission={reminderHost.permission} enabled={reminderHost.preferences.enabled} open={(page) => void reminderHost.openSystemSettings(page)} askAgain={() => void reminderHost.askAgain()} />{:else if import.meta.env.VITE_FATHOM_TARGET === 'desktop'}{#await import('../desktop/ReminderNotes.svelte') then { default: DesktopNotes }}<DesktopNotes kind="notice" />{:catch}<PartFailed />{/await}{:else}<p class="help">{t('reminders.webNotice')}</p>
 <p class="help">{t('reminders.privacy')}</p>{/if}
 
 <section aria-labelledby="reminders-permission" bind:this={permissionSection}>
@@ -57,7 +58,7 @@
   {:else}
     {#if reminderHost.preferenceIssue === 'invalid'}<p role="alert" class="problem">{t('reminders.invalid')}</p>{/if}
     {#if reminderHost.permission === 'unsupported'}
-      {#if import.meta.env.VITE_FATHOM_TARGET === 'android'}<TrialNotice kind="unsupported" />{:else if import.meta.env.VITE_FATHOM_TARGET === 'desktop'}{#await import('../desktop/ReminderNotes.svelte') then { default: DesktopNotes }}<DesktopNotes kind="unavailable" />{/await}{:else}<p>{t('reminders.unsupported')}</p>{/if}
+      {#if import.meta.env.VITE_FATHOM_TARGET === 'android'}<TrialNotice kind="unsupported" />{:else if import.meta.env.VITE_FATHOM_TARGET === 'desktop'}{#await import('../desktop/ReminderNotes.svelte') then { default: DesktopNotes }}<DesktopNotes kind="unavailable" />{:catch}<PartFailed />{/await}{:else}<p>{t('reminders.unsupported')}</p>{/if}
     {/if}
     {#if !reminderHost.preferences.enabled}
       <p role="status">{t('reminders.off')}</p>
@@ -95,7 +96,7 @@
 <!-- The build target is compared alone, so other builds drop the branch and its import (desktop/BackgroundPanel.svelte). A child's profile never gets it: the choice is the device owner's. -->
 {#if import.meta.env.VITE_FATHOM_TARGET === 'desktop'}
   {#if !child}
-    {#await import('../desktop/BackgroundPanel.svelte') then { default: BackgroundPanel }}<BackgroundPanel />{/await}
+    {#await import('../desktop/BackgroundPanel.svelte') then { default: BackgroundPanel }}<BackgroundPanel />{:catch}<PartFailed />{/await}
   {/if}
 {/if}
 {#if reminderHost.issueCount > 0}<p role="status" class="help">{t('reminders.unavailable')}</p>{/if}

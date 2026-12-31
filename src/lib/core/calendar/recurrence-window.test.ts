@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { addDays, addYearsClamped, assertDate, daysBetween, daysInMonth, EXPAND_REACH, expandEvent, expandWindow, exportCalendar, exportCalendarFile, instantToWall, RecurrenceTooLong, isWallTime, parseRRule, validateCalendarEvent, wallToInstant, weekday } from './index';
+import { addDays, addYearsClamped, assertDate, daysBetween, daysInMonth, EXPAND_REACH, expandEvent, expandWindow, exportCalendar, exportCalendarFile, instantToWall, lapsedOverrides, RecurrenceTooLong, isWallTime, parseRRule, validateCalendarEvent, wallToInstant, weekday } from './index';
 import type { CalendarEvent, CalendarRange, CalendarTime, EventFields, EventOverride, ExpansionOptions, Occurrence, RecurrenceRule, Weekday } from './index';
 
 // Drawing a window of a series costs work in proportion to the window (recurrence.ts, "drawing a window of a series"), and gives what the old walk gave on ordinary
@@ -585,5 +585,49 @@ describe('Re-check Minor: the facts kept for an event tell a field set to undefi
   it('a top-level field set to undefined is the same event as one left out (the checks read both alike)', () => {
     const plain = base('undef-c');
     expect(expandEvent({ ...plain, description: undefined }, { from: '2026-01-05', to: '2026-01-07' })).toEqual(expandEvent(plain, { from: '2026-01-05', to: '2026-01-07' }));
+  });
+});
+
+describe('which overrides no longer fit their series', () => {
+  const series = (over: Partial<CalendarEvent>): CalendarEvent => ({ eventId: 'lapsed', summary: 'Swimming', start: { date: '2027-01-05', time: '01:30', tz: 'Europe/London' }, rrule: 'FREQ=WEEKLY', ...over });
+
+  it('names each one, wherever it stands, without throwing; the event itself stays strict', () => {
+    const event = series({ overrides: [{ recurrenceId: '2027-02-09', status: 'cancelled' }, { recurrenceId: '2027-02-10' }, { recurrenceId: '2027-01-04' }, { recurrenceId: '2027-02-16', start: { date: '2027-02-16' } }, { recurrenceId: '2027-02-23', summary: 'Gala' }] });
+    expect([...lapsedOverrides(event)]).toEqual(['2027-02-10', '2027-01-04', '2027-02-16']);
+    expect(() => expandEvent(event, { from: '2027-02-01', to: '2027-03-01' })).toThrow();
+    expect(lapsedOverrides(series({})).size).toBe(0);
+    // An event that is itself invalid is not made valid by leaving its overrides out: it is reported as it is.
+    expect(lapsedOverrides(series({ start: { date: '2027-01-05', time: '01:30', tz: 'Mars/Base' }, overrides: [{ recurrenceId: '2027-01-06' }] })).size).toBe(0);
+    // A date whose new time falls in the clock change is not an occurrence.
+    expect([...lapsedOverrides(series({ start: { date: '2027-03-21', time: '01:30', tz: 'Europe/London' }, overrides: [{ recurrenceId: '2027-03-28' }] }))]).toEqual(['2027-03-28']);
+  });
+
+  it('spends the allowance it is given on a counted series, never calls an untold date lapsed, and tells it when it can', () => {
+    // Daily at 01:30 from 2001: the dates just past COUNT need the walk.
+    const start = { date: '2001-01-01', time: '01:30', tz: 'Europe/London' } as const, past = addDays('2001-01-01', 3_020);
+    const event = series({ start, rrule: 'FREQ=DAILY;COUNT=3000', overrides: [{ recurrenceId: past, status: 'cancelled' }] });
+    const spent = { remaining: 0 };
+    expect(lapsedOverrides(event, { walkAllowance: spent }).size).toBe(0);
+    expect(spent.remaining).toBe(0);
+    const allowance = { remaining: 50_000 };
+    expect([...lapsedOverrides(event, { walkAllowance: allowance })]).toEqual([past]);
+    expect(allowance.remaining).toBeLessThan(50_000);
+    const left = allowance.remaining;
+    lapsedOverrides(event, { walkAllowance: allowance });
+    expect(allowance.remaining).toBe(left);
+  });
+
+  it('looks each one up in its own period: 1,000 on a series that began in 1900 cost a few conversions each, and nothing the second time', () => {
+    const start = { date: '1900-01-01', time: '10:00', tz: 'Europe/London' } as const;
+    const overrides = Array.from({ length: 1_000 }, (_, i) => ({ recurrenceId: addDays('1900-01-02', 2 * (23_000 + i)), status: 'cancelled' as const }));
+    const event = series({ start, rrule: 'FREQ=DAILY;INTERVAL=2', overrides });
+    const convert = vi.spyOn(Intl.DateTimeFormat.prototype, 'formatToParts');
+    try {
+      expect(lapsedOverrides(event).size).toBe(1_000);
+      expect(convert.mock.calls.length).toBeLessThan(20_000);
+      convert.mockClear();
+      lapsedOverrides(event);
+      expect(convert.mock.calls.length).toBe(0);
+    } finally { convert.mockRestore(); }
   });
 });

@@ -1,5 +1,5 @@
 import { type LedgerFact, type Snapshot } from '../core';
-import { addDays, addYearsClamped, allowanceSet, assertDate, dateFromNumber, dateNumber, daysBetween, daysInMonth, expandEvent, expandWindow, instantToWall, isCalendarDate, isWallTime, validateCalendarEvent, wallToInstant, weekday, type CalendarDeadline, type CalendarEvent, type CalendarRange, type CalendarTime, type EventFields, type EventOverride, type FilteredCalendarView, type Occurrence, type WalkAllowance } from '../core/calendar';
+import { addDays, addYearsClamped, allowanceSet, assertDate, dateFromNumber, dateNumber, daysBetween, daysInMonth, expandEvent, expandWindow, instantToWall, isCalendarDate, isWallTime, lapsedOverrides, parseRRule, validateCalendarEvent, wallToInstant, weekday, type CalendarDeadline, type CalendarEvent, type CalendarRange, type CalendarTime, type EventFields, type EventOverride, type FilteredCalendarView, type Occurrence, type RecurrenceRule, type WalkAllowance } from '../core/calendar';
 import { byL, confirmationOf, deadlineOf, liveItems, optStr, peopleOf, str, strList, type Confirmation, type Deadline, type Live } from './shared';
 
 /** Authenticated membership comes from the caller's accepted audience configuration/key-delivery boundary, never participants or a tier's name. */
@@ -64,6 +64,11 @@ export interface CalendarEventDetail {
   /** A copy of an event from a followed calendar (it carries the part C `source` key). Never published in a link-shared calendar (spec 09 B, the session's rule). */
   copied: boolean;
   overrideItems: readonly { id: string; recurrenceId: string; tierId: string }[];
+  /**
+   * The changes to single dates that no longer fit the event, left out of `event` and `overrideItems` (spec 09 §5): a date the series no longer has, or a time that is all-day where the
+   * event is timed (or the other way round). They stay stored, and apply again if the event comes to fit them.
+   */
+  lapsed: readonly EventOverride[];
 }
 export type CalendarViewMode = 'month' | 'week' | 'day' | 'agenda';
 export type CalendarRowType = 'event' | 'deadline' | 'log';
@@ -126,6 +131,9 @@ const cmp = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
 const qualified = (owner: string, id: string): string => `${owner}:${id}`;
 const member = (snap: Snapshot, person: string): boolean => peopleOf(snap).has(person);
 const guardian = (snap: Snapshot, person: string): boolean => snap.ledger.record.guardians.some((p) => p.pubkey === person);
+/** The allowance a copy's walks spend (spec 09 §11, "Copies"): its follow's, when this device knows it, else its bucket's. None for an event the family wrote, which stays exact. */
+const allowanceOf = (access: CalendarAccess | undefined, source: Pick<CalendarEventDetail, 'owner' | 'id' | 'copied' | 'walkBucket'>): WalkAllowance | undefined =>
+  source.copied ? access?.copyWalkAllowance?.({ owner: source.owner, id: source.id }) ?? copyWalkAllowance(source.walkBucket) : undefined;
 const personOf = (snap: Snapshot, person: string | undefined): CalendarPerson | null => {
   const p = person === undefined ? undefined : peopleOf(snap).get(person);
   return p && person ? { pubkey: person, name: p.name, colour: p.colour } : null;
@@ -225,22 +233,29 @@ export function calendarSources(snap: Snapshot, viewer: string, access?: Calenda
       if (!old || byL(old.last, override.last) < 0 || (byL(old.last, override.last) === 0 && cmp(old.id, override.id) < 0)) overrides.set(date, override);
     }
     const selected = [...overrides.entries()].sort(([a], [b]) => cmp(a, b));
-    const event: CalendarEvent = {
+    const changes = selected.map(([recurrenceId, o]): EventOverride => ({ ...eventFields(o.fields), recurrenceId }));
+    const series: CalendarEvent = {
       ...fields, summary: fields.summary, start: fields.start, eventId: qualified(live.owner, live.id),
       ...(typeof live.fields.rrule === 'string' ? { rrule: live.fields.rrule } : {}),
-      ...(selected.length > 0 ? { overrides: selected.map(([recurrenceId, o]): EventOverride => ({ ...eventFields(o.fields), recurrenceId })) } : {}),
     };
+    const walk = { owner: live.owner, id: live.id, copied: typeof live.fields.source === 'string', walkBucket: JSON.stringify([live.owner, typeof live.fields.calendar === 'string' ? live.fields.calendar : null, audience]) };
+    // A guardian can change the series while another changes one of its dates. Every device folds the same facts, so every device leaves out the same changes and draws the rest.
+    const whole: CalendarEvent = changes.length > 0 ? { ...series, overrides: changes } : series;
+    const allowance = changes.length > 0 ? allowanceOf(access, walk) : undefined;
+    const gone = lapsedOverrides(whole, allowance ? { walkAllowance: allowance } : {});
+    const kept = gone.size > 0 ? changes.filter((o) => !gone.has(o.recurrenceId)) : changes;
+    const event: CalendarEvent = gone.size === 0 ? whole : kept.length > 0 ? { ...series, overrides: kept } : series;
     const changed = selected.reduce((last, [, o]) => byL(last, o.last) < 0 ? o.last : last, live.last);
     const query = { viewer, owner: live.owner, tierId: audience };
     sources.push({
-      id: live.id, owner: live.owner, seriesId: event.eventId, tierId: audience, walkBucket: JSON.stringify([live.owner, typeof live.fields.calendar === 'string' ? live.fields.calendar : null, audience]),
+      ...walk, seriesId: event.eventId, tierId: audience,
       audience: access?.audienceMembers?.(query)?.filter((p) => member(snap, p)) ?? null,
       event, creator: personOf(snap, snap.ledger.devices.get(live.first.author)?.person),
       lastChangedBy: personOf(snap, snap.ledger.devices.get(changed.author)?.person), lastChangedAt: changed.createdAt,
       lastFactId: changed.id, confirmation: confirmationOf(changed), canEdit: guardian(snap, viewer) && guardian(snap, live.owner),
       calendar: typeof live.fields.calendar === 'string' ? calendars.get(qualified(live.owner, live.fields.calendar)) ?? null : null,
-      copied: typeof live.fields.source === 'string',
-      overrideItems: selected.map(([recurrenceId, o]) => ({ id: o.id, recurrenceId, tierId: audience })),
+      overrideItems: selected.filter(([recurrenceId]) => !gone.has(recurrenceId)).map(([recurrenceId, o]) => ({ id: o.id, recurrenceId, tierId: audience })),
+      lapsed: changes.filter((o) => gone.has(o.recurrenceId)),
     });
   }
   return sources.sort((a, b) => cmp(a.seriesId, b.seriesId));
@@ -276,26 +291,62 @@ const inRange = (date: string, range: CalendarRange): boolean => date >= range.f
 const overlaps = (from: string, to: string, range: CalendarRange): boolean => from < range.to && to >= range.from;
 const clampDate = (date: string, delta: number): string => dateFromNumber(Math.min(dateNumber('9999-12-31'), Math.max(dateNumber('0001-01-01'), dateNumber(date) + delta * 86_400_000)));
 
+/** The days a span covers past its first, by its dates alone. A timed one may end a day later in another zone or after a clock change. */
+const lengthDays = (start: CalendarTime, end: CalendarTime | undefined): number => Math.max(0, daysBetween(start.date, (end ?? start).date)) + (isWallTime(start) ? 1 : 0);
+/** The longest a date of the event lasts, in days. From dates alone: an organiser may give each of a series' changed dates an end, and this is asked on every draw. */
 function spanDays(event: CalendarEvent): number {
-  let span = 0;
-  const count = (start: CalendarTime, end: CalendarTime | undefined): void => {
-    if (!isWallTime(start)) span = Math.max(span, end ? daysBetween(start.date, end.date) : 0);
-    else if (end && isWallTime(end)) span = Math.max(span, Math.ceil((wallToInstant(end)! - wallToInstant(start)!) / 86_400_000));
-    else span = Math.max(span, 1);
-  };
-  count(event.start, event.end);
-  for (const o of event.overrides ?? []) if (o.end) count(o.start ?? { ...event.start, date: o.recurrenceId }, o.end);
+  let span = lengthDays(event.start, event.end);
+  for (const o of event.overrides ?? []) if (o.end) span = Math.max(span, lengthDays(o.start ?? { ...event.start, date: o.recurrenceId }, o.end));
   return span;
 }
 
+/** How many of a followed series' earlier dates are looked at for one that still runs on the days shown (spec 09 §11). */
+export const LOOK_BACK_OCCURRENCES = 62;
+/** How many such dates one drawing of a followed calendar looks at in all, so that no number of series with long dates slows the screen. */
+export const LOOK_BACK_TOTAL = 512;
+/** What is left of `LOOK_BACK_TOTAL` in one drawing. */
+export interface LookBack { dates: number }
+/** The most days one search may cover, the days shown included. */
+const SEARCH_DAYS = 8 * 366;
+/** The days to look back: `span`, or fewer where those would hold more of the rule's dates than may be looked at, or more days than `room`. What it takes is off `lookBack`. */
+function lookBackDays(rule: RecurrenceRule, span: number, room: number, lookBack: LookBack): number {
+  const each = rule.byday?.length ?? 1, round = rule.interval * { DAILY: 1, WEEKLY: 7, MONTHLY: 28, YEARLY: 365 }[rule.freq];
+  const days = Math.min(span, room, Math.floor(Math.min(LOOK_BACK_OCCURRENCES, lookBack.dates) / each) * round);
+  lookBack.dates -= Math.floor(days / round) * each;
+  return days;
+}
+/** The last date a series may start on, by dates alone: never too early (a day some months lack, or a time a clock change skips, puts COUNT's last date off). */
+function lastStart(event: CalendarEvent, rule: RecurrenceRule): string {
+  if (rule.count === undefined) return rule.until ?? '9999-12-31';
+  const rare = Number(event.start.date.slice(8)) > 28 && (rule.freq === 'MONTHLY' || rule.freq === 'YEARLY') ? 8 : 1;
+  const days = Math.ceil(rule.count / (rule.byday?.length ?? 1)) * rule.interval * { DAILY: 1, WEEKLY: 7, MONTHLY: 31, YEARLY: 366 }[rule.freq] * rare;
+  return clampDate(event.start.date, days + Math.ceil(days / 90));
+}
+/** Whether a date that began before `from`, where the search starts, may still run on the days shown. */
+function leavesOut(event: CalendarEvent, rule: RecurrenceRule, from: string, range: CalendarRange): boolean {
+  if (event.status === 'cancelled') return false;
+  const length = lengthDays(event.start, event.end), runs = (start: string, days: number): boolean => start < from && clampDate(start, days + 1) >= range.from;
+  for (const o of event.overrides ?? []) {
+    const start = o.start ?? { ...event.start, date: o.recurrenceId };
+    if (o.status !== 'cancelled' && runs(start.date, o.end ? lengthDays(start, o.end) : length)) return true;
+  }
+  // The latest plain date before the search: the series' last, or any up to the day before.
+  const last = [lastStart(event, rule), clampDate(from, -1)].sort()[0]!;
+  return event.start.date < from && runs(last, length);
+}
+
 /** Expand enough source-zone start dates to include viewer-zone overlaps and long/moved-in instances; never silently truncate a series. `tooLong`: the series' last
- * dates in the range cannot be told (core recurrence's `EXPAND_REACH`); the occurrences that can are drawn. */
-function occurrences(event: CalendarEvent, range: CalendarRange, walkAllowance?: WalkAllowance): { list: Occurrence[]; tooLong: boolean } {
+ * dates in the range cannot be told (core recurrence's `EXPAND_REACH`); the occurrences that can are drawn. The caller keeps the ones that overlap its own days.
+ * `lookBack`, for a series the family did not write: the search goes back over at most `LOOK_BACK_OCCURRENCES` dates, and no more than are left to the drawing, whatever lengths the
+ * organiser gave; `long` says that a date left out by that may still run on the days shown. */
+export function overlapOccurrences(event: CalendarEvent, range: CalendarRange, walkAllowance?: WalkAllowance, lookBack?: LookBack): { list: Occurrence[]; tooLong: boolean; long: boolean } {
   validateCalendarEvent(event);
-  if (!event.rrule) return { list: [...expandEvent(event, { from: event.start.date, to: addDays(event.start.date, 1) })], tooLong: false };
-  let from = clampDate(range.from, -spanDays(event) - 2);
-  const to = clampDate(range.to, 2);
-  if (daysBetween(from, to) > 8 * 366) throw new RangeError('Calendar overlap expansion exceeds its bounded search range');
+  if (!event.rrule) return { list: [...expandEvent(event, { from: event.start.date, to: addDays(event.start.date, 1) })], tooLong: false, long: false };
+  const to = clampDate(range.to, 2), span = spanDays(event), rule = lookBack ? parseRRule(event.rrule) : null;
+  const back = rule && lookBack ? lookBackDays(rule, span, SEARCH_DAYS - daysBetween(range.from, to) - 2, lookBack) : span;
+  let from = clampDate(range.from, -back - 2);
+  const long = rule !== null && back < span && leavesOut(event, rule, from, range);
+  if (daysBetween(from, to) > SEARCH_DAYS) throw new RangeError('Calendar overlap expansion exceeds its bounded search range');
   const result = new Map<string, Occurrence>();
   let tooLong = false;
   while (from < to) {
@@ -306,7 +357,7 @@ function occurrences(event: CalendarEvent, range: CalendarRange, walkAllowance?:
     if (result.size > 2000) throw new RangeError('Calendar occurrence limit exceeded');
     from = end;
   }
-  return { list: [...result.values()], tooLong };
+  return { list: [...result.values()], tooLong, long };
 }
 function eventRow(snap: Snapshot, source: CalendarEventDetail, occurrence: Occurrence, tz: string): CalendarEventRow {
   const allDay = !isWallTime(occurrence.start);
@@ -367,8 +418,8 @@ export function calendarView(snap: Snapshot, viewer: string, options: CalendarVi
     if (source.event.status === 'cancelled') continue;
     try {
       // A copy is the organiser's rule in the family's view: its walks are spent from its follow's allowance (the guardian's copy links), else its bucket's. Family-authored events stay exact.
-      const allowance = source.copied ? access?.copyWalkAllowance?.({ owner: source.owner, id: source.id }) ?? copyWalkAllowance(source.walkBucket) : undefined;
-      const expanded = occurrences(source.event, range, allowance);
+      const allowance = allowanceOf(access, source);
+      const expanded = overlapOccurrences(source.event, range, allowance);
       const cutHere = expanded.tooLong && peopleMatch(source.event.participants, selected);
       // The warning contains the event title. It follows the same layer as the occurrence, even when no date could be drawn.
       if (cutHere) cutShort.push({ owner: source.owner, id: source.id, summary: source.event.summary, ...(source.calendar ? { calendar: source.calendar } : {}) });

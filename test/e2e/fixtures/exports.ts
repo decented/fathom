@@ -37,8 +37,11 @@ export interface FixtureSpec {
   guardians?: { manager: string; other: string };
   /** The newest record names this managing guardian instead of the person. */
   otherManager?: { name: string };
-  /** A second device of the person, bound by the exporting device and batched, but not listed in the record (so a restore goes ahead and leaves it live, 02 §2). */
-  otherDevice?: { label: string };
+  /** A second device of the person, bound by the exporting device and batched. Not listed in the record a restore goes ahead and leaves it live; `listed`, it asks about it first (02 §2). */
+  otherDevice?: { label: string; listed?: true };
+  /** Devices of the person bound by the exporting device AND listed in the record. A browser whose key is given restores this file already bound and listed: no recovery runs, so nothing is
+   * asked about any device and the exporting device stays live (spec 02 §2). */
+  listed?: { device: string; label: string }[];
   /** Two blobs in the file, one of them with bytes that don't match its name, as a file from before the writer checked them could be (spec 05 §9). */
   damagedBlob?: boolean;
 }
@@ -97,8 +100,26 @@ export async function makeFixture(dir: string, name: string, spec: FixtureSpec):
       const other = newDeviceKey(w.rng);
       const r = await f.saveMany([{ vaultOwner: g0.person, tierName: 'family', content: { type: 'device', item: deviceItemId(other.pubkey), op: 'create', set: { device: other.pubkey, label: spec.otherDevice.label, platform: 'web' } } }]);
       if (!r.ok) throw new Error(`fixture: the second device was refused: ${r.reason}`);
+      if (spec.otherDevice.listed) {
+        const snap = f.snapshot()!, had = snap.records.at(-1)!.devices;
+        const record = await signRecord(w.guardianSigner, nextRecord(latestRecordEvent(snap)!, { devices: { ...had, [g0.person]: [...(had[g0.person] ?? []), other.pubkey] } }), w.clock.nowSeconds());
+        const listed = await f.save(familyFact(record));
+        if (!listed.ok) throw new Error(`fixture: the record listing the second device was refused: ${listed.reason}`);
+      }
       const batch = await f.requestBatch();
       if (batch === null || batch.state !== 'signed') throw new Error(`fixture: the second device's batch was not signed (${batch?.state ?? 'none'})`);
+    }
+    if (spec.listed !== undefined) {
+      const r = await f.saveMany(spec.listed.map(({ device, label }) => ({ vaultOwner: g0.person, tierName: 'family' as const,
+        content: { type: 'device' as const, item: deviceItemId(device), op: 'create' as const, set: { device, label, platform: 'web' } } })));
+      if (!r.ok) throw new Error(`fixture: a listed device was refused: ${r.reason}`);
+      const snap = f.snapshot()!, had = snap.records.at(-1)!.devices;
+      const devices = { ...had, [g0.person]: [...(had[g0.person] ?? []), ...spec.listed.map((d) => d.device)] };
+      const record = await signRecord(w.guardianSigner, nextRecord(latestRecordEvent(snap)!, { devices }), w.clock.nowSeconds());
+      const saved = await f.save(familyFact(record));
+      if (!saved.ok || f.snapshot()?.ledger.record.eventId !== record.id) throw new Error('fixture: the record listing the devices was not accepted');
+      const batch = await f.requestBatch();
+      if (batch === null || batch.state !== 'signed') throw new Error(`fixture: the listed devices' batch was not signed (${batch?.state ?? 'none'})`);
     }
     await s.settled();
     let bytes: Uint8Array;

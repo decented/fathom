@@ -437,6 +437,64 @@ describe('signIn (spec 01 §2)', () => {
     expect(await only!.get('signer')).toBeNull();
   });
 
+  // Spec 01 §2, §4: the person can always stop, also while the signer has gone quiet in the middle of the check.
+  const quietCheck = () => {
+    let calls = 0, answer!: () => void;
+    const held = new Promise<void>((done) => { answer = done; });
+    return { check: async (): Promise<void> => { if (++calls === 1) throw Object.assign(new Error('off'), { name: 'SignerRejected' }); await held; }, answer, calls: () => calls };
+  };
+
+  it('stopping while a retried check waits removes the set-up at once, not when the signer answers', async () => {
+    const w = world(), quiet = quietCheck(), stop = new AbortController();
+    const r = await signIn({ ...w.signInPorts, checkAllowAlways: quiet.check }, { onUri: () => undefined, signal: stop.signal });
+    if (r.ok || r.reason !== 'allow-always-off') throw new Error('expected allow-always-off');
+    const again = r.retry();
+    await until(() => quiet.calls() === 2, 'asked again');
+    stop.abort();
+    expect(await again).toEqual({ ok: false, reason: 'pairing-failed', error: 'AbortError' });
+    expect(await w.db.profiles()).toEqual([]);
+    expect(w.deletedStores).toHaveLength(1);
+    // A late answer brings nothing back.
+    quiet.answer();
+    await Promise.resolve();
+    expect(await w.db.profiles()).toEqual([]);
+  });
+
+  it('stopping while the first check waits removes the set-up too', async () => {
+    const w = world(), stop = new AbortController();
+    let asked = false;
+    const first = signIn({ ...w.signInPorts, checkAllowAlways: () => { asked = true; return new Promise<void>(() => undefined); } }, { onUri: () => undefined, signal: stop.signal });
+    await until(() => asked, 'asked');
+    expect(await w.db.profiles()).toHaveLength(1);
+    stop.abort();
+    expect(await first).toEqual({ ok: false, reason: 'pairing-failed', error: 'AbortError' });
+    expect(await w.db.profiles()).toEqual([]);
+  });
+
+  it('two cancels are one removal, and one that failed part-way can be tried again', async () => {
+    const w = world({ allowAlways: false });
+    let broken = true, destroyed = 0;
+    const ports: SignInPorts = {
+      ...w.signInPorts,
+      keyStoreFor: (id) => {
+        const ks = w.signInPorts.keyStoreFor(id);
+        // As the browser's KeyStore: a second destroy is refused.
+        return { ...ks, destroy: async () => { if (++destroyed > 1) throw Object.assign(new Error('gone'), { name: 'Destroyed' }); await ks.destroy(); } };
+      },
+      deleteStore: async (device) => { if (broken) throw new Error('the database is held'); await w.signInPorts.deleteStore(device); },
+    };
+    const r = await signIn(ports, { onUri: () => undefined });
+    if (r.ok || r.reason !== 'allow-always-off') throw new Error('expected allow-always-off');
+    await expect(r.cancel()).rejects.toThrow('the database is held');
+    expect(await w.db.profiles()).toHaveLength(1);
+    broken = false;
+    const [a, b] = await Promise.all([r.cancel(), r.cancel()]);
+    expect(a).toEqual(b);
+    expect(a).toMatchObject({ removed: true });
+    expect(w.deletedStores).toHaveLength(1);
+    expect(await w.db.profiles()).toEqual([]);
+  });
+
   it('a pairing that fails leaves nothing behind (no device key, no profile)', async () => {
     const w = world();
     const ports: SignInPorts = { ...w.signInPorts, pairSigner: async () => Promise.reject(Object.assign(new Error('no'), { name: 'TimeoutError' })) };

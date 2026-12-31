@@ -5,7 +5,7 @@ import { perSnapshotArgs } from './shared';
 // The sync panel's local half (spec 15 §6, as it reads in storage mode 1): what is waiting, what is unconfirmed, when the
 // next batch is due, and bindings in conflict. Relay and outbox state join in M4. Pure.
 
-/** What a parked fact is waiting for, in the spec 15 §6 words. `beyond-cut` is dropped for good; the rest wait or were refused. */
+/** What a parked fact is waiting for, in the spec 15 §6 words. `beyond-cut` is hidden and not tried again, though it stays stored; the rest wait or were refused. */
 export type ParkedGroup = 'binding' | 'keys' | 'newer-version' | 'unknown-tier' | 'beyond-cut' | 'refused' | 'waiting-item';
 
 /** Display order of the groups. */
@@ -15,7 +15,7 @@ export interface SyncPanel {
   /** Spec 01 §3: the family's storage mode. */
   storageMode: 1 | 2 | 3;
   /** Facts that cannot count yet or at all, by what they wait for; groups with a count of zero are left out. A `device.session` fact isn't here, unless it was refused: a refusal is a signal, whatever the fact. */
-  parked: { group: ParkedGroup; count: number; /** True for a fact dropped for good (past a removal's cut, spec 02 §4); it will not be retried. */ final: boolean }[];
+  parked: { group: ParkedGroup; count: number; /** True for a fact past a removal's cut (spec 02 §4): it stays stored, hidden, and will not be retried. */ final: boolean }[];
   /** The refused facts by reason (spec 05 §6): a subset of the `refused` group, including facts the item fold refused (spec 06 §4). */
   refused: { reason: string; count: number }[];
   /** This device's facts not yet in a valid batch (`batchN` is null, spec 03 §4); what `countedContent` leaves out isn't counted. The batch cadence below is `batchCadence`, the rule `batchDue` uses (spec 03 §3 "unbatched"). */

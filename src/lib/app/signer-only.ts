@@ -1,9 +1,14 @@
 import { deviceItemId, epochIndexName, epochKeyName, itemKey, readRootsIndex, rootKeyName, rootsIndexName, type Snapshot } from '../core';
 import { signerOnlyDevices } from '../core/bindings/signer-only';
+import { epochBringersName, rootsHeldName } from '../core/keys/epoch-bringers';
+import { rootsApart, rootsApartName, rootsReadName } from '../core/keys/roots-read';
+import { ownKeysName } from '../core/keys/epoch-own';
 import { epochSetName } from '../core/keys/epoch-set';
+import { HEX64 } from '../core/bytes';
 import type { KeyStore } from '../core/ports';
 import { ask, liveFathom, saved, Stop } from './child-profile';
 import type { Confirm } from './confirm';
+import { CorruptValue, DEVICE_REMOVAL_NAME, readSealedJson } from './key-names';
 import type { PendingOutcome } from './runtime';
 import type { SessionHost } from './runtime-ports';
 
@@ -28,15 +33,25 @@ export function signerOnlyOffer(snap: Snapshot | null, person: string, device: s
   return [...snap.ledger.devices.keys()].some((d) => d !== device && live(d) && !marked.has(d));
 }
 
+/** The roots a removal under way has made, which aren't among a vault's roots until they are named (04 §6). Read as it is stored: this file loads at the start, and the removal's own code (`device-removal.ts`) doesn't. */
+async function rootsBeingMade(ks: KeyStore): Promise<{ vaultId: unknown; fp: string }[]> {
+  const raw = await readSealedJson(ks, DEVICE_REMOVAL_NAME).catch((e: unknown) => { if (e instanceof CorruptValue) return null; throw e; }), vaults = raw?.['vaults'];
+  return Array.isArray(vaults) ? vaults.flatMap((v: unknown) => (isObject(v) && typeof v['fp'] === 'string' && HEX64.test(v['fp']) ? [{ vaultId: v['vaultId'], fp: v['fp'] }] : [])) : [];
+}
+
 /** Every root and tier key this profile's KeyStore may hold for the family's vaults (by the names the record, the configs and the indexes give), deleted. */
 async function dropKeys(snap: Snapshot, ks: KeyStore): Promise<void> {
+  const made = await rootsBeingMade(ks);
   for (const v of snap.ledger.record.vaults) {
-    const fps = new Set([v.rootFp, ...(await readRootsIndex(ks, v.vaultId).catch(() => [] as string[]))]);
+    const fps = new Set([v.rootFp, ...(await readRootsIndex(ks, v.vaultId).catch(() => [] as string[])), ...await rootsApart(ks, v.vaultId), ...made.flatMap((m) => (m.vaultId === v.vaultId ? [m.fp] : []))]);
     const config = snap.model.items.get(itemKey(v.pubkey, v.vaultId, 'vault.config'))?.result.state;
     const roots = config && !config.tombstoned ? config.fields['roots'] : undefined;
     if (isObject(roots)) for (const fp of Object.keys(roots)) fps.add(fp);
     for (const fp of fps) await ks.delete(rootKeyName(v.vaultId, fp));
     await ks.delete(rootsIndexName(v.vaultId));
+    await ks.delete(rootsHeldName(v.vaultId));
+    await ks.delete(rootsReadName(v.vaultId));
+    await ks.delete(rootsApartName(v.vaultId));
     const tiers = config && !config.tombstoned && isObject(config.fields['tiers']) ? config.fields['tiers'] as Record<string, unknown> : {};
     for (const tierId of Object.values(v.tiers)) {
       const epochs = new Set<string>([`e1-${v.rootFp.slice(0, 8)}`]);
@@ -51,6 +66,8 @@ async function dropKeys(snap: Snapshot, ks: KeyStore): Promise<void> {
       for (const epoch of epochs) if (EPOCH_RE.test(epoch)) await ks.delete(epochKeyName(tierId, epoch));
       await ks.delete(epochIndexName(tierId));
       await ks.delete(epochSetName(tierId));
+      await ks.delete(epochBringersName(tierId));
+      await ks.delete(ownKeysName(tierId));
     }
   }
 }

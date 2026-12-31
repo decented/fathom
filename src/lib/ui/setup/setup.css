@@ -26,6 +26,14 @@
   object-fit: cover;
   background: var(--surface);
 }
+/* Until the camera plays there is nothing to see: the preview stays on the page (the scan needs it there) without a blank square in its place. */
+.setup-page .camera-preview.waiting {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
 .setup-page .button,
 .setup-page button {
   display: inline-flex;

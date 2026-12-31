@@ -1,6 +1,8 @@
 import { MAX_POST } from '../../../core/calendar/capture-limit';
 import { addDays, isCalendarDate } from '../../../core/calendar';
-import { WEEKDAYS, type CalendarForm } from '../form';
+import type { CalendarForm } from '../form';
+import { readRepeat } from './repeat';
+import { repeatOffer, type RepeatOffer } from './repeat-offer';
 
 /** Capture can supply event details, never permissions, people, reminders or record identities. */
 export type CaptureFields = Partial<
@@ -25,6 +27,8 @@ export type CaptureFields = Partial<
     | 'count'
   >
 >;
+/** What a post gave. Its repeat is never among the fields: `repeatOffer` is one that the review asks about, `repeatUnread` says that the post mentions one that could not be read for certain. */
+export type PostFields = CaptureFields & { repeatOffer?: RepeatOffer; repeatUnread?: true };
 export { MAX_POST };
 const months = [
   'january',
@@ -49,8 +53,20 @@ function civil(year: string, month: number, day: string): string {
 export function findLink(text: string): string | undefined {
   const match = text.match(/https?:\/\/[^\s<>"']+/iu);
   if (!match) return;
+  // Step back over the sentence's punctuation, and over a closing bracket only when the address holds no opening one for it. The brackets are paired once and the end walked back
+  // once: a pattern anchored at the end would start again at every bracket of a crafted address, and the text is not the guardian's own.
+  const address = match[0], alone = new Set<number>();
+  let end = address.length, open = 0;
+  for (let i = 0; i < address.length; i++) {
+    if (address[i] === '(') open++;
+    else if (address[i] === ')' && --open < 0) {
+      open = 0;
+      alone.add(i);
+    }
+  }
+  while (end > 0 && ('.,;!?'.includes(address[end - 1]!) || alone.has(end - 1))) end--;
   try {
-    const url = new URL(match[0].replace(/[.,;!?)]+$/u, ''));
+    const url = new URL(address.slice(0, end));
     if (!url.username && !url.password) return url.href;
   } catch {
     /* An incomplete address stays in the post. */
@@ -59,25 +75,36 @@ export function findLink(text: string): string | undefined {
 }
 
 /** en-GB is the app's supported locale. Dates without a year and ambiguous numeric ranges need review. */
-export function readPost(input: string, today: string): CaptureFields {
+export function readPost(input: string, today: string): PostFields {
   if (input.length > MAX_POST) throw new RangeError('Post too large');
   const lines = input
     .trim()
     .split(/\r?\n/u)
     .map((line) => line.trim())
     .filter(Boolean);
-  const fields: CaptureFields = {};
+  const fields: PostFields = {};
   const text = input.replace(/https?:\/\/[^\s]+/giu, ' ');
+  // Each full date is rewritten as the ISO one, so that the repeat is read from one form of date. One that doesn't exist stays as it was written.
   const dates = new Set<string>();
-  for (const m of text.matchAll(/\b(\d{4})-(\d{2})-(\d{2})\b/gu)) dates.add(civil(m[1]!, Number(m[2]), m[3]!));
-  for (const m of text.matchAll(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/gu)) dates.add(civil(m[3]!, Number(m[2]), m[1]!));
-  for (const m of text.matchAll(/\b(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]{3,9})\s+(\d{4})\b/giu)) {
-    const month = months.findIndex((name) => name === m[2]!.toLowerCase() || name.slice(0, 3) === m[2]!.toLowerCase());
-    if (month >= 0) dates.add(civil(m[3]!, month + 1, m[1]!));
-  }
-  for (const m of text.matchAll(/\b(today|tomorrow)\b/giu))
-    dates.add(m[1]!.toLowerCase() === 'today' ? today : addDays(today, 1));
+  const dated = (said: string, value: string) => {
+    dates.add(value);
+    return value || said;
+  };
+  const iso = text
+    .replace(/\b(\d{4})-(\d{2})-(\d{2})\b/gu, (said: string, y: string, m: string, d: string) => dated(said, civil(y, Number(m), d)))
+    .replace(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/gu, (said: string, d: string, m: string, y: string) => dated(said, civil(y, Number(m), d)))
+    .replace(/\b(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]{3,9})\s+(\d{4})\b/giu, (said: string, d: string, name: string, y: string) => {
+      const month = months.findIndex((m) => m === name.toLowerCase() || m.slice(0, 3) === name.toLowerCase());
+      return month < 0 ? said : dated(said, civil(y, month + 1, d));
+    })
+    .replace(/\b(today|tomorrow)\b/giu, (word: string) => dated(word, word.toLowerCase() === 'today' ? today : addDays(today, 1)));
   if (dates.size === 1) fields.startDate = [...dates][0];
+  const { repeat, start } = readRepeat(iso);
+  if (repeat === 'unread') fields.repeatUnread = true;
+  else if (repeat) fields.repeatOffer = repeatOffer(repeat);
+  // A last date is not the day the event is on.
+  if (start) fields.startDate = start;
+  else if (start === '') delete fields.startDate;
   const clock = /\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b|\b(\d{1,2}):(\d{2})\b/giu;
   const times = [...text.matchAll(clock)];
   function time(m: RegExpMatchArray): string {
@@ -125,33 +152,6 @@ export function readPost(input: string, today: string): CaptureFields {
   else {
     const at = text.match(/\b(?:at|venue is)\s+([\p{Lu}][^\n.;,]{1,200}?)(?=\s+(?:at|on|from)\s+|[.\n;,]|$)/u);
     if (at) fields.location = at[1]!.trim();
-  }
-  const weekdayNames = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
-  const repeat = /\bevery (day|week|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/iu.exec(
-    text,
-  );
-  if (
-    repeat &&
-    !/\b(?:except|alternate|until|through|times|for\s+(?:[\w-]+\s+)?(?:weeks?|months?|years?|sessions?))\b/iu.test(text)
-  ) {
-    const word = repeat[1]!.toLowerCase(),
-      day = weekdayNames.indexOf(word);
-    if (day >= 0) {
-      fields.frequency = 'WEEKLY';
-      const following = text.slice(repeat.index + repeat[0].length);
-      const extraDays =
-        /^(?:(?:\s*,\s*(?:and\s+)?|\s+(?:and|&)\s+)(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b)+/iu.exec(
-          following,
-        )?.[0] ?? '';
-      const names = [
-        word,
-        ...(extraDays.toLowerCase().match(/monday|tuesday|wednesday|thursday|friday|saturday|sunday/gu) ?? []),
-      ];
-      fields.days = WEEKDAYS.filter((_, i) => names.includes(weekdayNames[i]!));
-    } else
-      fields.frequency = ({ day: 'DAILY', week: 'WEEKLY', month: 'MONTHLY', year: 'YEARLY' } as const)[
-        word as 'day' | 'week' | 'month' | 'year'
-      ];
   }
   const title = lines.find((line) => /^(?:title|event|what)\s*:/iu.test(line));
   const first = lines[0];

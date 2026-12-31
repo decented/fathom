@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { fromBase64 } from '../../core/bytes';
 import { PROOF_EXTENSION, PROOF_MIME } from '../browser/files';
+import { FileNameTaken, FilePlaceUnknown } from '../saved-file';
 import { saveAndroidFile, type AndroidFiles } from './files';
 
 const TICKET = '00000000-0000-4000-8000-000000000001';
@@ -53,6 +54,18 @@ describe('Android document saving', () => {
     const f = fixture(); f.files.write = async () => { throw first; }; f.files.abort = async () => { throw new Error('cleanup fixture'); };
     await expect(saveAndroidFile(f.files, 'fixture.fathom', 'application/octet-stream', new Uint8Array([1]))).rejects.toBe(first);
     expect(f.finished()).toBe(0);
+  });
+  it('names a refusal to save over an existing file, writes nothing, and passes any other refusal on as it is', async () => {
+    const f = fixture();
+    f.files.beginSave = async () => { throw Object.assign(new Error('File operation could not complete'), { code: 'NameTaken' }); };
+    await expect(saveAndroidFile(f.files, 'fixture.fathom', 'application/octet-stream', new Uint8Array([1]))).rejects.toBeInstanceOf(FileNameTaken);
+    expect(f.chunks).toHaveLength(0); expect(f.finished()).toBe(0); expect(f.aborted()).toBe(0);
+    f.files.beginSave = async () => { throw Object.assign(new Error('File operation could not complete'), { code: 'PlaceUnknown' }); };
+    await expect(saveAndroidFile(f.files, 'fixture.fathom', 'application/octet-stream', new Uint8Array([1]))).rejects.toBeInstanceOf(FilePlaceUnknown);
+    expect(f.chunks).toHaveLength(0); expect(f.finished()).toBe(0); expect(f.aborted()).toBe(0);
+    const other = Object.assign(new Error('File operation could not complete'), { code: 'FileFailure' });
+    f.files.beginSave = async () => { throw other; };
+    await expect(saveAndroidFile(f.files, 'fixture.fathom', 'application/octet-stream', new Uint8Array([1]))).rejects.toBe(other);
   });
   it('never reports a saved name after native close fails', async () => {
     const f = fixture(), failure = new Error('close fixture'); f.files.finish = async () => { throw failure; };

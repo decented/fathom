@@ -57,11 +57,11 @@ export function tauriBuildArgs(args) {
   return ['build', ...(names ? [] : ['--no-bundle']), ...args];
 }
 
-/** Release entrypoints refuse environment overrides that could enable probe code or defeat its release compile guard.
+/** Release entrypoints refuse environment overrides that could enable probe code or defeat its release compile guard, and the setting that lets a test build past the web build's gates.
  * @param {Record<string, string | undefined>} env
  */
 export function assertReleaseEnv(env) {
-  for (const name of ['TAURI_CONFIG', 'CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS']) {
+  for (const name of ['TAURI_CONFIG', 'CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS', 'FATHOM_TEST_BUILD']) {
     if (env[name] !== undefined) throw new Error(`desktop build: ${name} is not allowed in a release build`);
   }
 }

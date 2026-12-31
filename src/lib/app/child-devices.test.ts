@@ -5,8 +5,10 @@ import { newDeviceKey, readFactTags } from '../core/events/fact-event';
 import { buildLedger } from '../core/model/ledger';
 import { buildModel } from '../core/model/model';
 import { insecureSeededRng } from '../core/ports';
-import { cutAway, pendingCuts, unbatchedCount } from './child-devices';
-import { setUpAgainLoss } from './child-profile';
+import { childrenLeft, cutAway, pendingCuts, readTell, toTell, unbatchedCount } from './child-devices';
+import { setUpAgainLoss } from './child-removal';
+import { chosenChildDevice } from './tier-rotation';
+import { devices } from '../views/people';
 
 // What a recovery cut, and what removing a child device would cut, from a real ledger (spec 02 §2). `ledger.facts` holds accepted facts only, so a fake that lists a fact beyond a cut there hides a count that never matches.
 
@@ -161,8 +163,8 @@ describe('setUpAgainLoss', () => {
     expect(snap.ledger.status.get(hidden.id)).toEqual({ kind: 'parked', reason: 'no-key' });
     const row = { id: 'aa'.repeat(16), person: sam, device: tabletSam.pubkey, role: 'child' };
     const host = { profile: { person: s.fx.people.mum.pubkey }, fathom: () => ({ writable: false, snapshot: () => snap }) };
-    const ports = { db: { profile: async () => row }, openStore: async () => ({ events: async () => [], close: async () => undefined }) };
-    expect(await setUpAgainLoss(host as never, ports as never, row.id)).toEqual({ ok: true, lost: 2, linked: false });
+    const ports = { db: { profile: async () => row }, openStore: async () => ({ events: async () => [], draftIds: async () => [], close: async () => undefined }) };
+    expect(await setUpAgainLoss(host as never, ports as never, row.id)).toMatchObject({ ok: true, lost: 2, linked: false });
   });
 });
 
@@ -176,5 +178,46 @@ describe('unbatchedCount', () => {
     s.fact('dadPhone', 'dad', 'private', { type: 'entry', item: '0a'.repeat(16), op: 'create', set: { date: '2026-01-01', mode: 'write', text: 'hello' } });
     expect(unbatchedCount(snapshotOf(s), dad, who)).toBe(1);
     expect(unbatchedCount(null, dad, who)).toBe(0);
+  });
+});
+
+describe('childrenLeft', () => {
+  /** Mum's phone set up Sam's phone and the tablet with both children's profiles. `relays`: mode 2. */
+  const family = (relays: boolean, change?: (s: ReturnType<typeof scenario>) => void) => {
+    const s = scenario(); s.standardFamily(); change?.(s); const snap = snapshotOf(s), last = snap.records.at(-1)!, { mumPhone, samPhone, tabletSam, tabletAda } = s.fx.devices, mum = s.fx.people.mum.pubkey;
+    const at = { ...snap, records: [...snap.records.slice(0, -1), { ...last, storage: { ...last.storage, mode: relays ? 2 : 1 } } as typeof last] }, sorted = (...d: { pubkey: string }[]): string[] => d.map((x) => x.pubkey).sort();
+    return { s, at, mum, phone: mumPhone.pubkey, samPhone, tabletSam, tabletAda, sorted, left: (said: Parameters<typeof childrenLeft>[4] = {}, here: string[] = [], most = 8) => childrenLeft(at, mum, [mumPhone.pubkey], new Set(here), said, most) };
+  };
+  const batched = (s: ReturnType<typeof scenario>): void => void s.batch('mumPhone');
+
+  it('with relays asks about each the family has confirmed, until the person has said whether it stays or goes', () => {
+    const f = family(true, batched), all = f.sorted(f.samPhone, f.tabletSam, f.tabletAda);
+    expect(f.left()).toEqual({ all, ask: all, tell: [], lived: false, goes: [] });
+    expect(f.left({ kept: [f.samPhone.pubkey], gone: [f.tabletSam.pubkey] })).toEqual({ all, ask: [f.tabletAda.pubkey], tell: [], lived: false, goes: [f.tabletSam.pubkey] });
+    expect(f.left({}, [f.tabletAda.pubkey])).toMatchObject({ all, ask: f.sorted(f.samPhone, f.tabletSam), goes: [] }); // that one lives on this device
+  });
+  it('names one the family never confirmed, and removes it', () => {
+    const f = family(true), all = f.sorted(f.samPhone, f.tabletSam, f.tabletAda), lastFirst = [f.tabletAda, f.tabletSam, f.samPhone].map((d) => d.pubkey); expect(f.left()).toEqual({ all, ask: [], tell: lastFirst, lived: false, goes: all }); // the one added last first
+    const g = family(true, batched), last = g.at.records.at(-1)!; g.at.records.splice(-1, 1, { ...last, devices: { ...last.devices, [g.s.fx.people.sam.pubkey]: [g.tabletSam.pubkey] } });
+    expect(g.left()).toMatchObject({ ask: g.sorted(g.tabletSam, g.tabletAda), tell: [g.samPhone.pubkey], goes: [g.samPhone.pubkey] });
+    expect(g.left({ gone: ['1', '2'] }, [], 1)).toMatchObject({ tell: [], goes: [g.samPhone.pubkey] }); // more than are told of were told before
+  });
+  it('without relays asks nothing and tells which children\'s profiles go', () => {
+    const f = family(false, batched), all = f.sorted(f.samPhone, f.tabletSam, f.tabletAda); expect({ ...f.left(), tell: [...f.left().tell].sort() }).toEqual({ all, ask: [], tell: all, lived: true, goes: all }); expect(f.left({ gone: all })).toMatchObject({ tell: [], goes: all });
+  });
+  it('leaves out one whose maker was removed before, and doesn\'t ask about a child without a link', () => {
+    const f = family(true, (s) => { batched(s); s.removeByIdentity('dadPhone', 'mumPhone', 'mum', s.closeBy('mumPhone', 'mumPhone').cut); }); expect(f.left()).toMatchObject({ ask: [], tell: [], goes: [] }); expect(f.left().all).toHaveLength(3);
+    const g = family(true, batched), last = g.at.records.at(-1)!; g.at.records.splice(-1, 1, { ...last, children: last.children.map((c) => (c.name === 'Sam' ? { ...c, links: [] } : c)) });
+    expect(g.left()).toMatchObject({ ask: [g.tabletAda.pubkey], tell: [], goes: g.sorted(g.samPhone, g.tabletSam) }); // core leaves these, and Settings asks
+  });
+  it('and that one is on the Devices page like any other: in use, and it can be removed there', () => {
+    const f = family(true, (s) => { batched(s); s.removeByIdentity('dadPhone', 'mumPhone', 'mum', s.closeBy('mumPhone', 'mumPhone').cut); }), sam = f.s.fx.people.sam.pubkey;
+    expect(devices(f.at, sam).filter((d) => d.status === 'active').map((d) => d.device).sort()).toEqual(f.sorted(f.samPhone, f.tabletSam));
+    expect(chosenChildDevice(f.at, f.mum, f.samPhone.pubkey, new Set())).toMatchObject({ name: 'Sam', device: f.samPhone.pubkey });
+  });
+  it('afterwards names the removed ones the child is to be told of, and reads a list it can\'t understand as none', () => {
+    const f = family(true, (s) => { batched(s); s.removeByIdentity('dadPhone', 'samPhone', 'mum', '0'); }), gone = [f.samPhone.pubkey, f.tabletSam.pubkey]; expect(toTell(f.at, gone)).toEqual([f.samPhone.pubkey]);
+    const g = family(false, (s) => { batched(s); s.removeByIdentity('dadPhone', 'samPhone', 'mum', '0'); }); expect(toTell(g.at, gone)).toEqual([]);
+    expect([readTell(null), readTell('{'), readTell('["a",1]')]).toEqual([[], [], ['a']]);
   });
 });

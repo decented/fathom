@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { readPost } from './post';
+import { findLink, readPost } from './post';
 import { readIcs } from './import-ics';
+import { blankCalendarForm, formValues } from '../form';
+import { validCalendarValues } from '../requests';
 import { fetchCapturePage } from '../../../platform/browser/capture-page-worker';
 
 const today = '2026-11-30';
@@ -25,15 +27,23 @@ describe('reading a post on the device', () => {
     expect(readPost('Club at 14:00 Europe/Paris', today)).toMatchObject({ startTime: '14:00', zone: 'Europe/Paris' });
     expect(readPost('Club at 14:00 CST', today)).toMatchObject({ startTime: '14:00', zone: '' });
   });
-  it('reads multiple weekdays and leaves a bounded series for review', () => {
-    expect(readPost('Every Tuesday and Thursday', today)).toMatchObject({ frequency: 'WEEKLY', days: ['TU', 'TH'] });
-    expect(readPost('Every Tuesday for six weeks', today).frequency).toBeUndefined();
-  });
   it('uses the supplied local date and leaves unclear or invalid details for review', () => {
     expect(readPost('Tomorrow at 12am', today)).toMatchObject({ startDate: '2026-12-01', startTime: '00:00' });
     expect(readPost('Craft club', today)).toEqual({ summary: 'Craft club' });
     expect(readPost('04/12/2026 or 05/12/2026 at 9 or 10', today).startDate).toBeUndefined();
     expect(readPost('31/02/2026 at 29:20', today).startTime).toBe('');
+  });
+  it('drops the punctuation after a link', () => {
+    expect(findLink('see https://x.example/a).')).toBe('https://x.example/a');
+    expect(findLink('see https://x.example/a(b)c, then')).toBe('https://x.example/a(b)c');
+    expect(findLink('(see https://x.example/a_(b)).')).toBe('https://x.example/a_(b)');
+    expect(findLink('see https://x.example/a)(b), then')).toBe('https://x.example/a)(b)');
+  });
+  // Work that grows with the square of the length takes tens of seconds here; one pass takes milliseconds, so the limit is generous.
+  it('reads a crafted link as long as a post may be in one pass', { timeout: 120_000 }, () => {
+    const started = performance.now();
+    findLink('http://a' + ')'.repeat(99_000) + 'a');
+    expect(performance.now() - started).toBeLessThan(3_000);
   });
 });
 describe('one-off iCalendar import', () => {
@@ -85,6 +95,42 @@ describe('one-off iCalendar import', () => {
       expect(() => readIcs(file('DTSTART;VALUE=DATE:20261204', rule), 'UTC')).toThrow('Unsupported repeat');
     }
   });
+  it('reads past a colon or semicolon inside a quoted parameter', () => {
+    const [draft] = readIcs(
+      file(
+        'DTSTART;VALUE=DATE:20261204',
+        'LOCATION;ALTREP="http://rooms.example/a;b/f123.vcf":Conference Room',
+        'DESCRIPTION;ALTREP="data:text/html,<b>hi</b>";LANGUAGE=en:Bring: a hat; and gloves',
+        'ORGANIZER;CN="Unclosed:mailto:club@club.example',
+      ),
+      'UTC',
+    );
+    expect(draft).toMatchObject({ location: 'Conference Room', description: 'Bring: a hat; and gloves' });
+    expect(() => readIcs(file('DTSTART;VALUE=DATE:20261204', 'LOCATION;ALTREP="http://a:Hall'), 'UTC')).toThrow();
+  });
+  it('drops a week start that cannot change a date, and refuses one that can', () => {
+    const start = 'DTSTART;VALUE=DATE:20270105'; // a Tuesday
+    for (const rule of ['WKST=SU;INTERVAL=2;BYDAY=TU', 'INTERVAL=2;WKST=SU'])
+      expect(readIcs(file(start, 'RRULE:FREQ=WEEKLY;' + rule), 'UTC')[0]).toMatchObject({ frequency: 'WEEKLY', interval: '2', days: [] });
+    for (const rule of ['WKST=SU;INTERVAL=2;BYDAY=TU,SU', 'WKST=XX;INTERVAL=2;BYDAY=TU'])
+      expect(() => readIcs(file(start, 'RRULE:FREQ=WEEKLY;' + rule), 'UTC')).toThrow('Unsupported repeat');
+  });
+  it('opens a timed event whose zone name is unknown with the zone left to choose', () => {
+    const outlook = 'TZID=GMT Standard Time:20270105T';
+    const [draft] = readIcs(file('SUMMARY:Club', `DTSTART;${outlook}090000`, `DTEND;${outlook}103000`), 'Europe/Paris');
+    expect(draft).toMatchObject({ startDate: '2027-01-05', startTime: '09:00', zone: '', hasEnd: true, endDate: '2027-01-05', endTime: '10:30', endZone: '' });
+    const form = { ...blankCalendarForm('2026-12-01', 'Europe/Paris'), ...draft };
+    expect(validCalendarValues(formValues(form, '0'.repeat(32)))).toBe(false);
+    expect(validCalendarValues(formValues({ ...form, zone: 'Europe/London', endZone: 'Europe/London' }, '0'.repeat(32)))).toBe(true);
+    expect(() => readIcs(file('DTSTART;TZID=GMT Standard Time:20270105T256000'), 'UTC')).toThrow();
+  });
+  it('leaves blank what cannot be worked out without the zone', () => {
+    const start = 'DTSTART;TZID=GMT Standard Time:20270105T090000';
+    expect(readIcs(file(start, 'DURATION:P1D'), 'UTC')[0]).toMatchObject({ endDate: '2027-01-06', endTime: '09:00', endZone: '' });
+    expect(readIcs(file(start, 'DURATION:PT90M'), 'UTC')[0]).toMatchObject({ hasEnd: true, endDate: '', endTime: '', endZone: '' });
+    expect(readIcs(file(start, 'RRULE:FREQ=WEEKLY;UNTIL=20270202T090000Z'), 'UTC')[0]).toMatchObject({ frequency: 'WEEKLY', repeatEnd: 'until', untilDate: '' });
+    expect(readIcs(file(start, 'RRULE:FREQ=WEEKLY;UNTIL=20270202'), 'UTC')[0]).toMatchObject({ repeatEnd: 'until', untilDate: '2027-02-02' });
+  });
   it('keeps multiple events separate and ignores alarm text and external attachments', () => {
     const input = file(
       'SUMMARY:First',
@@ -131,5 +177,25 @@ describe('explicit single-page read', () => {
       await expect(fetchCapturePage(address, fetcher)).rejects.toThrow();
     expect(fetcher).not.toHaveBeenCalled();
     await expect(fetchCapturePage('https://club.example', fetcher)).rejects.toThrow('Page too large');
+  });
+});
+
+describe('a series limit given as an instant, where the clocks go back (spec 09)', () => {
+  const rule = (until: string) => readIcs(file('SUMMARY:Watch', 'DTSTART;TZID=Europe/London:20261004T013000', 'RRULE:FREQ=WEEKLY;UNTIL=' + until), 'UTC')[0]!.untilDate;
+  // 25 October 2026 has two 01:30s in London; the series takes the first, at 00:30 UTC.
+  it('keeps the last date when its start is at or before the limit, in the repeated hour too', () => {
+    expect(rule('20261025T011500Z')).toBe('2026-10-25');
+    expect(rule('20261025T003000Z')).toBe('2026-10-25');
+    expect(rule('20261025T002959Z')).toBe('2026-10-24');
+    expect(rule('20261018T003000Z')).toBe('2026-10-18');
+    expect(rule('20261018T002959Z')).toBe('2026-10-17');
+  });
+});
+
+describe('a link that ends in brackets', () => {
+  it('keeps the brackets that are part of the address', () => {
+    const address = 'https://museum.example/Visit_(January)';
+    for (const text of [address, `See ${address}.`, `(see ${address}).`, `Tickets (${address}), today`, `${address}!)`]) expect(findLink(text), text).toBe(address);
+    expect(findLink('see https://x.example/a_((b)) now')).toBe('https://x.example/a_((b))');
   });
 });

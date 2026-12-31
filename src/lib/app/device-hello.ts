@@ -15,7 +15,8 @@ import type { WrapDependency } from './wrap-router';
  * hold yet may change the answer, with `on` naming what the inbox waits on (spec 05 §6: the wrap is judged again at the next pass once that changes): the sending
  * device or the new device is not bound here yet (the inbox's `sender` dependency, with the member's vault), or the old devices' identity removals have not arrived
  * (`removals`: they come as facts, with no new record version); or the offer to list the device is waiting for the person (spec 02 §2: the confirmation is in
- * Fathom), and with no `on` the inbox waits on the accepted record. */
+ * Fathom), and with no `on` the inbox waits on the accepted record. A self-binding device that takes the place of removed ones and isn't bound here waits on `removals` with its offer too:
+ * its facts are fetched meanwhile, and after a reopening, which forgets the offer, the hello is read again. */
 export type DeviceHelloOutcome = { status: 'done' } | { status: 'waiting'; on?: WrapDependency };
 
 /** A read `devices` hello. `selfBinding`: the self-binding form (spec 02 §2, 06 §5 (d)), the device's own `device` fact and the identity batch covering it. */
@@ -119,9 +120,10 @@ async function judge(host: SessionHost, signal: AbortSignal, hello: DevicesHello
     }
     if (binding.person !== hello.member || binding.by !== null || snap.ledger.conflicts.has(device)) return settle(offers, hello);
   }
-  const offer = offers.get(hello.add);
-  if (offer?.id === hello.id) return offer.declined ? { status: 'done' } : { status: 'waiting' };
+  const offer = offers.get(hello.add), asked: DeviceHelloOutcome = hello.selfBinding && hello.member !== host.profile.person && (record.devices[hello.member] ?? []).length > 0 && !snap.ledger.devices.has(hello.add)
+    ? { status: 'waiting', on: { on: 'removals', member: hello.member } } : { status: 'waiting' };
+  if (offer?.id === hello.id) return offer.declined ? { status: 'done' } : asked;
   offers.set(hello.add, { id: hello.id, person: hello.member, name: person.name, device: hello.add, declined: false, ...(hello.selfBinding ? { evidence: hello.selfBinding } : {}) });
   offered();
-  return { status: 'waiting' };
+  return asked;
 }

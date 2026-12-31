@@ -21,7 +21,7 @@ export async function pairedClientNpub(keyStore: KeyStore): Promise<string | nul
   return shortNpub(key.pubkey);
 }
 
-/** What `runAddChild` refuses with when the pairing reached a Signet that is not the child asked for (`wrong-persona`) or a person already in the family (`already-member`). */
+/** What `runAddChild` refuses with when the pairing reached a Signet that is not the child asked for (`wrong-persona`) or a person already in the family (`already-member`). Not `added-elsewhere`: the right child was paired, and another device added them meanwhile. */
 const WRONG_PAIRING: ReadonlySet<string> = new Set(['wrong-persona', 'already-member']);
 
 /** Whether the scheduler's entry for the add-a-child says the pairing reached the wrong person. */

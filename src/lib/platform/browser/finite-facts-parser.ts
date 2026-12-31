@@ -2,10 +2,11 @@ import { HEX64, HEX32 } from '../../core/bytes';
 import { pickEvent } from '../../core/events/event';
 import { readFactTags } from '../../core/events/fact-event';
 import { wireJson } from '../../core/events/wire';
+import { KIND_REMOVAL_NOTICE } from '../../core/events/notice-shape';
 import { MAX_CONTENT_CHARS } from '../../core/facts/content';
-import { FACT_IDS_MAX, IDENTITY_WRAP_MAX_IDS, isDeviceWrapFilter, isFactIdsFilter, type FactIdsFilter, type FiniteFactQuery, type IdentityWrapFilter, type SyncFilter, type SyncQuery } from '../../core/sync/finite-receive-types';
+import { FACT_IDS_MAX, IDENTITY_WRAP_MAX_IDS, isDeviceWrapFilter, isFactIdsFilter, isNoticeFilter, type FactIdsFilter, type FiniteFactQuery, type IdentityWrapFilter, type NoticeFilter, type SyncFilter, type SyncQuery } from '../../core/sync/finite-receive-types';
 import { captureRequestedFactIds } from '../../core/sync/requested-fact-ids';
-import { FINITE_RECEIVE_MAX_AUTHORS, FINITE_RECEIVE_MAX_TIERS, FINITE_RECEIVE_MAX_QUERY_BYTES, FINITE_RECEIVE_MAX_WIRE_BYTES } from '../../core/sync/finite-receive-types';
+import { FINITE_RECEIVE_COUNTER, FINITE_RECEIVE_MAX_AUTHORS, FINITE_RECEIVE_MAX_COUNTERS, FINITE_RECEIVE_MAX_TIERS, FINITE_RECEIVE_MAX_QUERY_BYTES, FINITE_RECEIVE_MAX_WIRE_BYTES } from '../../core/sync/finite-receive-types';
 export const CONTROL_BYTES = 16384;
 /** JSON tokens the pre-parse allows: a relay's control frame is small; an EVENT frame may carry a row with many tags, which is judged after the parse (spec 05 §6). */
 const CONTROL_TOKENS = 128, EVENT_TOKENS = 16384;
@@ -47,6 +48,7 @@ export type FactsFrame =
  * Spec 05 §6, the rule: rows that can be stored go on and count; only filter contradictions, bounds and transport stop. So a signed 4460 that matches the filter's kind and
  * author but has unparsable tags, too many tags, oversize content or an unsafe date goes on to the Core, which drops it: anyone holding a device key in the filter can publish one,
  * and a stop here would stop that relay's catch-up for good. A set-up's read by id stays strict: it asked for those exact rows, and a row like this among them is no setup data.
+ * A fact whose counter wasn't asked for (`#c`) goes on too: such a relay overlooks that part of the question, and whoever asked sees it by that (`app/crowded-second.ts`).
  * `skipJunk` (every read of kind 1059): anyone can address a wrap to a device or a person, so a wrap that isn't one of ours is skipped, never a stop. `identity`: an identity read also
  * drops a real wrap outside its window; a device's finite read stops there, as for facts: a relay that ignores `until` can't be paged, and going on would end the sweep falsely. */
 export function parseFactsFrame(raw: unknown, filter: SyncFilter, expectedSubscription?: string|null, options: { live?: boolean; skipJunk?: boolean; identity?: boolean } = {}): FactsFrame {
@@ -79,6 +81,12 @@ export function parseFactsFrame(raw: unknown, filter: SyncFilter, expectedSubscr
         if (outside(signed!.created_at)) return options.live || options.identity ? { kind: 'other', bytes } : { kind: 'invalid', reason: 'protocol' };
         return { kind: 'event', subscription: value[1], wire: wireJson(signed!), bytes };
       }
+      // A notice of a removal, by a device asked for. What it holds is checked on the page: a removed device can write anything under its own key, and a stop here would hide everybody's.
+      if (isNoticeFilter(filter)) {
+        if (!signed || Object.keys(rawEvent as object).length !== 7 || signed.kind !== KIND_REMOVAL_NOTICE || !filter.authors.includes(signed.pubkey)) return { kind: 'invalid', reason: 'protocol' };
+        if (outside(signed.created_at)) return options.live ? { kind: 'other', bytes } : { kind: 'invalid', reason: 'protocol' };
+        return { kind: 'event', subscription: value[1], wire: wireJson(signed), bytes };
+      }
       // A set-up's read by id (spec 02 §3): only the named facts, whoever wrote them and whatever their tier; they are checked when the setup data is installed.
       const byIds = isFactIdsFilter(filter);
       if (!signed || Object.keys(rawEvent as object).length !== 7 || signed.kind !== 4460 || !byIds && !filter.authors.includes(signed.pubkey) || filter.ids !== undefined && !filter.ids.includes(signed.id)) return { kind: 'invalid', reason: 'protocol' };
@@ -104,11 +112,12 @@ export function parseFactsFrame(raw: unknown, filter: SyncFilter, expectedSubscr
     return { kind: 'other', bytes };
   } catch { return { kind: 'invalid', reason: 'protocol' }; }
 }
-/** Either closed sync filter, copied before use; anything else is refused. */
+/** Any closed sync filter, copied before use; anything else is refused. */
 export function captureSyncQuery(input: SyncQuery): SyncQuery | null {
   try {
     const kinds = input?.filter?.kinds;
     if (Array.isArray(kinds) && kinds.length === 1 && kinds[0] === 1059) return captureWrapQuery(input as { endpoint: string; filter: IdentityWrapFilter });
+    if (Array.isArray(kinds) && kinds.length === 1 && kinds[0] === KIND_REMOVAL_NOTICE) return captureNoticeQuery(input as { endpoint: string; filter: NoticeFilter });
     if (input.filter && typeof input.filter === 'object' && !Object.hasOwn(input.filter, 'authors') && !Object.hasOwn(input.filter, '#v')) return captureFactIdsQuery(input as { endpoint: string; filter: FactIdsFilter });
     return captureFactsQuery(input as FiniteFactQuery);
   } catch { return null; }
@@ -138,6 +147,25 @@ function captureWrapQuery(input: { endpoint: string; filter: IdentityWrapFilter 
     return { endpoint, filter };
   } catch { return null; }
 }
+/** Spec 05 §6: notices of removals by author, 1 to 2,048 of them. */
+function captureNoticeQuery(input: { endpoint: string; filter: NoticeFilter }): SyncQuery | null {
+  try {
+    const { endpoint, filter: f } = input, { limit, since, until } = f, source: unknown = f.authors;
+    if (typeof endpoint !== 'string' || !endpoint.length || endpoint.length > 4096 || Object.keys(f).some(key => !['kinds', 'authors', 'limit', 'since', 'until'].includes(key))) return null;
+    if (!Array.isArray(source) || source.length < 1 || source.length > FINITE_RECEIVE_MAX_AUTHORS) return null;
+    const authors = new Set<string>();
+    for (let index = 0; index < source.length; index++) {
+      const value: unknown = Object.hasOwn(source, index) ? source[index] : undefined;
+      if (typeof value !== 'string' || !HEX64.test(value) || authors.has(value)) return null;
+      authors.add(value);
+    }
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 256 || [since, until].some(at => at !== undefined && (!Number.isSafeInteger(at) || at < 0))
+      || since !== undefined && until !== undefined && since > until) return null;
+    const filter: NoticeFilter = { kinds: [KIND_REMOVAL_NOTICE], authors: [...authors], limit, ...(since === undefined ? {} : { since }), ...(until === undefined ? {} : { until }) };
+    if (wireBytes(JSON.stringify(['REQ', 'f'.repeat(64), filter]), FINITE_RECEIVE_MAX_QUERY_BYTES) > FINITE_RECEIVE_MAX_QUERY_BYTES) return null;
+    return { endpoint, filter };
+  } catch { return null; }
+}
 /** Spec 02 §3 (M4 task 6): a set-up's facts by id alone, `kinds:[4460]`, 1 to 256 distinct ids, `limit` no more than the ids. */
 function captureFactIdsQuery(input: { endpoint: string; filter: FactIdsFilter }): SyncQuery | null {
   try {
@@ -159,7 +187,7 @@ export function captureFactsQuery(input: FiniteFactQuery): FiniteFactQuery | nul
   try {
     const { endpoint, filter: f } = input;
     if (typeof endpoint !== 'string' || !endpoint.length || endpoint.length > 4096
-      || !f || Object.keys(f).some(key => !['kinds', 'authors', '#v', 'ids', 'limit', 'since', 'until'].includes(key))) return null;
+      || !f || Object.keys(f).some(key => !['kinds', 'authors', '#v', '#c', 'ids', 'limit', 'since', 'until'].includes(key))) return null;
     const kinds = f.kinds;
     if (!Array.isArray(kinds) || kinds.length !== 1 || kinds[0] !== 4460) return null;
     const list = (input: unknown, maximum: number, pattern: RegExp): string[] => {
@@ -176,11 +204,11 @@ export function captureFactsQuery(input: FiniteFactQuery): FiniteFactQuery | nul
       return [...values];
     };
     const authors = list(f.authors, FINITE_RECEIVE_MAX_AUTHORS, HEX64), tiers = list(f['#v'], FINITE_RECEIVE_MAX_TIERS, HEX32);
-    const ids = captureRequestedFactIds(f.ids, true);
+    const ids = captureRequestedFactIds(f.ids, true), counters = Object.hasOwn(f, '#c') ? list(f['#c'], FINITE_RECEIVE_MAX_COUNTERS, FINITE_RECEIVE_COUNTER) : undefined;
     const { limit, since, until } = f;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 256 || [since, until].some(at => at !== undefined && (!Number.isSafeInteger(at) || at < 0))
       || since !== undefined && until !== undefined && since > until) return null;
-    const filter: FiniteFactQuery['filter'] = { kinds: [4460], authors, '#v': tiers, limit, ...(ids === undefined ? {} : { ids }), ...(since === undefined ? {} : { since }), ...(until === undefined ? {} : { until }) };
+    const filter: FiniteFactQuery['filter'] = { kinds: [4460], authors, '#v': tiers, ...(counters ? { '#c': counters } : {}), limit, ...(ids === undefined ? {} : { ids }), ...(since === undefined ? {} : { since }), ...(until === undefined ? {} : { until }) };
     if (wireBytes(JSON.stringify(['REQ', 'f'.repeat(64), filter]), FINITE_RECEIVE_MAX_QUERY_BYTES) > FINITE_RECEIVE_MAX_QUERY_BYTES) return null;
     return { endpoint, filter };
   } catch { return null; }

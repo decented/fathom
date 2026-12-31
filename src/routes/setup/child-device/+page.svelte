@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PartFailed from '$lib/ui/shell/PartFailed.svelte';
   import { shell } from '$lib/ui/shell/shell.svelte';
   import { t } from '$lib/ui/t';
   let begun = $state(false);
@@ -6,4 +7,4 @@
   $effect(() => { if (import.meta.env.VITE_FATHOM_TARGET !== 'desktop' && shell.ready && !begun) { begun = true; void shell.startChildDeviceCamera(); } });
 </script>
 <svelte:head><title>{t('setup.child.target.title')}</title></svelte:head>
-{#if import.meta.env.VITE_FATHOM_TARGET === 'desktop'}{#await import('$lib/ui/desktop/DesktopNote.svelte') then { default: DesktopNote }}<DesktopNote which="childDeviceSetup" />{/await}<a class="button" href="/setup">{t('common.back')}</a>{:else}<p role="status">{t('common.loading')}</p>{/if}
+{#if import.meta.env.VITE_FATHOM_TARGET === 'desktop'}{#await import('$lib/ui/desktop/DesktopNote.svelte') then { default: DesktopNote }}<DesktopNote which="childDeviceSetup" />{:catch}<PartFailed />{/await}<a class="button" href="/setup">{t('common.back')}</a>{:else}<p role="status">{t('common.loading')}</p>{/if}

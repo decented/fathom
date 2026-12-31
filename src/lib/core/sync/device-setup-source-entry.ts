@@ -1,8 +1,8 @@
 import { OpeningScope } from '../opening';
 import type { Snapshot } from '../pipeline/rebuild';
-import type { ReadDeviceSetupSourcePacketResult, InspectDeviceSetupSourcePreparationsResult, AcceptDeviceSetupSourceHelloResult, CancelDeviceSetupSourceResult, ConfirmDeviceSetupSourceResult, KnownDeviceSetupSourceDurable, DeviceSetupSourceExposed, DeviceSetupSourceRefusal, DeviceSetupSourceResult, IssueDeviceSetupSourceOptions, IssueDeviceSetupSourceResult, StageDeviceSetupSourceOptions, StageDeviceSetupSourceResult } from './device-setup-source-types';
+import type { CheckDeviceSetupSourceResult, ReadDeviceSetupSourcePacketResult, InspectDeviceSetupSourcePreparationsResult, AcceptDeviceSetupSourceHelloResult, CancelDeviceSetupSourceResult, ConfirmDeviceSetupSourceResult, KnownDeviceSetupSourceDurable, DeviceSetupSourceExposed, DeviceSetupSourceRefusal, DeviceSetupSourceResult, IssueDeviceSetupSourceOptions, IssueDeviceSetupSourceResult, StageDeviceSetupSourceOptions, StageDeviceSetupSourceResult } from './device-setup-source-types';
 
-type SourceAction = { readonly kind: 'packet'; readonly fact: string } | { readonly kind: 'preparations' } | { readonly kind: 'issue' } | { readonly kind: 'hello'; readonly wire: unknown } | { readonly kind: 'cancel'; readonly ceremony: unknown } | { readonly kind: 'confirm'; readonly candidate: unknown } | { readonly kind: 'stage'; readonly fact: string; readonly maxWraps: number };
+type SourceAction = { readonly kind: 'packet'; readonly fact: string } | { readonly kind: 'preparations' } | { readonly kind: 'check' } | { readonly kind: 'issue' } | { readonly kind: 'hello'; readonly wire: unknown } | { readonly kind: 'cancel'; readonly ceremony: unknown } | { readonly kind: 'confirm'; readonly candidate: unknown } | { readonly kind: 'stage'; readonly fact: string; readonly maxWraps: number };
 interface SourceEntryDeps {
   readonly scopes: Set<OpeningScope>;
   open(): boolean; writable(): boolean; snapshot(): Snapshot | null; revision(): string;
@@ -22,6 +22,7 @@ export function createDeviceSetupSourceEntry(deps: SourceEntryDeps) {
   let busy = false;
   function enter(action: { readonly kind: 'packet'; readonly fact: string }, input?: IssueDeviceSetupSourceOptions): Promise<ReadDeviceSetupSourcePacketResult>;
   function enter(action: { readonly kind: 'preparations' }, input?: IssueDeviceSetupSourceOptions): Promise<InspectDeviceSetupSourcePreparationsResult>;
+  function enter(action: { readonly kind: 'check' }, input?: IssueDeviceSetupSourceOptions): Promise<CheckDeviceSetupSourceResult>;
   function enter(action: { readonly kind: 'issue' }, input?: IssueDeviceSetupSourceOptions): Promise<IssueDeviceSetupSourceResult>;
   function enter(action: { readonly kind: 'hello'; readonly wire: unknown }, input?: IssueDeviceSetupSourceOptions): Promise<AcceptDeviceSetupSourceHelloResult>;
   function enter(action: { readonly kind: 'cancel'; readonly ceremony: unknown }, input?: IssueDeviceSetupSourceOptions): Promise<CancelDeviceSetupSourceResult>;
@@ -87,6 +88,7 @@ export function createDeviceSetupSourceEntry(deps: SourceEntryDeps) {
   }
   return { packet: (fact: string, input?: IssueDeviceSetupSourceOptions) => enter({ kind: 'packet', fact }, input),
     inspect: (input?: IssueDeviceSetupSourceOptions) => enter({ kind: 'preparations' }, input),
+    check: (input?: IssueDeviceSetupSourceOptions) => enter({ kind: 'check' }, input),
     issue: (input?: IssueDeviceSetupSourceOptions) => enter({ kind: 'issue' }, input),
     hello: (wire: unknown, input?: IssueDeviceSetupSourceOptions) => enter({ kind: 'hello', wire }, input),
     cancel: (ceremony: unknown, input?: IssueDeviceSetupSourceOptions) => enter({ kind: 'cancel', ceremony }, input),

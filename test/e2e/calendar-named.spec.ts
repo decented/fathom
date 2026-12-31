@@ -27,13 +27,13 @@ test('make a named calendar, add an event to it, hide and show its layer, rename
   await page.getByRole('button', { name: 'Create calendar', exact: true }).click();
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByRole('heading', { name: 'Set up your calendar', exact: true })).toBeVisible();
-  await dialog.getByRole('button', { name: 'Create audience', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Continue', exact: true }).click();
   await expect(page.getByText('Calendar created.', { exact: true })).toBeVisible();
   const row = page.locator('li.named').filter({ hasText: 'Swimming' });
   await expect(row).toBeVisible();
   // Sync is off (mode 1), so Share is shown disabled with B.2's words (the Share screens are test/e2e/calendar-share-ui.spec.ts).
   await expect(row.getByRole('button', { name: 'Share', exact: true })).toBeDisabled();
-  await expect(row.getByText('Sharing needs sync with relays. Turn on sync in Settings, Sync.', { exact: true })).toBeVisible();
+  await expect(row.getByText('Sharing needs sync with relays. Turn on sync in Settings, Storage.', { exact: true })).toBeVisible();
 
   // An event in it: a new event starts in Family, and choosing the calendar moves it.
   await openCalendar(page);

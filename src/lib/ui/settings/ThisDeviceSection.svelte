@@ -30,14 +30,20 @@
   const backup = backupStatus(() => !child && shell.snap.sessionState?.readOnly === false);
   let lockMinutes = $state<number | null>(null);
   let idleMinutes = $state<number | null>(null);
+  let timeoutsFailed = $state(false);
+  let timeoutRead = $state(0);
   $effect(() => {
     const db = shell.db;
+    void timeoutRead;
     if (!db) return;
     let alive = true;
+    timeoutsFailed = false;
     void Promise.all([lockTimeoutMs(db), inactivityMinutes(db)]).then(([lock, idle]) => {
       if (!alive) return;
       lockMinutes = Math.round(lock / 60_000) || DEFAULT_LOCK_TIMEOUT_MINUTES;
       idleMinutes = idle;
+    }, () => {
+      if (alive) timeoutsFailed = true;
     });
     return () => {
       alive = false;
@@ -85,6 +91,7 @@
 <AppLock />
 
 {#if !child}
+  {#if timeoutsFailed}<p role="alert">{t('settings.timeout.loadFailed')} <button type="button" onclick={() => timeoutRead++}>{t('common.retry')}</button></p>{/if}
   {#if locked && lockMinutes !== null}
     <section aria-labelledby="locktimeout-h">
       <h2 id="locktimeout-h">{t('settings.timeout.lockTitle')}</h2>

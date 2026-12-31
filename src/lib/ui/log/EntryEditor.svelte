@@ -1,30 +1,36 @@
 <script lang="ts">
-  import { projects, todos } from '$lib/views';
+  import { tick } from 'svelte';
+  import { dateIn, projects, todos } from '$lib/views';
   import { deviceClock } from '../plan/browser';
+  import { liveClock } from '../plan/clock.svelte';
+  import { settleFocus } from '../plan/refocus';
   import JournalModel from './JournalModel.svelte';
   import GuidedSession from './GuidedSession.svelte';
   import DraftWarning from './DraftWarning.svelte';
   import EditorMedia from './EditorMedia.svelte';
   import { MAX_CONTENT_CHARS } from '../../core';
-  import { todayLocal } from './browser';
   import WritingReaders from './WritingReaders.svelte';
   import { currentTier } from './requests';
   import { projectReaders, wasShared } from './writing-audience';
   import { personNames } from '../person-names';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import StopWriting from './StopWriting.svelte';
   import { type EntryEditor, shownMedia } from './editor.svelte';
   import { longDate } from './format';
   import { liveSnapshot } from './live.svelte';
   import MediaGallery from './MediaGallery.svelte';
+  import { part } from '../shell/lazy-part.svelte';
   import { shell } from '../shell/shell.svelte';
   import { t } from '../t';
 
   // Writing and editing an entry (spec 07 §2-§3): the Write screen, then the done screen with its project chips and Save, Edit and Discard.
   // The state lives in `editor`; this renders it. A draft is kept while it is open (spec 07 §7).
-  let { editor, onsaved, ondiscarded }: { editor: EntryEditor; onsaved: () => void; ondiscarded: () => void } = $props();
+  let { editor, onsaved, onlater, ondiscarded }: { editor: EntryEditor; onsaved: () => void; onlater: () => void; ondiscarded: () => void } = $props();
 
   const live = liveSnapshot();
-  const today = todayLocal();
+  // The live clock, so an editor left open past midnight offers the new day.
+  const ticking = liveClock();
+  const today = $derived(dateIn(ticking.value.nowSec, ticking.value.tz));
   const viewer = $derived(shell.snap.profile?.person ?? '');
   const allProjects = $derived(live.value ? projects(live.value, editor.owner, viewer) : []);
   const active = $derived(allProjects.filter(p => p.status === 'active'));
@@ -32,36 +38,12 @@
   const storedTier = $derived(live.value ? currentTier(live.value, viewer, editor.id) : null);
   const sharedLinks = $derived(allProjects.filter(p => p.shared && editor.projectIds.includes(p.id)));
   const members = $derived(live.value ? projectReaders(live.value, editor.owner) : []);
-  const audience = $derived(members.map(p => p.pubkey).sort().join(','));
-  let acceptedAudience = $state<string | null>(null);
-  let acceptedRecord = $state<string | null>(null);
-  let asking = $state<{ id: string; title: string; onSave: boolean } | null>(null);
-
-  function toggleProject(project: (typeof allProjects)[number]): void {
-    if (!child && project.shared && !sharedLinks.length && storedTier !== 'family' && !editor.projectIds.includes(project.id)) {
-      asking = { id: project.id, title: project.title, onSave: false };
-    } else {
-      editor.toggleProject(project.id);
-      if (!sharedLinks.length) acceptedAudience = null;
-    }
-  }
-
-  function keepPrivate(): void {
-    if (asking?.onSave) for (const project of sharedLinks) editor.toggleProject(project.id);
-    asking = null;
-  }
-
-  async function confirmLink(): Promise<void> {
-    const project = asking;
-    asking = null;
-    if (!project) return;
-    acceptedAudience = audience;
-    acceptedRecord = live.value?.ledger.record.eventId ?? null;
-    if (project.onSave) await save();
-    else if (active.some(p => p.id === project.id) && !editor.projectIds.includes(project.id)) editor.toggleProject(project.id);
-  }
+  // Who reads it: a new entry goes where its projects say, a stored one stays where it is until a save has asked (08 §4 "The question").
+  const readers = $derived(!child && (editor.kind === 'new' ? sharedLinks.length > 0 : storedTier === 'family') ? personNames(members) : '');
 
   let confirmDiscard = $state(false);
+  let stopping = $state(false);
+  let leaving = $state(false);
   let addingProject = $state(false);
   let offeredNewProject = false;
   $effect(() => {
@@ -69,7 +51,7 @@
   });
   let projectTitle = $state('');
   let heading = $state<HTMLElement>();
-
+  let saveButton = $state<HTMLButtonElement>();
 
   // The draft is written three seconds after the last change (spec 07 §7).
   $effect(() => {
@@ -104,23 +86,44 @@
     return [...list.done, ...list.history].filter((t) => t.doneCites.includes(editor.id));
   });
 
+  /** True when throwing the entry away loses nothing (nothing written, or an edit that changed nothing), so it needs no question. */
+  const nothingToLose = (): boolean => editor.draftBody() === null && editor.underWay === null;
+
   function discard(): void {
-    if (editor.draftBody() === null && !editor.hasContent) void finishDiscard();
+    if (nothingToLose()) void finishDiscard();
     else confirmDiscard = true;
+  }
+
+  // Cancel does not have to mean losing the words: the draft keeps them (spec 07 §7), and the question says so.
+  function stopWriting(): void {
+    if (nothingToLose()) void finishDiscard();
+    else stopping = true;
+  }
+
+  async function finishLater(): Promise<void> {
+    if (leaving) return;
+    leaving = true;
+    const kept = await editor.keepDraft();
+    // The person went back to writing meanwhile.
+    const still = stopping;
+    leaving = false;
+    stopping = false;
+    if (!still) return;
+    // When it could not be stored the page says why.
+    if (kept) onlater();
   }
 
   async function finishDiscard(): Promise<void> {
     confirmDiscard = false;
+    stopping = false;
     if (await editor.discard()) ondiscarded();
   }
 
   async function save(): Promise<void> {
-    const shared = sharedLinks[0];
-    if (!child && shared && storedTier !== 'family' && (acceptedAudience !== audience || acceptedRecord !== live.value?.ledger.record.eventId)) {
-      asking = { id: shared.id, title: shared.title, onSave: true };
-      return;
-    }
-    if (await editor.save({ record: acceptedRecord, projects: sharedLinks.map(p => p.id) })) onsaved();
+    if (await editor.save()) return onsaved();
+    // Closed without sharing, or refused: everything is as it was, and so is the keyboard's place.
+    await tick();
+    settleFocus(null, [saveButton]);
   }
 
   function addProject(event: SubmitEvent): void {
@@ -134,21 +137,22 @@
 
 {#snippet readership()}
 {#if live.value}
-  <WritingReaders snap={live.value} owner={viewer} {child} privateEntry={!sharedLinks.length && (!storedTier || storedTier === 'private') && !wasShared(live.value, viewer, editor.id)} />
+  {#if readers}<p>{t('share.readers', { names: readers })}</p>
+  {:else}<WritingReaders snap={live.value} owner={viewer} {child} privateEntry={(editor.kind === 'new' ? !sharedLinks.length : storedTier === 'private') && !wasShared(live.value, viewer, editor.id)} />{/if}
 {/if}
 {/snippet}
 {#snippet draftWarning()}
   {#if editor.draftFailed}<DraftWarning disabled={editor.saving} retry={() => editor.retryDraft()} />{/if}
 {/snippet}
 {#if editor.step === 'write' && editor.guide && (editor.prompt || editor.guide.aiQuestion)}
-  <GuidedSession {editor} {readership} oncancel={discard} />
+  <GuidedSession {editor} {readership} oncancel={stopWriting} />
   {@render draftWarning()}
 {:else if editor.step === 'write'}
   <section aria-labelledby="editor-h">
     <h1 id="editor-h" tabindex="-1" bind:this={heading}>{editor.kind === 'new' ? t('session.begin') : t('entry.edit')}</h1>
     {@render readership()}
     {#if editor.kind === 'new' && editor.date === today}
-      {#await import('./DayRecap.svelte') then recap}<recap.default {editor} />{/await}
+      {#await part(import('./DayRecap.svelte')) then recap}{#if recap}<recap.default {editor} />{/if}{/await}
     {/if}
 
     <form
@@ -159,7 +163,7 @@
     >
       <div class="field">
         <label for="entry-date">{t('editor.date')}</label>
-        <input id="entry-date" type="date" bind:value={editor.date} max={today} required />
+        <input id="entry-date" type="date" bind:value={editor.date} max={editor.latestDate(today)} required />
       </div>
 
       <div class="field">
@@ -190,8 +194,8 @@
       {#if !editor.hasContent}<p class="muted" id="need-content">{t('editor.needContent')}</p>{/if}
 
       <div class="actions">
-        <button type="submit" class="primary" disabled={!editor.hasContent || editor.busy || editor.recording !== null} aria-describedby={editor.hasContent ? undefined : 'need-content'}>{t('common.done')}</button>
-        <button type="button" onclick={discard}>{t('common.cancel')}</button>
+        <button type="submit" class="primary" disabled={!editor.hasContent || editor.busy || editor.starting || editor.recording !== null} aria-describedby={!editor.hasContent ? 'need-content' : editor.starting ? 'recording-starting' : undefined}>{t('common.done')}</button>
+        <button type="button" onclick={stopWriting}>{t('common.cancel')}</button>
       </div>
     </form>
   </section>
@@ -199,6 +203,16 @@
   <section aria-labelledby="done-h">
     <h1 id="done-h" tabindex="-1" bind:this={heading}>{t('entry.doneTitle')}</h1>
     {#if child}{@render readership()}{/if}
+
+    <!-- Above the entry, so that on a small screen a person sees that one press is left (spec 07 §3), with what stops a save beside it. -->
+    <div class="actions first">
+      <button type="button" class="primary" bind:this={saveButton} onclick={() => void save()} disabled={editor.saving || editor.ticking || !editor.hasContent}>{editor.saving ? t('editor.saving') : t('entry.save')}</button>
+      <button type="button" onclick={() => editor.toWrite()} disabled={editor.saving || editor.ticking}>{t('common.edit')}</button>
+      <button type="button" onclick={discard} disabled={editor.saving || editor.ticking}>{t('session.discard')}</button>
+    </div>
+    {#if editor.nearCap}<p class="warn" role="status">{t('entry.sizeWarning', { cap: MAX_CONTENT_CHARS })}</p>{/if}
+    {@render draftWarning()}
+    {#if editor.error}<p class="error" role="alert">{editor.error}</p>{/if}
 
     {#if editor.mode !== 'write'}
       <div class="field">
@@ -224,7 +238,7 @@
       <ul class="chips">
         {#each active as p (p.id)}
           <li>
-            <button type="button" class="chip" aria-pressed={editor.projectIds.includes(p.id)} onclick={() => toggleProject(p)}>{p.title}{#if editor.suggestedProjects.includes(p.id)} <span class="suggested">{t('guidance.suggested')}</span>{/if}</button>
+            <button type="button" class="chip" aria-pressed={editor.projectIds.includes(p.id)} onclick={() => editor.toggleProject(p.id)}>{p.title}{#if editor.suggestedProjects.includes(p.id)} <span class="suggested">{t('guidance.suggested')}</span>{/if}</button>
           </li>
         {/each}
         {#each editor.newProjects as p (p.id)}
@@ -234,6 +248,8 @@
           </li>
         {/each}
       </ul>
+      {#if !child && sharedLinks.length && !members.length}<p class="muted" role="status">{t('solo.sharedProjectBody', { project: sharedLinks[0]!.title })}</p>
+      {:else if editor.kind === 'new' && readers}<p class="muted" role="status">{t('share.readers', { names: readers })}</p>{/if}
       {#if active.length === 0 && editor.newProjects.length === 0}<p class="muted">{t('editor.noProjects')}</p>{/if}
 
       {#if addingProject}
@@ -250,7 +266,6 @@
       {/if}
     </fieldset>
 
-    {#if editor.nearCap}<p class="warn" role="status">{t('entry.sizeWarning', { cap: MAX_CONTENT_CHARS })}</p>{/if}
     {#if available.length}
       <details class="tick-picker">
         <summary>{t('writing.tickFromHere')}</summary>
@@ -265,14 +280,6 @@
         <ul>{#each ticked as todo (todo.id)}<li>{todo.title} <button type="button" disabled={editor.ticking || editor.saving} onclick={() => void editor.tickTodo(todo.id, false)}>{t('guidance.untick')}</button></li>{/each}</ul>
       </section>
     {/if}
-    {@render draftWarning()}
-    {#if editor.error}<p class="error" role="alert">{editor.error}</p>{/if}
-
-    <div class="actions">
-      <button type="button" class="primary" onclick={() => void save()} disabled={editor.saving || editor.ticking || !editor.hasContent}>{editor.saving ? t('editor.saving') : t('entry.save')}</button>
-      <button type="button" onclick={() => editor.toWrite()} disabled={editor.saving || editor.ticking}>{t('common.edit')}</button>
-      <button type="button" onclick={discard} disabled={editor.saving || editor.ticking}>{t('session.discard')}</button>
-    </div>
   </section>
 {/if}
 
@@ -283,10 +290,8 @@
   {/if}
 </div>
 
-{#if asking}
-  <ConfirmDialog title={t(shell.snap.profile?.role === 'adult' ? 'entry.confirmSoloProject' : 'entry.shareTitle')}
-    message={shell.snap.profile?.role === 'adult' && !members.length ? t('solo.sharedProjectBody', { project: asking.title }) : t('writing.shareBody', { project: asking.title, readers: personNames(members) || t('writing.projectReaders') })}
-    confirmLabel={t('writing.linkIt')} cancelLabel={t('writing.keepPrivate')} onconfirm={() => void confirmLink()} oncancel={keepPrivate} />
+{#if stopping}
+  <StopWriting ticked={ticked.length > 0} busy={leaving} onstay={() => (stopping = false)} onlater={() => void finishLater()} onscrap={() => void finishDiscard()} />
 {/if}
 {#if confirmDiscard}
   <ConfirmDialog message={ticked.length > 0 ? t('entry.discardTicks') : t('entry.discardConfirm')} confirmLabel={t('session.discard')} onconfirm={() => void finishDiscard()} oncancel={() => (confirmDiscard = false)} />
@@ -345,6 +350,9 @@
   }
   .actions {
     margin-top: var(--gap);
+  }
+  .actions.first {
+    margin-block: 0 var(--gap);
   }
   .chips {
     list-style: none;

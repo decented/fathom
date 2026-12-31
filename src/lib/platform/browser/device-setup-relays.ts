@@ -179,7 +179,7 @@ export async function sendDeviceSetupHello(input: Readonly<{ wire: string; relay
     // Every relay the QR names gets the hello (review G2-03, spec 02 §3 and 05 §6): through a queue of at most `SEND_CONCURRENCY` at a time, because the Worker takes four
     // publications and the pool four sockets, and past either a publication is refused `cancelled` at once. A relay refused so while the call is not cancelled (a socket
     // still retiring for an earlier relay) is asked again after the same waits as a setup packet's retries, at most `SEND_RETRY_MS.length` times, and never after
-    // `SEND_STAGE_MS` (as a packet's stage: first attempts always go, only retries stop), so the origin's network lock is not held for minutes on a refusing pool.
+    // `SEND_STAGE_MS` (as a packet's stage; every relay's first attempt goes whatever the time, only retries stop), so the origin's network lock is not held for minutes on a refusing pool.
     // The hello counts as sent only when one of the relays the source watches took it (`COLLECTOR_RELAYS_MAX`, in the same normalised order): the others are asked,
     // but a hello only they took is one the source never reads, and the person must see the failed send (review V-g2 V-03).
     const relays = configuration.relays, outcomes: unknown[] = [], deadline = Date.now() + SEND_STAGE_MS;
@@ -379,18 +379,36 @@ const SEND_STAGE_MS = 120_000;
 const PACKET_WIRE_MAX_BYTES = 1024 * 1024;
 /** Pages of wraps addressed to the new device read back at most (16,384 packet wires at 128 a page, and some room). */
 const PACKET_MAX_PAGES = 160;
+/** Bytes of wraps the new device keeps from one relay at most; past it that relay is read no further, so one that serves junk without end can't fill the memory. It is the
+ * largest set-up one relay can honestly hold, rounded up: an adult's packet is at most 8 MiB, but a child's has the whole record chain (up to 32 MiB and 16,384 records)
+ * in envelopes, each two layers of NIP-44, with the epoch keys and the index beside it (the sum is in the test). */
+export const PACKET_RELAY_MAX_BYTES = 128 * 1024 * 1024;
+
+/** How long the new device reads one relay in all, counted over that relay's own reads (they take turns with the others'); past it that relay is asked nothing more, so one
+ * that answers each page just in time, with one more wrap, holds the packet back for minutes and not for all of `PACKET_MAX_PAGES`. An honest relay may be slow with a large
+ * packet: ten minutes brings an adult's whole 8 MiB at 14 KiB/s, and the largest a child's can be, 126 MiB, at 215 KiB/s (under 2 Mbit/s). */
+const PACKET_READ_MS = 600_000;
 
 /** Which relays (normalised endpoint ids) took which wire (event id) so far, kept by the caller across "send again" for one ceremony: a wire that already
  * reached quorum is not sent again, and one that did not is sent again only to the relays that have not taken it. Event ids are content hashes. */
 export type DeviceSetupDelivered = Map<string, Set<string>>;
 
 /** A relay's answer worth trying again: it asked us to slow down, or the attempt never got an answer (connection failure, timeout, or the marker of a socket
- * dropped as dead after a silent timeout, which travels as a refusal but is no answer from the relay). A plain refusal is the relay's answer for that wire. */
+ * dropped as dead after a silent timeout, which travels as a refusal but is no answer from the relay), or the pool had no connection free for it (`cancelled`, when the
+ * caller has not cancelled: the socket it needs is still closing). A plain refusal is the relay's answer for that wire. */
 function retryable(outcome: { kind?: unknown; note?: unknown; reason?: unknown } | null): boolean {
   if (!outcome) return true;
   if (outcome.kind === 'refused') return typeof outcome.note === 'string' && (outcome.note.startsWith('rate-limited:') || outcome.note === SILENT_TIMEOUT_NOTE);
-  if (outcome.kind === 'unavailable') return outcome.reason !== 'cancelled' && outcome.reason !== 'closed';
+  if (outcome.kind === 'unavailable') return outcome.reason !== 'closed';
   return outcome.kind === 'error';
+}
+
+/** Failures in a row after which a relay is no longer offered wires that have their quorum, nor, once the stage's time is up, any wire. */
+const SEND_FAILURES_MAX = 2;
+/** A connection failure or a timeout: the attempt ended with no answer from the relay. */
+function unanswered(outcome: { kind?: unknown; code?: unknown; note?: unknown } | null): boolean {
+  if (!outcome) return true;
+  return outcome.kind === 'error' ? outcome.code === 'connection' || outcome.code === 'timeout' : outcome.kind === 'refused' && outcome.note === SILENT_TIMEOUT_NOTE;
 }
 
 /**
@@ -398,8 +416,12 @@ function retryable(outcome: { kind?: unknown; note?: unknown; reason?: unknown }
  * its own device key): first the packet's facts (its `device`, `batch` and `vault.config` facts, each one this device may republish), published as
  * themselves, then its wraps to the new device (root deliveries, record envelopes), then the index naming every wire. Each stage must reach quorum (at least
  * two relays, or every relay when there are fewer) before the next goes, so the new device never finds an index whose facts are not there yet. Within a stage
- * every (relay, wire) is tried; one a relay did not take for a retryable reason (`rate-limited:`, a failed connection) is tried again with backoff while its
- * wire lacks quorum, for at most `SEND_STAGE_MS`; `duplicate:` counts as taken. `delivered`, kept by the caller, makes "send again" resend only what lacks
+ * every (relay, wire) is tried, wires short of quorum on relays that answer first, except that a relay whose attempts failed twice in a row in this call is
+ * offered only wires still short of quorum, and nothing once `SEND_STAGE_MS` is up: a dead relay costs its connection timeout each time, and the others
+ * already have the rest. A relay that is only slow gets every first attempt. One a relay did not
+ * take for a retryable reason (`rate-limited:`, a failed connection, no connection free in the pool) is tried again with backoff while its
+ * wire lacks quorum, for at most `SEND_STAGE_MS`, or past it when the pool had no connection free, since the relay was not asked then (the same five
+ * retries at most); `duplicate:` counts as taken. `delivered`, kept by the caller, makes "send again" resend only what lacks
  * quorum. Throws when a stage misses quorum (the transfer is held and can be sent again). Resolves only after every publication has settled physically.
  * Never a delivery or readiness claim.
  */
@@ -426,16 +448,35 @@ export async function sendDeviceSetupData(input: Readonly<{ wires: readonly stri
       function done(): void { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); }
       signal.addEventListener('abort', done, { once: true });
     });
+    // How each relay is doing, over the whole call. `failures` in a row are of attempts one after the other: several sends lost with one dropped connection count once.
+    // `answering`: the last attempt that ended got an answer. `flying`: attempts under way.
+    type Relay = { failures: number; answering: boolean; flying: number };
+    const relays = new Map<string, Relay>(endpoints.map(endpoint => [endpoint.id, { failures: 0, answering: false, flying: 0 }]));
     const stage = async (items: readonly { id: string; wire: string }[]): Promise<void> => {
       const deadline = Date.now() + SEND_STAGE_MS;
       // Every (relay, wire) not yet taken, for wires short of quorum; a wire at quorum from an earlier send is not sent again.
-      type Pair = { endpoint: typeof endpoints[number]; item: { id: string; wire: string }; tries: number; at: number };
-      const queue: Pair[] = items.filter(item => taken(item.id).size < quorum)
-        .flatMap(item => endpoints.filter(endpoint => !taken(item.id).has(endpoint.id)).map(endpoint => ({ endpoint, item, tries: 0, at: 0 })));
+      type Item = { id: string; wire: string; taken: Set<string>; flying: number };
+      type Pair = { endpoint: typeof endpoints[number]; relay: Relay; item: Item; tries: number; at: number };
+      let queue: Pair[] = items.map((item): Item => ({ ...item, taken: taken(item.id), flying: 0 })).filter(item => item.taken.size < quorum)
+        .flatMap(item => endpoints.filter(endpoint => !item.taken.has(endpoint.id)).map(endpoint => ({ endpoint, relay: relays.get(endpoint.id)!, item, tries: 0, at: 0 })));
       let active = 0;
+      // Not to be sent after all: for a wire that reached quorum meanwhile, a retry, and a first attempt too on a relay that keeps failing; past the deadline, anything on such a relay (02 §3).
+      const spent = ({ relay, item, tries }: Pair): boolean => {
+        const failing = relay.failures >= SEND_FAILURES_MAX;
+        return item.taken.size >= quorum ? tries > 0 || failing : failing && Date.now() > deadline;
+      };
+      // Of what is due, first the relays that answer (one not heard from yet gets one attempt at a time on the same footing), and on each the wires short of quorum.
       const nextPair = (): Pair | null => {
-        let best = -1;
-        for (let at = 0; at < queue.length; at++) if (best < 0 || queue[at]!.at < queue[best]!.at) best = at;
+        const now = Date.now();
+        let best = -1, bestRank = 0;
+        for (let at = 0; at < queue.length; at++) {
+          const { relay, item, at: due } = queue[at]!, short = item.taken.size < quorum;
+          // A failing relay is not asked for a wire that the attempts under way may bring to quorum without it.
+          if (relay.failures && short && item.taken.size + item.flying >= quorum) continue;
+          const rank = due > now ? 4 : (relay.answering || !relay.failures && !relay.flying ? 0 : 2) + (short ? 0 : 1);
+          if (best < 0 || rank < bestRank || rank === bestRank && due < queue[best]!.at) { best = at; bestRank = rank; }
+          if (rank === 0 && due === 0) break;
+        }
         return best < 0 ? null : queue.splice(best, 1)[0]!;
       };
       await Promise.all(Array.from({ length: Math.min(SEND_CONCURRENCY, queue.length) }, async () => {
@@ -443,23 +484,26 @@ export async function sendDeviceSetupData(input: Readonly<{ wires: readonly stri
           if (signal.aborted) return;
           const pair = nextPair();
           if (!pair) { if (!active) return; await wait(250); continue; }
-          // A retry of a wire that reached quorum meanwhile is dropped (quorum stops retries, never first attempts: 05 §6).
-          if (pair.tries && taken(pair.item.id).size >= quorum) continue;
+          const { relay, item } = pair;
+          // All of them at once: a dead relay may have thousands left, and each search for the next pair reads the whole queue.
+          if (spent(pair)) { queue = queue.filter(each => !spent(each)); continue; }
           const delay = pair.at - Date.now();
-          if (delay > 0) { if (pair.at > deadline) continue; queue.push(pair); await wait(Math.min(delay, 250)); continue; }
-          active++;
-          const outcome = await (async (): Promise<{ kind?: unknown; note?: unknown; reason?: unknown } | null> => {
-            try {
-              // Owned publications: the pool is not closed before each one has settled physically.
-              const operation = view.beginFactPublication({ endpoint: pair.endpoint, payload: { kind: 'event', eventId: pair.item.id, wire: pair.item.wire } }, signal);
-              const value = await operation.result.catch(() => null); await operation.settled.catch(() => {});
-              return value;
-            } finally { active--; }
-          })();
-          if (outcome?.kind === 'accepted') { taken(pair.item.id).add(pair.endpoint.id); continue; }
+          if (delay > 0) { queue.push(pair); await wait(Math.min(delay, 250)); continue; }
+          active++; item.flying++; relay.flying++;
+          const failuresBefore = relay.failures;
+          let outcome: { kind?: unknown; code?: unknown; note?: unknown; reason?: unknown } | null;
+          try {
+            // Owned publications: the pool is not closed before each one has settled physically.
+            const operation = view.beginFactPublication({ endpoint: pair.endpoint, payload: { kind: 'event', eventId: item.id, wire: item.wire } }, signal);
+            outcome = await operation.result.catch(() => null); await operation.settled.catch(() => {});
+          } finally { active--; item.flying--; relay.flying--; }
+          if (unanswered(outcome)) { relay.answering = false; if (relay.failures === failuresBefore) relay.failures++; }
+          else if (outcome?.kind === 'accepted' || outcome?.kind === 'refused') { relay.answering = true; relay.failures = 0; }
+          if (outcome?.kind === 'accepted') { item.taken.add(pair.endpoint.id); continue; }
           if (signal.aborted || !retryable(outcome) || pair.tries >= SEND_RETRY_MS.length) continue;
           const at = Date.now() + SEND_RETRY_MS[pair.tries]!;
-          if (at <= deadline) queue.push({ ...pair, tries: pair.tries + 1, at });
+          // The pool had no connection free: the relay was never asked, so the stage's time does not end its tries (02 §3).
+          if (at <= deadline || outcome?.kind === 'unavailable' && outcome.reason === 'cancelled') queue.push({ ...pair, tries: pair.tries + 1, at });
         }
       }));
       signal.throwIfAborted();
@@ -474,41 +518,47 @@ export async function sendDeviceSetupData(input: Readonly<{ wires: readonly stri
  * its own fresh device key): the wraps addressed to it (`kinds:[1059]`, `#p:[device]`, paged back), the packet's index among them (`open` reads an index
  * part from the existing device and nothing else), then the facts the index names that are not wraps, by id alone (`kinds:[4460]`, `ids`, 256 a request).
  * Only when every wire the index names was found does it hand them to `accept`, in the index's order; otherwise it hands over nothing (the person tries
- * again once the other device has sent). Wraps the index does not name (ordinary deliveries, junk) are never handed over. Resolves after every read and the
- * Worker have settled.
+ * again once the other device has sent). Wraps the index does not name (ordinary deliveries, junk) are never handed over. A relay is read no further once the
+ * wraps kept from it pass `relayMaxBytes`, or its reads have taken `PACKET_READ_MS`; the others are still read. The index is looked at only once every relay's read has
+ * ended: a packet is sent again when it has changed, and a relay that has only the older one must not decide. Resolves after every read and the Worker have settled.
  */
 export async function collectDeviceSetupData(input: Readonly<{ relays: readonly string[]; device: string; authenticate: Authenticate; signal: AbortSignal;
-  open(wire: string): DeviceSetupIndexPart | null; accept(wire: string): void }>): Promise<void> {
+  open(wire: string): DeviceSetupIndexPart | null; accept(wire: string): void }>, relayMaxBytes = PACKET_RELAY_MAX_BYTES): Promise<void> {
   const { device, signal } = input;
   if (!/^[0-9a-f]{64}$/.test(device)) throw new TypeError('Invalid device setup collector key');
   await withSetupPool(input.relays, signal, input.authenticate, async (view, configuration) => {
     const receive = view.receive;
     if (typeof receive !== 'function') return;
     const wraps = new Map<string, string>(), facts = new Map<string, string>(), finite = oneAtATime();
-    const keep = (into: Map<string, string>, wires: readonly string[]): { oldest: number; fresh: number } => {
-      let oldest = Number.POSITIVE_INFINITY, fresh = 0;
+    /** Keeps each new verified wire. `from` counts the bytes kept from one relay: past the bound the rest of its page is not even verified. */
+    const keep = (into: Map<string, string>, wires: readonly string[], from: { bytes: number }): void => {
       for (const wire of wires) {
-        const at = createdAt(wire);
-        if (at !== null) oldest = Math.min(oldest, at);
+        if (from.bytes > relayMaxBytes) return;
         const event = verified(wire, PACKET_WIRE_MAX_BYTES);
-        if (event && !into.has(event.id)) { into.set(event.id, wire); fresh++; }
+        if (event && !into.has(event.id)) { into.set(event.id, wire); from.bytes += utf8(wire).length; }
       }
-      return { oldest, fresh };
     };
-    const read = async (endpoint: string, filter: Record<string, unknown>, into: Map<string, string>, here = new Set<string>()) => {
+    /** Time each relay's own reads have taken. */
+    const spent = new Map<string, number>(), inTime = (endpoint: string): boolean => (spent.get(endpoint) ?? 0) < PACKET_READ_MS;
+    const read = async (endpoint: string, filter: Record<string, unknown>, into: Map<string, string>, from = { bytes: 0 }, here = new Set<string>()) => {
       const taken = pageTaken();
-      const summary = await finite(() => boundedRead(view, { endpoint, filter }, {
-        batch: async (_sequence, wires) => { takePage(taken, here, wires); keep(into, wires); return 'ack'; },
-        authenticate: (challenge, authSignal) => input.authenticate({ endpoint, challenge }, authSignal),
-      }, signal));
+      const summary = await finite(async () => {
+        const begun = performance.now();
+        try {
+          return await boundedRead(view, { endpoint, filter }, {
+            batch: async (_sequence, wires) => { takePage(taken, here, wires); keep(into, wires, from); return 'ack'; },
+            authenticate: (challenge, authSignal) => input.authenticate({ endpoint, challenge }, authSignal),
+          }, signal);
+        } finally { spent.set(endpoint, (spent.get(endpoint) ?? 0) + performance.now() - begun); }
+      });
       return { ok: !!summary && (summary.stop.kind === 'eose' || summary.stop.kind === 'bounded'), step: nextPage(summary, taken, typeof filter.until === 'number' ? filter.until : undefined) };
     };
     await Promise.all(configuration.relays.map(async ({ id: endpoint }) => {
       // Paged until the relay answers an empty page (`nextPage`, review G2-01): a page cut at the Worker's queue or capped by the relay goes on.
       let until: number | undefined;
-      const here = new Set<string>();
-      for (let page = 0; page < PACKET_MAX_PAGES && !signal.aborted; page++) {
-        const { step } = await read(endpoint, { kinds: [1059], '#p': [device], limit: WRAP_LIMIT, ...(until === undefined ? {} : { until }) }, wraps, here);
+      const here = new Set<string>(), from = { bytes: 0 };
+      for (let page = 0; page < PACKET_MAX_PAGES && from.bytes <= relayMaxBytes && inTime(endpoint) && !signal.aborted; page++) {
+        const { step } = await read(endpoint, { kinds: [1059], '#p': [device], limit: WRAP_LIMIT, ...(until === undefined ? {} : { until }) }, wraps, from, here);
         if (step.kind !== 'next' || step.until < 0) break;
         until = step.until;
       }
@@ -522,7 +572,7 @@ export async function collectDeviceSetupData(input: Readonly<{ relays: readonly 
     // Relay after relay, each asked only for the ids no earlier relay supplied a verified copy of; a relay whose read fails or stalls past its bound is
     // asked nothing more (the next relay is).
     for (const { id: endpoint } of configuration.relays) {
-      for (let missing = wanted(); missing.length && !signal.aborted; ) {
+      for (let missing = wanted(); missing.length && inTime(endpoint) && !signal.aborted; ) {
         const chunk = missing.slice(0, FACT_IDS_MAX);
         if (!(await read(endpoint, { kinds: [4460], ids: chunk, limit: chunk.length }, facts)).ok) break;
         missing = missing.slice(FACT_IDS_MAX);

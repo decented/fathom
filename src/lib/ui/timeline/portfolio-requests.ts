@@ -67,21 +67,24 @@ const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.str
 /**
  * Edits a portfolio: only the changed keys go in `set`, `null` clears the notes or the photo switches, and the two dates go together (spec 06 §4:
  * "from before to" is judged where a set carries both). `viewer` only reads the portfolio; who may edit is the core's rule. No request when
- * nothing changed or the portfolio is gone.
+ * nothing changed or the portfolio is gone. With `base` (the values the builder opened with) a key is written only when it differs from `base` as
+ * well as from the portfolio now, so a change made elsewhere meanwhile is not put back.
  */
-export function editPortfolioRequests(snap: Snapshot, owner: string, id: string, v: PortfolioValues, viewer: string): SaveRequest[] {
+export function editPortfolioRequests(snap: Snapshot, owner: string, id: string, v: PortfolioValues, viewer: string, base?: PortfolioValues): SaveRequest[] {
   const was = portfolioDetail(snap, owner, id, viewer);
   const tier = tierOf(snap, owner, id, 'portfolio');
   if (!was || tier === null) return [];
   const before = storedOf(valuesOf(was));
   const now = storedOf(v);
+  const opened = base ? storedOf(base) : null;
+  const changed = (...keys: (keyof Stored)[]): boolean => keys.some((k) => !same(before[k], now[k])) && (!opened || keys.some((k) => !same(opened[k], now[k])));
   const set: Record<string, unknown> = {};
-  if (before.title !== now.title) set.title = now.title;
-  if (before.date_from !== now.date_from || before.date_to !== now.date_to) Object.assign(set, { date_from: now.date_from, date_to: now.date_to });
-  if (!same(before.items, now.items)) set.items = now.items;
-  // The new notes and switches only ever name ids in the new list, so a change of list needs no companion unless they changed too.
-  if (!same(before.notes, now.notes)) set.notes = now.notes;
-  if (!same(before.include_media, now.include_media)) set.include_media = now.include_media;
+  if (changed('title')) set.title = now.title;
+  if (changed('date_from', 'date_to')) Object.assign(set, { date_from: now.date_from, date_to: now.date_to });
+  if (changed('items')) set.items = now.items;
+  // Notes and switches the builder sends only name ids in its own list; ids a list changed elsewhere no longer holds are ignored by the reader (06 §4).
+  if (changed('notes')) set.notes = now.notes;
+  if (changed('include_media')) set.include_media = now.include_media;
   if (Object.keys(set).length === 0) return [];
   return [{ vaultOwner: owner, tierName: tier, content: { type: 'portfolio', item: id, op: 'edit', set } }];
 }

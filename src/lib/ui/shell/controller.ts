@@ -20,6 +20,8 @@ export const LOCK_TIMEOUT_MS = 5 * 60_000;
 export const LOCK_TIMEOUT_KEY = 'lock-timeout-minutes';
 export const DEFAULT_LOCK_TIMEOUT_MINUTES = LOCK_TIMEOUT_MS / 60_000;
 export const MAX_TIMEOUT_MINUTES = 1440;
+/** How long before a background lock `onLockSoon` tells an open editor, so a recording can be finished into its draft (spec 07 §7). Shorter than the shortest lock timeout, one minute. */
+export const LOCK_NOTICE_MS = 30_000;
 
 /**
  * The lock timeout the shell uses, in milliseconds: the device's setting (spec 05 §4), else the 5-minute default of spec 15 §4. This is the one place the
@@ -136,6 +138,8 @@ export interface ShellDeps {
   /** Desktop app: forget what was cached about a profile's keychain (its refusing store, the start-up status) and ask the shell again. Called by Try again on a keychain refusal. */
   refreshKeychain?(profileId: string): Promise<void>;
   clock: Clock;
+  /** Milliseconds on a clock that only runs forward and that nobody can set (the page's `performance.now()`). It may stand still while the device sleeps, so time away is read on both (spec 15 §4). */
+  monotonic(): number;
   timers: Timers;
   env: Environment;
   lockTimeoutMs?: number;
@@ -144,6 +148,12 @@ export interface ShellDeps {
   onError?(e: unknown): void;
 }
 
+/** A moment on both clocks: `wall` in seconds (it can be set back), `mono` in milliseconds (it can stand still). */
+interface Moment { wall: number; mono: number }
+
+/** How far the wall clock may go back, in seconds, before the inactivity check takes it for a clock someone set: a device putting its own clock right moves it by less. */
+export const CLOCK_CORRECTION_SEC = 5;
+
 const NO_LOCK: LockView = { error: null, lost: false, biometric: false, busy: false };
 
 export const BOOTING: ShellState = { screen: 'booting', profiles: [], profile: null, lock: NO_LOCK, failure: null, session: null, sessionState: null, people: [], viewing: null, unfinished: [], rekeys: [], reminders: [] };
@@ -151,11 +161,12 @@ export const BOOTING: ShellState = { screen: 'booting', profiles: [], profile: n
 export class ShellController {
   private s: ShellState = BOOTING;
   private readonly listeners = new Set<(s: ShellState) => void>();
+  private readonly lockSoon = new Set<() => void>();
   private lockMs = LOCK_TIMEOUT_MS;
   private inactivityMs = 15 * 60_000;
   private fixedLockMs = false;
-  private hiddenAt: number | null = null;
-  private lastActivity: number;
+  private hiddenAt: Moment | null = null;
+  private lastActivity: Moment;
   private cancelLock: (() => void) | null = null;
   private cancelIdle: (() => void) | null = null;
   private detachSession: (() => void)[] = [];
@@ -164,6 +175,8 @@ export class ShellController {
   /** Bumped by every change of who is open, so an open that finishes after the person moved on is ignored. */
   private epoch = 0;
   private opening: AbortController | null = null;
+  /** The open session was opened with a PIN or passphrase that its row does not name (runtime.ts `OpenResult`): it locks in the background as one that has a lock. */
+  private unnamedLock = false;
   private stopped = false;
 
   private nextEpoch(): number {
@@ -175,7 +188,7 @@ export class ShellController {
   constructor(private readonly deps: ShellDeps) {
     if (deps.lockTimeoutMs !== undefined) this.lockMs = deps.lockTimeoutMs;
     this.fixedLockMs = deps.lockTimeoutMs !== undefined;
-    this.lastActivity = deps.clock.nowSeconds();
+    this.lastActivity = this.now();
   }
 
   get state(): ShellState {
@@ -253,6 +266,7 @@ export class ShellController {
     this.cancelIdle?.();
     this.cancelLock = this.cancelIdle = null;
     this.listeners.clear();
+    this.lockSoon.clear();
   }
 
   /** Reads the device again and shows what it calls for. First-run screens call this once a profile exists. */
@@ -408,6 +422,7 @@ export class ShellController {
     this.opening?.abort();
     const opening = new AbortController();
     this.opening = opening;
+    this.unnamedLock = false;
     if (this.s.screen === 'lock') this.set({ lock: { ...this.s.lock, busy: true, error: null } });
     let result: Awaited<ReturnType<Runtime['openProfile']>>;
     try {
@@ -426,6 +441,7 @@ export class ShellController {
       return;
     }
     if (result.ok) {
+      this.unnamedLock = result.unnamedLock === true;
       this.set({ screen: 'open', profile, failure: null, lock: NO_LOCK, viewing: profile.person });
       // Spec 01 §4 / plan Task 8: first run's work runs on every open until it is done, so a setup that was left half-way carries on here.
       if (this.firstRunNeeds(profile) === 'work' || this.firstRunNeeds(profile) === 'allow-always' || this.firstRunNeeds(profile) === 'join') result.session.wantFirstRun();
@@ -589,6 +605,7 @@ export class ShellController {
     const p = this.s.profile;
     const pendingProtected = p !== null && p.lock !== 'none' && this.s.screen === 'lock' && this.opening !== null;
     if (!p || (this.s.screen !== 'open' && !pendingProtected)) return;
+    const unnamed = this.unnamedLock;
     const my = this.nextEpoch();
     // The screen changes first so nothing of the person's data stays on show while the session closes.
     this.set({ screen: 'lock', lock: { ...NO_LOCK, busy: true }, viewing: null, people: [] });
@@ -605,6 +622,8 @@ export class ShellController {
       this.fail(e);
     }
     if (my !== this.epoch) return;
+    // The row does not say whether the store still holds the secret that opened it (another tab may have taken it off): the open without one finds out, and comes back to the lock screen if it does.
+    if (unnamed && row.lock === 'none') return this.open(row, {}, my);
     await this.toLock(row, null, my);
   }
 
@@ -654,28 +673,68 @@ export class ShellController {
   // ---- timers: lock in the background, picker after inactivity --------------------------------------------------------------
 
   private lockable(): boolean {
-    return this.deps.ordinaryAvailable?.() !== false && this.s.profile !== null && this.s.profile.lock !== 'none'
+    return this.deps.ordinaryAvailable?.() !== false && this.s.profile !== null && (this.s.profile.lock !== 'none' || this.unnamedLock)
       && (this.s.screen === 'open' || (this.s.screen === 'lock' && this.opening !== null));
   }
 
+  private now(): Moment {
+    return { wall: this.deps.clock.nowSeconds(), mono: this.deps.monotonic() };
+  }
+
+  /**
+   * Milliseconds since `then` (spec 15 §4): the larger of what the two clocks say, since a person can set one back and the other may stop while the device sleeps. A wall clock
+   * that went backwards says nothing about how long it was, so it counts as time up; one that went back by `allowBackSec` or less is left out, and the other clock decides.
+   */
+  private elapsedMs(then: Moment, allowBackSec = 0): number {
+    const now = this.now(), wall = now.wall - then.wall;
+    if (wall < -allowBackSec) return Infinity;
+    return Math.max(wall * 1000, now.mono - then.mono);
+  }
+
   private onHidden(): void {
-    this.hiddenAt = this.deps.clock.nowSeconds();
+    this.hiddenAt = this.now();
     this.cancelLock?.();
     this.cancelLock = null;
     if (!this.lockable()) return;
-    this.cancelLock = this.deps.timers.schedule(this.lockMs, () => {
+    const notice = this.lockMs > LOCK_NOTICE_MS ? this.deps.timers.schedule(this.lockMs - LOCK_NOTICE_MS, () => {
+      if (!this.deps.env.visible() && this.lockable()) this.tellLockSoon();
+    }) : null;
+    const lock = this.deps.timers.schedule(this.lockMs, () => {
       this.cancelLock = null;
       if (!this.deps.env.visible() && this.lockable()) void this.lockNow();
     });
+    this.cancelLock = () => {
+      notice?.();
+      lock();
+    };
+  }
+
+  /**
+   * Calls `fn` shortly before the background lock (`LOCK_NOTICE_MS`), while the session is still open; returns what stops it. The lock never waits for it, and it is not
+   * called at all when the lock comes another way (the clock on return). A hand-over finishes what is under way before it closes the profile (shell/under-way.ts).
+   */
+  onLockSoon(fn: () => void): () => void {
+    this.lockSoon.add(fn);
+    return () => void this.lockSoon.delete(fn);
+  }
+
+  private tellLockSoon(): void {
+    for (const fn of [...this.lockSoon]) {
+      try {
+        fn();
+      } catch (e) {
+        this.fail(e);
+      }
+    }
   }
 
   private onVisible(): void {
     this.cancelLock?.();
     this.cancelLock = null;
-    const away = this.hiddenAt === null ? 0 : this.deps.clock.nowSeconds() - this.hiddenAt;
+    const away = this.hiddenAt === null ? 0 : this.elapsedMs(this.hiddenAt);
     this.hiddenAt = null;
-    // Background timers are throttled or suspended, so the clock decides when the page comes back (spec 15 §4).
-    if (away * 1000 >= this.lockMs && this.lockable()) void this.lockNow();
+    // Background timers are throttled or suspended, so the clocks decide when the page comes back (spec 15 §4).
+    if (away >= this.lockMs && this.lockable()) void this.lockNow();
     else this.checkIdle();
   }
 
@@ -683,7 +742,7 @@ export class ShellController {
   activity(): void {
     if (this.deps.ordinaryAvailable?.() === false) { this.cancelIdle?.(); this.cancelIdle = null; this.cancelLock?.(); this.cancelLock = null; return; }
     if (this.stopped) return;
-    this.lastActivity = this.deps.clock.nowSeconds();
+    this.lastActivity = this.now();
     this.armIdle();
   }
 
@@ -703,7 +762,8 @@ export class ShellController {
 
   private checkIdle(): void {
     if (!this.idleApplies()) return;
-    const idleMs = (this.deps.clock.nowSeconds() - this.lastActivity) * 1000;
+    // The person may be in the middle of something, so a device putting its own clock right by a second or two must not send them away.
+    const idleMs = this.elapsedMs(this.lastActivity, CLOCK_CORRECTION_SEC);
     if (idleMs < this.inactivityMs) return this.armIdle();
     // Spec 14 §7 and 05 §4: nothing is taken from a person with an editor open (dictation makes no key events), so the picker waits.
     if (this.s.sessionState?.editing === true) return this.armIdle();

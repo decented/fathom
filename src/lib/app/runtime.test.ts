@@ -46,7 +46,7 @@ import * as eventModule from '../core/events/event';
 import { memoryDeviceDb } from './device-db-memory';
 import { familyMakingKey } from './device-db';
 import { deviceItemId, itemKey } from '../core';
-import { childLocksName, childProfileKeyName, DEVICE_KEY_NAME, readDeviceKey, readSignerConnection, SESSION_KEY_NAME, SIGNER_KEY_NAME, writeDeviceKey } from './key-names';
+import { childLocksName, childProfileKeyName, DEVICE_KEY_NAME, DEVICE_REMOVAL_NAME, readDeviceKey, readSignerConnection, SESSION_KEY_NAME, SIGNER_KEY_NAME, writeDeviceKey } from './key-names';
 import { SIGNER_RELAYS } from './signer-relays';
 import { npubShort } from '../views';
 import * as keyNames from './key-names';
@@ -1330,6 +1330,7 @@ describe('a NIP-55 connection (spec 01 §2, M5 task 5; a fake port, no plugin)',
     await again.ready();
     expect(again.state()).toMatchObject({ signer: 'unreachable', signerCleared: null });
     expect(await again.pairAgain(ports)).toEqual({ ok: false, reason: 'not-needed' });
+    expect(await again.pairAgain(ports, undefined, { replace: true })).toEqual({ ok: false, reason: 'not-needed' });
     await away.runtime.closeProfile();
 
     expect(pair).not.toHaveBeenCalled();
@@ -1556,6 +1557,18 @@ describe('a NIP-55 connection (spec 01 §2, M5 task 5; a fake port, no plugin)',
 });
 
 describe('openProfile (spec 15 §3, 01 §2)', () => {
+  it.each([['can\'t be read at all', '{'], ['lacks the list of what stays removed', JSON.stringify({ v: 1, device: 'ab'.repeat(32), confirmed: true, vaults: [], stay: ['x'] })]])('where the progress of a removal under way %s, what stays removed is held back from the start, before anything is sent (spec 02 §4)', async (_what, left) => {
+    const w = await world({ mumBatchedRecently: true }), sam = w.people.sam.pubkey, phone = w.s.fx.devices.samPhone.pubkey, held = (s: ProfileSession) => [...s.snapshot()!.ledger.heldBack ?? []];
+    // Mum's phone removed Sam's phone, and her identity hasn't signed that yet.
+    const f = await openFathom({ store: w.stores.mum, keyStore: w.inner.mum, locks: w.locks, clock: w.clock, rng: w.rng, device: w.s.fx.devices.mumPhone, person: w.people.mum.pubkey, signer: null });
+    expect(await f.save({ vaultOwner: sam, tierName: 'own', content: { type: 'device', item: deviceItemId(phone), op: 'edit', set: { removal: { cut: '0', by: 'device' } } } })).toMatchObject({ ok: true }); await f.close();
+    const t = w.tab(), before = await open(t.runtime, w.rows.mum); expect(held(before), 'no removal is under way').toEqual([]); await t.runtime.closeProfile();
+    await w.inner.mum.put(DEVICE_REMOVAL_NAME, utf8(left)); const seen: (readonly string[])[] = [], actual = sessionCore.openFathom;
+    const opening = vi.spyOn(sessionCore, 'openFathom').mockImplementation(async (deps) => { const core = await actual(deps), real = core.holdBack.bind(core); core.holdBack = (devices) => { seen.push(devices); real(devices); }; return core; });
+    try {
+      const again = await open(w.tab().runtime, w.rows.mum); expect({ first: seen[0], held: held(again) }).toEqual({ first: [phone], held: [phone] });
+    } finally { opening.mockRestore(); }
+  });
   it('opens a grace-mode profile: unlocks, loads the device key, opens the store, runs the exchange', async () => {
     const w = await world();
     const t = w.tab();
@@ -2828,6 +2841,18 @@ describe('the signer is reconnected lazily and never signed out (spec 01 §2)', 
       });
     });
 
+    it('puts a new link in the place of one that is there when the person asks for that: the old one stays until then, and a failed attempt leaves it', async () => {
+      const w = await world(), closed = closable(fakeSigner({ key: w.people.mum.key, clock: w.clock })), t = w.tab({ reconnect: async () => closed.signer });
+      const mum = await open(t.runtime, w.rows.mum); await mum.ready(); await vi.waitFor(() => expect(mum.state().signer).toBe('connected'));
+      const slots = async () => [await w.inner.mum.get(SIGNER_KEY_NAME), await w.inner.mum.get(SESSION_KEY_NAME)], old = await slots(); expect(old).not.toContain(null);
+      expect(await mum.pairAgain({ pair: async () => { throw Object.assign(new Error('no answer'), { name: 'TimeoutError' }); }, checkAllowAlways: async () => undefined }, undefined, { replace: true })).toMatchObject({ ok: false, reason: 'pairing-failed' });
+      expect({ slots: await slots(), closed: closed.closed(), signer: mum.state().signer }).toEqual({ slots: old, closed: 0, signer: 'connected' });
+      let client = '', during: unknown = null; const next = closable(fakeSigner({ key: w.people.mum.key, clock: w.clock }));
+      expect(await mum.pairAgain({ pair: async (key) => { client = key.pubkey; during = await slots(); return { signer: next.signer, bunkerUri: BUNKER }; }, checkAllowAlways: async () => undefined }, undefined, { replace: true })).toEqual({ ok: true });
+      expect(during).toEqual(old); expect(closed.closed()).toBe(1); expect(await readSignerConnection(w.inner.mum)).toMatchObject({ kind: 'connected', bunkerUri: BUNKER, client: { pubkey: client } }); expect(mum.state()).toMatchObject({ signer: 'connected', signerCleared: null });
+      await t.runtime.closeProfile(); expect(next.closed()).toBe(1);
+    });
+
     it('refused while connected, and from a read-only tab', async () => {
       const w = await world();
       const t = w.tab();
@@ -3139,7 +3164,8 @@ describe('the scheduler on a profile (spec 03 §3, 02 §2)', () => {
     let refusals = 0, rearmed = 0;
     // Review G1-01: only the press re-arms the refused recovery items (core `retryRefusedSigning`), before the work runs again.
     const core = mum.fathom(), rearm = core.retryRefusedSigning.bind(core);
-    core.retryRefusedSigning = async (signer) => { rearmed++; await rearm(signer); };
+    const finishing: (boolean | undefined)[] = [];
+    core.retryRefusedSigning = async (signer, more) => { rearmed++; finishing.push(more); await rearm(signer, more); };
     mum.addPending('recover', async () => (refusals++, { status: 'refused', detail: `signer-refused after ${rearmed}` }));
     for (let i = 0; i < 3; i++) {
       t.env.emit('focus');
@@ -3151,6 +3177,9 @@ describe('the scheduler on a profile (spec 03 §3, 02 §2)', () => {
     await mum.settled();
     expect(refusals).toBe(2); expect(rearmed).toBe(1);
     expect(mum.state().scheduler.waiting).toMatchObject([{ what: 'recover', detail: 'signer-refused after 1' }]);
+    // While a restore isn't over, the press says so, so that what it signs besides is asked for again too (spec 03 §3).
+    mum.setFinishingRestore(true); mum.retry(); await mum.settled(); mum.setFinishingRestore(false);
+    expect(refusals).toBe(3); expect(finishing).toEqual([false, true]);
     await t.runtime.closeProfile();
   });
 });

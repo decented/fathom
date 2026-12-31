@@ -2,18 +2,22 @@
   import { page } from '$app/state';
   import { timeline, dateIn } from '$lib/views';
   import { portfolioProofSelection } from '$lib/views/portfolio';
-  import type { ProofItemType, ProofSummary } from '$lib/core/proof/format';
+  import type { ProofItemType } from '$lib/core/proof/format';
+  import { proofEarlier } from '$lib/core/proof/versions';
   import { liveSnapshot } from '../log/live.svelte';
   import { longDate } from '../log/format';
   import { deviceClock } from '../plan/browser';
   import { FAMILY_VIEW } from '../shell/controller';
   import { shell } from '../shell/shell.svelte';
-  import { t, type MessageId } from '../t';
+  import { fileProblem } from '../file-problem';
+  import { t } from '../t';
+  import { earlierNote, earlierWords, makeEvidence, ProofForms, type ProofMaking, problemWords } from './form.svelte';
+  import ItemSwitches from './ItemSwitches.svelte';
 
   // Making an evidence file (spec 10 §4): the viewed person's items, each with a "show text" switch (on by default) and, for an entry, a media switch (off by default).
   // The selection is handed over as it stands. A portfolio (10 §3 output 2) hands over its own, as `?proof=<portfolio id>` (with `&owner=` when it is not the person
   // being viewed): only its items, in its order, each chosen with its text shown and its photos as the portfolio says; the person can still switch any off. Items
-  // this device can't offer are left out and counted. Before making it: a warning when a chosen item isn't confirmed yet. After: what went in. The building and
+  // this device can't offer are left out and counted. A chosen item that was changed since says that its earlier versions go in too. Before making it: a warning when a chosen item isn't confirmed yet. After: what went in. The building and
   // saving code is loaded when the button is pressed. Nothing goes over the network.
   const live = liveSnapshot();
   const tz = deviceClock().tz;
@@ -46,85 +50,47 @@
     return out;
   });
 
-  let name = $state('');
-  let named = false;
+  const forms = new ProofForms();
+  const form = $derived(forms.for(person, portfolioId));
   $effect(() => {
-    if (!named && who) {
-      named = true;
-      name = who.name;
-    }
+    form.offerName(who?.name);
   });
-  // Per item: chosen, text withheld (the switch shows "show text", on by default), media included (off by default).
-  const picked = $state<Record<string, boolean>>({});
-  const hidden = $state<Record<string, boolean>>({});
-  const media = $state<Record<string, boolean>>({});
-  // A portfolio's selection is the starting point: everything chosen, text on, photos as the portfolio says. Seeded once, when it first reads; after that the
-  // switches are the person's.
-  let seeded = false;
   $effect(() => {
-    if (seeded || !fromPortfolio) return;
-    seeded = true;
-    for (const i of fromPortfolio.items) {
-      picked[`${i.type}:${i.item}`] = true;
-      media[`${i.type}:${i.item}`] = i.includeMedia;
-    }
+    if (fromPortfolio) form.seed(fromPortfolio.items);
   });
-  const chosen = $derived(rows.filter((r) => picked[r.key] === true));
   // A changed choice makes any earlier warning stale, so the next press checks again rather than making the file "anyway" with the old counts.
   const toggle = (map: Record<string, boolean>, key: string) => (e: Event & { currentTarget: HTMLInputElement }): void => {
     map[key] = e.currentTarget.checked;
-    if (view.kind === 'warn') view = { kind: 'idle' };
+    if (form.view.kind === 'warn') form.view = { kind: 'idle' };
   };
   const untoggle = (map: Record<string, boolean>, key: string) => (e: Event & { currentTarget: HTMLInputElement }): void => {
     map[key] = !e.currentTarget.checked;
-    if (view.kind === 'warn') view = { kind: 'idle' };
+    if (form.view.kind === 'warn') form.view = { kind: 'idle' };
   };
 
-  type View =
-    | { kind: 'idle' }
-    | { kind: 'busy' }
-    | { kind: 'warn'; n: number; leftOut: number }
-    | { kind: 'saved'; name: string | null; summary: ProofSummary }
-    | { kind: 'problem'; why: MessageId };
-  let view = $state.raw<View>({ kind: 'idle' });
+  const earlierOf = (r: Row) => (live.value ? proofEarlier(live.value, person, r.item, r.type) : { versions: false, media: false });
+  const note = $derived(earlierNote(rows.filter((r) => form.picked[r.key] === true).map((r) => earlierWords(earlierOf(r), form.hidden[r.key] !== true, r.type === 'entry' && form.media[r.key] === true))));
 
-  const problemOf: Record<string, MessageId> = {
-    'no-items': 'proof.problem.noItems',
-    'no-batches': 'proof.problem.noBatches',
-    'too-large': 'proof.problem.tooLarge',
-    unreadable: 'proof.problem.unreadable',
-    closed: 'proof.problem.failed',
-  };
-
-  async function make(anyway: boolean): Promise<void> {
-    const session = shell.snap.session;
-    const snap = live.value;
-    if (view.kind === 'busy' || !session || !snap) return;
-    if (chosen.length === 0) {
-      view = { kind: 'problem', why: 'proof.problem.noItems' };
-      return;
-    }
-    const items = chosen.map((r) => ({ item: r.item, type: r.type, showText: hidden[r.key] !== true, includeMedia: r.type === 'entry' && media[r.key] === true }));
-    view = { kind: 'busy' };
-    try {
+  // The session is the one open at the press, not whatever is open once the code has loaded.
+  const making = (session: NonNullable<typeof shell.snap.session>): ProofMaking => ({
+    async load() {
       const [proof, files] = await Promise.all([import('../../app/proof-export'), import('../device-files')]);
-      const open = proof.unconfirmedChosen(snap, person, items);
-      if ((open.unconfirmed > 0 || open.leftOut > 0) && !anyway) {
-        view = { kind: 'warn', n: open.unconfirmed, leftOut: open.leftOut };
-        return;
-      }
-      const made = await session.withHost((host) => proof.makeProof(host.fathom(), { person, name, items }));
-      if (!made.ok) {
-        view = { kind: 'problem', why: problemOf[made.reason] ?? 'proof.problem.failed' };
-        return;
-      }
-      const clock = deviceClock();
-      const saved = await files.saveDeviceProof(window, made.bytes, proof.proofFileName(dateIn(clock.nowSec, clock.tz)));
-      view = saved === null ? { kind: 'idle' } : { kind: 'saved', name: saved.name, summary: made.summary };
-    } catch (e) {
-      console.error(e);
-      view = { kind: 'problem', why: 'proof.problem.failed' };
-    }
+      return {
+        check: proof.unconfirmedChosen,
+        build: ({ person, name, items }) => shell.ordinary(() => proof.exportProof(session, { person, name, items })),
+        save: (bytes) => {
+          const clock = deviceClock();
+          return files.saveDeviceProof(window, bytes, proof.proofFileName(dateIn(clock.nowSec, clock.tz)));
+        },
+        why: (e) => fileProblem(e, 'proof.problem.failed'),
+      };
+    },
+  });
+
+  function make(anyway: boolean): void {
+    const session = shell.snap.session, snap = live.value;
+    if (!session || !snap) return;
+    void makeEvidence(form, { snap, person: () => person, rows, anyway }, making(session));
   }
 </script>
 
@@ -145,7 +111,7 @@
 
   <div class="field">
     <label for="proof-name">{t('proof.name')}</label>
-    <input id="proof-name" type="text" maxlength="100" bind:value={name} />
+    <input id="proof-name" type="text" maxlength="100" bind:value={form.name} />
   </div>
 
   <h2>{t('proof.items')}</h2>
@@ -158,56 +124,54 @@
       {#each rows as r (r.key)}
         <li>
           <label class="pick">
-            <input type="checkbox" checked={picked[r.key] === true} onchange={toggle(picked, r.key)} />
+            <input type="checkbox" checked={form.picked[r.key] === true} onchange={toggle(form.picked, r.key)} />
             <span>
               {#if r.type === 'project'}{t('proof.project', { title: r.title })}{:else if r.type === 'todo'}{t('proof.todo', { title: r.title })}{:else}{r.title || t('proof.untitled')}{/if}
               <span class="when">{longDate(r.date)}</span>
             </span>
           </label>
-          {#if picked[r.key] === true}
-            <div class="switches">
-              <label><input type="checkbox" checked={hidden[r.key] !== true} onchange={untoggle(hidden, r.key)} /> {t('proof.showText')}</label>
-              {#if r.type === 'entry'}<label><input type="checkbox" checked={media[r.key] === true} onchange={toggle(media, r.key)} /> {t('proof.includeMedia')}</label>{/if}
-            </div>
+          {#if form.picked[r.key] === true}
+            <ItemSwitches id={`proof-earlier-${r.type}-${r.item}`} entry={r.type === 'entry'} showText={form.hidden[r.key] !== true} includeMedia={form.media[r.key] === true} earlier={earlierOf(r)} ontext={untoggle(form.hidden, r.key)} onmedia={toggle(form.media, r.key)} />
           {/if}
         </li>
       {/each}
     </ul>
   {/if}
 
-  <p class="note">{t('proof.bindings', { name: name || t('proof.thisPerson') })}</p>
+  <p class="note">{t('proof.bindings', { name: form.name || t('proof.thisPerson') })}</p>
   <p class="note">{t('proof.mediaKeys')}</p>
 
-  {#if view.kind === 'warn'}
+  {#if form.view.kind === 'warn'}
     <div class="warn" role="alert">
-      {#if view.n > 0}<p>{t('proof.unconfirmed', { n: view.n })}</p>{/if}
-      {#if view.leftOut > 0}<p>{t('proof.leftOut', { n: view.leftOut })}</p>{/if}
+      {#if form.view.n > 0}<p>{form.view.n === 1 ? t('proof.unconfirmed.one') : t('proof.unconfirmed.many', { n: String(form.view.n) })}</p>{/if}
+      {#if form.view.leftOut > 0}<p>{form.view.leftOut === 1 ? t('proof.leftOut.one') : t('proof.leftOut.many', { n: String(form.view.leftOut) })}</p>{/if}
     </div>
   {/if}
+  {#if note}<p class="note">{t(note)}</p>{/if}
   <div class="actions">
-    <button type="button" class="primary" aria-disabled={view.kind === 'busy'} onclick={() => void make(view.kind === 'warn')}>
-      {view.kind === 'warn' ? t('proof.makeAnyway') : t('proof.make')}
+    <button type="button" class="primary" aria-disabled={form.view.kind === 'busy'} onclick={() => make(form.view.kind === 'warn')}>
+      {form.view.kind === 'warn' ? t('proof.makeAnyway') : t('proof.make')}
     </button>
   </div>
   <div role="status">
-    {#if view.kind === 'busy'}
+    {#if form.view.kind === 'busy'}
       <p>{t('proof.making')}</p>
-    {:else if view.kind === 'saved'}
-      <p>{view.name === null ? t('proof.savedNoName') : t('proof.saved', { name: view.name })}</p>
+    {:else if form.view.kind === 'saved'}
+      <p>{form.view.name === null ? t('proof.savedNoName') : t('proof.saved', { name: form.view.name })}</p>
       <ul class="went" aria-label={t('proof.went')}>
-        <li>{t('proof.wentItems', { count: view.summary.items })}</li>
-        <li>{t('proof.wentDisclosed', { count: view.summary.disclosed })}</li>
-        <li>{t('proof.wentWithheld', { count: view.summary.withheld })}</li>
-        <li>{t('proof.wentMedia', { count: view.summary.media })}</li>
-        {#if view.summary.mediaMissing > 0}<li>{t('proof.wentMissing', { count: view.summary.mediaMissing })}</li>{/if}
-        {#if view.summary.leftOut > 0}<li>{t('proof.wentLeftOut', { count: view.summary.leftOut })}</li>{/if}
-        {#if view.summary.skipped > 0}<li>{t('proof.wentSkipped', { count: view.summary.skipped })}</li>{/if}
+        <li>{t('proof.wentItems', { count: form.view.summary.items })}</li>
+        <li>{t('proof.wentDisclosed', { count: form.view.summary.disclosed })}</li>
+        <li>{t('proof.wentWithheld', { count: form.view.summary.withheld })}</li>
+        <li>{t('proof.wentMedia', { count: form.view.summary.media })}</li>
+        {#if form.view.summary.mediaMissing > 0}<li>{t('proof.wentMissing', { count: form.view.summary.mediaMissing })}</li>{/if}
+        {#if form.view.summary.leftOut > 0}<li>{t('proof.wentLeftOut', { count: form.view.summary.leftOut })}</li>{/if}
+        {#if form.view.summary.skipped > 0}<li>{t('proof.wentSkipped', { count: form.view.summary.skipped })}</li>{/if}
       </ul>
       <p><a href="/verify">{t('proof.check')}</a></p>
     {/if}
   </div>
-  {#if view.kind === 'problem'}
-    <p class="problem" role="alert">{t(view.why)}</p>
+  {#if form.view.kind === 'problem'}
+    <p class="problem" role="alert">{t(problemWords(form.view.why, shell.snap.profile, shell.snap.profiles))}</p>
   {/if}
   {/if}
 </section>
@@ -242,16 +206,12 @@
     border-radius: var(--radius);
     background: var(--surface);
   }
-  .pick,
-  .switches label {
+  .pick {
     display: flex;
     gap: 0.5rem;
     align-items: center;
     min-height: var(--target);
     overflow-wrap: anywhere;
-  }
-  .switches {
-    padding-left: 1.75rem;
   }
   .when {
     display: block;

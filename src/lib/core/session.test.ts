@@ -303,6 +303,15 @@ describe('save through the session', () => {
     await f.close();
   });
 
+  it('asks what a save rests on with the write lock held: what was queued before it is there, and a no saves nothing', async () => {
+    const s = std(), e = await env(s, { seed: s.events }), f = await open(e), counter = await e.store.meta(META.counter), there = (id: string): boolean => itemOf(f.snapshot(), s.fx.people.mum.pubkey, id.repeat(16)) !== undefined;
+    let seen: boolean | null = null;
+    const first = f.saveMany([entryReq(s, 'a', '01'.repeat(16))]), second = f.saveMany([entryReq(s, 'b', '02'.repeat(16))], { still: () => { seen = there('01'); return false; } });
+    expect(await first).toMatchObject({ ok: true }); expect(await second).toEqual({ ok: false, reason: 'refused', detail: 'stale-item' });
+    expect(seen).toBe(true); expect(there('02')).toBe(false); expect(await e.store.meta(META.counter)).toBe(String(Number(counter) + 1));
+    expect(await f.saveMany([entryReq(s, 'b', '02'.repeat(16))], { still: () => true })).toMatchObject({ ok: true }); await f.close();
+  });
+
   it('checks a saveMany expected family record inside the write lock after an already queued record update', async () => {
     const s = std();
     const e = await env(s, { seed: s.events });
@@ -898,6 +907,25 @@ describe('batching through the session (spec 03 §3)', () => {
     expect(batchFactsOf(f, s).some((b) => b.content.item === retried.signed!.id.slice(0, 32))).toBe(true);
     // The saved batch's item has done its job, and the position the chain moved past is returned unchanged (gone).
     expect(await f.retryBatch(2)).toBeNull();
+    await f.close();
+  });
+
+  it('a press (retryRefusedSigning) lets the next request build a refused batch anew; it asks for nothing itself, and without it the refusal stands', async () => {
+    const s0 = std();
+    let approve = false;
+    const signer = fakeSigner({ key: mumKey(s0), approve: () => approve });
+    const { s, f, clock } = await setup({ signer });
+    const first = (await f.requestBatch())!;
+    approve = true;
+    clock.advance(10_000);
+    expect(await f.requestBatch()).toMatchObject({ state: 'rejected', template: first.template });
+    await f.retryRefusedSigning();
+    expect(signer.requests).toHaveLength(1);
+    const again = (await f.requestBatch())!;
+    expect(again).toMatchObject({ id: first.id, state: 'signed' });
+    expect(again.template).not.toEqual(first.template);
+    expect(signer.requests).toHaveLength(2);
+    expect(chainOf(f, s)).toHaveLength(2);
     await f.close();
   });
 
@@ -2110,5 +2138,60 @@ describe('provisional core opening cancellation', () => {
     expect((await f.save(entryReq(e.s))).ok).toBe(true);
     await f.close();
     await writerIsFree(e);
+  });
+});
+
+describe('a signed fact dated beyond the dates there are (spec 05 §3: `created_at` never stops anything)', () => {
+  const SAM_ENTRY = '0c'.repeat(16);
+  /** The standard family, one good entry of Sam's and one `habit.check` from the same device signed with an absurd time. */
+  function world() {
+    const s = std();
+    const good = s.fact('samPhone', 'sam', 'own', { type: 'entry', item: SAM_ENTRY, op: 'create', set: { date: '2026-01-01', mode: 'write', text: 'Built a den' } });
+    const bad = s.fx.sealWith(s.fx.devices.samPhone, 'sam', 'own', { l: '50', type: 'habit.check', item: '0d'.repeat(16), op: 'create', set: { habit_id: '0e'.repeat(16), date: '2026-01-01' } }, 2, 1e15);
+    return { s, good, bad };
+  }
+  const expectJudged = (f: Fathom, w: ReturnType<typeof world>): void => {
+    expect(f.snapshot()!.ledger.status.get(w.bad.id)).toEqual({ kind: 'refused', reason: 'bad-fields' });
+    expect(f.snapshot()!.ledger.status.get(w.good.id)).toEqual({ kind: 'accepted' });
+    expect(itemOf(f.snapshot(), w.s.fx.people.sam.pubkey, SAM_ENTRY)?.result.state?.fields.text).toBe('Built a den');
+  };
+
+  it('is received beside a good one, and the session goes on', async () => {
+    const w = world();
+    const e = await env(w.s, { seed: w.s.events.filter((ev) => ev.id !== w.good.id) });
+    const f = await open(e);
+    const r = await f.receive([raw(w.bad), raw(w.good)]);
+    expect(r.dropped).toEqual([]);
+    expectJudged(f, w);
+    expect((await f.save(entryReq(w.s))).ok).toBe(true);
+    await f.close();
+  });
+
+  it('is stored before its key is here; the root then arrives, and the profile still opens', async () => {
+    const w = world();
+    const e = await env(w.s, { seed: w.s.events });
+    const vault = w.s.fx.vaults.sam;
+    const name = rootKeyName(vault.vaultId, rootFingerprint(vault.root));
+    await e.keyStore.delete(name);
+    const f = await open(e);
+    await f.receive([raw(w.bad)]);
+    expect(f.snapshot()!.ledger.status.get(w.bad.id)).toEqual({ kind: 'parked', reason: 'no-key' });
+    const stored = [...(await e.store.events()), ...(await e.store.parked())].map((row) => row.id);
+    expect(stored).toContain(w.bad.id);
+    await e.keyStore.put(name, fromHex(vault.root, 32));
+    await f.refreshKeys();
+    expectJudged(f, w);
+    await f.close();
+    const again = await open(e);
+    expectJudged(again, w);
+    await again.close();
+  });
+
+  it('is already in the database: the session opens', async () => {
+    const w = world();
+    const e = await env(w.s, { seed: [...w.s.events, w.bad] });
+    const f = await open(e);
+    expectJudged(f, w);
+    await f.close();
   });
 });

@@ -1,5 +1,6 @@
+import { ownRoots, rootNotes, versionsOf } from '../core/keys/root-notes';
 import { itemKey, parseWire, verifySignedEvent, type Clock, type Fathom, type Snapshot } from '../core';
-import { signerOnlyDevices } from '../core/bindings/signer-only';
+import { listedDevice, removedHere, signerOnlyDevices } from '../core/bindings/signer-only';
 import { holdsRootOf } from '../core/keys/device-root';
 import { currentRootOf } from './tier-rotation';
 import type { Held } from '../core/ports';
@@ -25,6 +26,8 @@ export const INBOX_OPEN_PER_PASS = 16;
 export const INBOX_NEWEST_PER_PASS = 4;
 /** And at most this many to parked wraps given one more try because what they wait on changed: a backstop on the signer openings parked wraps can cost. */
 export const INBOX_UNPARKED_PER_PASS = 4;
+/** A person's press to have the messages waiting for their identity opened though nothing is missing here: those first seen by `at`, `left` of them still to ask the signer about. */
+export interface InboxPress { readonly at: number; left: number }
 /** A wrap that opened but cannot be acted on yet, or that the signer refused or did not answer, is tried again after a back-off (`INBOX_BACKOFF_SEC`), at most this
  * many times; then it is parked under what it waits on (`WrapDependency`), and tried again once only when that changes. */
 export const INBOX_MAX_TRIES = 8;
@@ -58,6 +61,10 @@ export const INBOX_JUNK_KEPT = 4_096;
  * no other device of this person could send one (`deliveryPossible`, M4 task 11c part 3): device deliveries come only from the person's own devices (04 §4, §6). */
 export const INBOX_ROOT_GRACE_SEC = 240;
 
+/** For an earlier root (`earlier` below) at most this many messages are opened a day, as many as one pass opens: so My Signet is asked once a day for it and not at every pass, also where nobody can bring that
+ * root any more, and the messages of one change of roots, one for each child's vault, still fit in many times over. */
+export const INBOX_EARLIER_PER_DAY = INBOX_OPEN_PER_PASS;
+
 /** Never-opened tries evicted past the 4,096 kept (a flood of valid wraps to the identity) are kept as id records (`shelf`: id, `created_at`, first-seen time), at
  * most this many, the first seen dropped first. Kept, an evicted wrap is neither fetched nor received again while it stays quiet, and keeps its first-seen time for
  * the missing-root order; when a pass may open it, it is fetched by id from any relay, paged or not. Sixteen times the tries kept: filling it takes
@@ -87,18 +94,21 @@ export interface InboxProgress {
   v: 4; relays: Record<string, InboxRelayProgress>; settled: [number, string][]; tries: InboxTry[]; junk: [number, string][]; gone: string[]; need?: number;
   /** Never-opened tries evicted past the tries kept, as `[id, created_at, first seen]` (at most `INBOX_SHELF_KEPT`; absent when none). */
   shelf?: [string, number, number][];
+  /** Since when the day runs for which messages opened for an earlier root are counted, and how many were (`INBOX_EARLIER_PER_DAY`). */
+  earlier?: [number, number];
 }
 const HEX64 = /^[0-9a-f]{64}$/, HEX16 = /^[0-9a-f]{16}$/;
 const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const MAX_RELAYS = 16, MAX_TRIES_KEPT = 4096, MAX_BASIS = 256;
 const tombstone = (id: string): string => id.slice(0, 16);
 /** A dependency as kept in the saved progress: `c` the accepted record, `t` time alone (a signer refusal or timeout; the wrap's `parked` holds the second it was
- * parked), `v:<vault>`, `s:<device>:<vault>`, `r:<vault>:<root fp>`, `m:<member>` (the identity removals of the member's listed devices); and `q` for a quiet
+ * parked), `v:<vault>`, `s:<device>:<vault>`, `r:<vault>:<root fp>`, `l:<device>` (the record listing it), `m:<member>` (the identity removals of the member's listed devices); and `q` for a quiet
  * wrap (never opened: found while this device lacked nothing). */
-const DEP = /^(c|t|q|b:[0-9a-f]{64}|m:[0-9a-f]{64}|e:[0-9a-f]{64}:[0-9a-f]{32}|v:[0-9a-f]{1,64}|s:[0-9a-f]{64}:[0-9a-f]{1,64}|r:[0-9a-f]{1,64}:[0-9a-f]{64})$/;
+const DEP = /^(c|t|q|b:[0-9a-f]{64}|l:[0-9a-f]{64}|m:[0-9a-f]{64}|e:[0-9a-f]{64}:[0-9a-f]{32}|v:[0-9a-f]{1,64}|s:[0-9a-f]{64}:[0-9a-f]{1,64}|r:[0-9a-f]{1,64}:[0-9a-f]{64})$/;
 function depKey(dep: WrapDependency | 'signer'): string {
   if (dep !== 'signer' && dep.on === 'entry') return `e:${dep.child}:${dep.entry}`;
   if (dep !== 'signer' && dep.on === 'binding') return `b:${dep.device}`;
+  if (dep !== 'signer' && dep.on === 'listed') return `l:${dep.device}`;
   if (dep !== 'signer' && dep.on === 'removals') return `m:${dep.member}`;
   return dep === 'signer' ? 't' : dep.on === 'sender' ? `s:${dep.device}:${dep.vaultId}` : dep.on === 'root' ? `r:${dep.vaultId}:${dep.rootFp}` : dep.on === 'vault' ? `v:${dep.vaultId}` : 'c';
 }
@@ -142,7 +152,8 @@ export function readInboxProgress(value: unknown): InboxProgress {
   const gone = Array.isArray(raw['gone']) ? raw['gone'].filter((entry): entry is string => typeof entry === 'string' && HEX16.test(entry)).slice(-INBOX_GONE_KEPT) : [];
   const shelf = raw['v'] === 4 && Array.isArray(raw['shelf']) ? raw['shelf'].filter((entry): entry is [string, number, number] => Array.isArray(entry) && entry.length === 3
     && typeof entry[0] === 'string' && HEX64.test(entry[0]) && count(entry[1]) && count(entry[2])).slice(-INBOX_SHELF_KEPT) : [];
-  return { v: 4, relays, settled, tries, junk, gone, ...(raw['v'] === 4 && count(raw['need']) ? { need: raw['need'] } : {}), ...(shelf.length ? { shelf } : {}) };
+  return { v: 4, relays, settled, tries, junk, gone, ...(raw['v'] === 4 && count(raw['need']) ? { need: raw['need'] } : {}), ...(shelf.length ? { shelf } : {}),
+    ...(raw['v'] === 4 && Array.isArray(raw['earlier']) && raw['earlier'].length === 2 && raw['earlier'].every(count) ? { earlier: raw['earlier'] as [number, number] } : {}) };
 }
 
 /** Leaves a tombstone for each id in `gone` (bounded, the first buried dropped first). */
@@ -162,7 +173,20 @@ export type IdentityInboxResult =
   | { kind: 'finished'; opened: number; remaining: number; stopped: 'signer' | null }
   | { kind: 'refused'; reason: 'closed' | 'cancelled' | 'permission-required' | 'storage-error' | 'no-family' | 'stale-scope' };
 
+/** Tries at consecutive passes (some 30 seconds apart) while a restore waits: one missed answer must not hold it for the first back-off's five minutes. */
+export const INBOX_SOON_TRIES = 3;
+/** The router's hooks while a restore is finishing (spec 02 §2, 05 §6): nothing is sent or saved then, so a set-up hello (a member's new device) is kept, not settled unread, and judged
+ * again once the accepted record changes, as it does when the managing guardian's new device is listed. A root hello waits the same way with no hook. */
+export const RECEIVE_ONLY_HOOKS: IdentityWrapHooks = { setup: async () => ({ on: { on: 'record' } }) };
+/** What a pass that ended looked at, for a restore (spec 02 §2). `unread`: the relays that did not answer to the end (refused, dropped, or a fetch by id unanswered). `reading`: those with
+ * pages left for the next pass. `held`: a wrap was found that the signer has not answered for, now or on an earlier pass, or the pass stopped before the ones it had to open were. */
+/** `quiet`: how many wraps wait here that nothing missing asks for, and only a press opens (`InboxPress`). */
+export interface InboxLook { unread: string[]; reading: string[]; held: boolean; quiet: number; /** The messages were read: the pass got to its end, a relay answered it, none has pages left, and nothing that was due is left for the next pass. Not a press's pass, which reads no relay. */ read: boolean }
 export interface IdentityInboxPorts {
+  /** While a restore is finishing (spec 02 §2): a wrap the signer didn't answer for is asked about again on the next passes, `INBOX_SOON_TRIES` tries in all, before its back-off starts. */
+  soon?: boolean;
+  /** Told as a pass ends `finished`. */
+  looked?(look: InboxLook): void;
   /** The Core while this operation may act, else null. */
   current(): Fathom | null;
   clock: Clock;
@@ -178,7 +202,7 @@ export interface IdentityInboxPorts {
   device?: string;
   /** The session's signer: whether one is connected (with none, the signer lane refuses without asking anyone), when the person last paired it, and when they
    * last pressed to ask it ("Open My Signet", `session.retry`, 01 §2), in seconds, null when not in this session. Without it a signer is taken to be connected. */
-  signer?: { connected(): boolean; pairedAt(): number | null; pressedAt?(): number | null };
+  signer?: { connected(): boolean; pairedAt(): number | null; pressedAt?(): number | null; waitingFor?(): InboxPress | null };
   /** Wires of wraps the signer gave no answer for, kept by the session (`INBOX_KEPT_WIRES`), for a press's pass. */
   kept?: Map<string, string>;
   /** A pass a person's press started (01 §2): it opens only the freed wraps waiting on the signer whose wires are `kept`, before and instead of any relay read, so
@@ -200,12 +224,16 @@ const shortHash = (text: string): string => {
 };
 /** The state of what a parked wrap waits on (spec 05 §6), kept short in the saved progress: the wrap is tried again, once, only when this changes. Nothing a stranger
  * can do changes it: an unknown sender's key stays unbound, and a session open or a root installed for another vault leaves it as it was.
- *  - `s:` the sending device's binding (person, binding fact, cut), whether it is contested, and whether its person holds roots of the vault;
- *  - `r:` the vault's record entry (`root_fp`, `root_n`), its folded `vault.config`, and whether this device holds that root;
+ *  - `s:` the sending device's binding (person, binding fact, cut), whether it is contested, and whether its person holds roots of the vault; of a removed one also which of the vault's roots it made itself (04 §6), where there
+ *    are any; on a device that isn't bound yet also the vault's `root_fp`;
+ *  - `r:` the vault's record entry (`root_fp`, `root_n`), its folded `vault.config`, whether any accepted version of it names that root (one can be replaced before it comes, 04 §6), and whether this device holds it;
  *  - `v:` whether the record lists the vault, and whether this person holds its roots;
  *  - `c` the accepted record and the vault configs (a record envelope's predecessor; a refused record version; a wrap a relay withheld);
+ *  - `l:` whether the record lists the device (a root hello after the person's no to the device, 04 §6);
+ *  - `m:` which of the devices the record lists for the member have an identity removal here, whether this device follows a key a hello of that member named, and whose facts in
+ *    the member's `family` tier it can't open (spec 02 §2);
  *  - `t` (not computed here) time alone: a wrap the signer refused or did not answer is tried again 7 days after it was parked, never for a change of state. */
-async function dependencyState(core: Fathom, snapshot: Snapshot, key: string): Promise<string> {
+async function dependencyState(core: Fathom, snapshot: Snapshot, key: string, device: string | undefined): Promise<string> {
   const record = snapshot.ledger.record, parts = key.split(':');
   const entryOf = (vaultId: string | undefined) => record.vaults.find(vault => vault.vaultId === vaultId);
   let state: unknown;
@@ -214,17 +242,26 @@ async function dependencyState(core: Fathom, snapshot: Snapshot, key: string): P
   } else if (parts[0] === 'b') {
     const binding = snapshot.ledger.devices.get(parts[1]!);
     state = [binding?.bindingFactId, binding?.cut, snapshot.ledger.conflicts.has(parts[1]!)];
+  } else if (parts[0] === 'l') {
+    state = Object.keys(record.devices).some(person => listedDevice(record, person, parts[1]!));
   } else if (parts[0] === 's') {
     const entry = entryOf(parts[2]), binding = snapshot.ledger.devices.get(parts[1]!);
-    state = [binding ? [binding.person, binding.bindingFactId, binding.cut] : null, snapshot.ledger.conflicts.has(parts[1]!), binding && entry ? holdsRootOf(record, entry, binding.person) : null];
+    state = [binding ? [binding.person, binding.bindingFactId, binding.cut] : null, snapshot.ledger.conflicts.has(parts[1]!), removedHere(snapshot.ledger, parts[1]!), binding && entry ? holdsRootOf(record, entry, binding.person) : null,
+      // Not bound yet, so a restore may be finishing here: then the record's own root of a child's vault is taken whoever sent it (04 §4), and the lock can have come before the record.
+      ...(entry && device !== undefined && !snapshot.ledger.devices.has(device) ? [entry.rootFp] : [])];
+    const own = entry && removedHere(snapshot.ledger, parts[1]!) ? ownRoots(snapshot, entry, parts[1]!) : [];
+    if (own.length > 0) state = [state, own.sort()];
   } else if (parts[0] === 'r') {
     const entry = entryOf(parts[1]);
     const config = entry ? snapshot.model.items.get(itemKey(entry.pubkey, entry.vaultId, 'vault.config'))?.result.state?.factIds ?? null : null;
-    state = [entry ? [entry.rootFp, entry.rootN] : null, config, await core.holdsRoot(parts[1]!, parts[2]!)];
+    state = [entry ? [entry.rootFp, entry.rootN] : null, config, entry ? rootNotes(snapshot, entry).first.has(parts[2]!) : false, await core.holdsRoot(parts[1]!, parts[2]!)];
   } else if (parts[0] === 'm') {
     // Spec 02 §2: whether the member may self-bind turns on the identity removals of the devices the record lists for them, which arrive as facts (no new
-    // record version), so the record's basis below would not move when one does.
-    state = (record.devices[parts[1]!] ?? []).map(device => [device, snapshot.ledger.identityCuts(device, parts[1]!).length > 0]);
+    // record version), so the record's basis below would not move when one does. They come once this device follows the key the hello names, which it does in memory
+    // only: after a reopening it doesn't, so the hello is read once more. Whether, not which: two waiting hellos of one member must not wake each other in turn.
+    state = [(record.devices[parts[1]!] ?? []).map(device => [device, snapshot.ledger.identityCuts(device, parts[1]!).length > 0]), core.followedKeys().some(key => key.member === parts[1]),
+      // Facts in the member's `family` tier that this device can't open hold the fetching back (02 §2): once they open, the hello is read again.
+      [...snapshot.ledger.unopened(record.vaults.find(vault => vault.pubkey === parts[1])?.tiers.family ?? '')].sort()];
   } else if (parts[0] === 'v') {
     const entry = entryOf(parts[1]);
     state = [!!entry, entry ? holdsRootOf(record, entry, core.person) : null];
@@ -241,10 +278,13 @@ async function dependencyState(core: Fathom, snapshot: Snapshot, key: string): P
  *  - `roots`: the record names a root this person holds (04 §4), or the accepted `vault.config` names its successor before the record does (04 §6 step 4: a re-root's
  *    locks go out before anything names the root), that this device, holding roots, lacks: its device delivery has not come, so wraps are opened, those first seen
  *    by the time the root was first missing first (newest first seen first), then later ones (oldest first seen first), only until it holds them all;
- *  - `none`: nothing is missing: wraps are read and kept (quiet), and none is opened. Record versions reach this device as device copies and as the `family` fact.
+ *  - `earlier`: it lacks none of those, but something held here lies under an earlier root that isn't here, one that a version of the record or of the configuration names (04 §6): opened in the same order, and at
+ *    most `INBOX_EARLIER_PER_DAY` a day;
+ *  - `none`: nothing is missing: wraps are read and kept (quiet), and none is opened unless the person presses for them (`InboxPress`). Record versions reach this
+ *    device as device copies and as the `family` fact.
  * Without this device's key (no port) every wrap is opened, as before.
  */
-export type InboxGate = 'all' | 'unlisted' | 'roots' | 'none';
+export type InboxGate = 'all' | 'unlisted' | 'roots' | 'earlier' | 'none';
 export async function inboxGate(core: Fathom, snapshot: Snapshot, device: string | undefined): Promise<InboxGate> {
   const record = snapshot.ledger.record, person = core.person;
   if (device === undefined || record.managing === person || record.handoverTo === person) return 'all';
@@ -254,16 +294,29 @@ export async function inboxGate(core: Fathom, snapshot: Snapshot, device: string
     item.type==='child.policy' && record.children.some(c=>c.pubkey===item.vaultOwner) &&
     item.result.state && !item.result.state.tombstoned && item.result.state.fields.ai_enabled===true &&
     (item.result.state.fields.model_log_turn || item.result.state.fields.model_entry_wrap))) return 'all';
-  return await rootsMissing(core, snapshot, device) ? 'roots' : 'none';
+  return await rootsMissing(core, snapshot, device) ? 'roots' : await earlierRootMissing(core, snapshot, device) ? 'earlier' : 'none';
 }
 /** Whether the record names a root this person holds (a vault of their own, or a child's they guard), or the accepted `vault.config` names its successor
  * (`currentRootOf`, 06 §6), that this device lacks; a signer-only device holds none. */
-async function rootsMissing(core: Fathom, snapshot: Snapshot, device: string): Promise<boolean> {
+export async function rootsMissing(core: Fathom, snapshot: Snapshot, device: string): Promise<boolean> {
   const record = snapshot.ledger.record;
   if (signerOnlyDevices(snapshot.ledger).has(device)) return false;
   for (const entry of record.vaults) {
     if (!holdsRootOf(record, entry, core.person)) continue;
     for (const rootFp of new Set([entry.rootFp, currentRootOf(snapshot, entry)])) if (!(await core.holdsRoot(entry.vaultId, rootFp))) return true;
+  }
+  return false;
+}
+/** Whether something held here has no key and lies under an earlier root of a vault whose roots this person holds: one that a version of the record or an accepted one of the configuration names, and that isn't here. */
+export async function earlierRootMissing(core: Fathom, snapshot: Snapshot, device: string): Promise<boolean> {
+  const record = snapshot.ledger.record;
+  if (signerOnlyDevices(snapshot.ledger).has(device)) return false;
+  for (const entry of record.vaults) {
+    if (!holdsRootOf(record, entry, core.person)) continue;
+    const under = new Set(Object.values(entry.tiers).flatMap(tier => [...snapshot.ledger.unopenedEpochs(tier)].map(epoch => epoch.slice(epoch.indexOf('-') + 1))));
+    if (under.size === 0) continue;
+    const named = new Set([...snapshot.records.flatMap(version => version.vaults.filter(vault => vault.vaultId === entry.vaultId && vault.pubkey === entry.pubkey).map(vault => vault.rootFp)), ...versionsOf(snapshot, entry).flatMap(version => Object.keys(version.roots))]);
+    for (const rootFp of named) if (HEX64.test(rootFp) && under.has(rootFp.slice(0, 8)) && !(await core.holdsRoot(entry.vaultId, rootFp))) return true;
   }
   return false;
 }
@@ -273,7 +326,7 @@ async function rootsMissing(core: Fathom, snapshot: Snapshot, device: string): P
 function deliveryPossible(snapshot: Snapshot, person: string, device: string | undefined): boolean {
   const signerOnly = signerOnlyDevices(snapshot.ledger);
   for (const bound of snapshot.ledger.devices.values()) {
-    if (bound.person === person && bound.device !== device && bound.cut === null && !signerOnly.has(bound.device) && !snapshot.ledger.conflicts.has(bound.device)) return true;
+    if (bound.person === person && bound.device !== device && !removedHere(snapshot.ledger, bound.device) && !signerOnly.has(bound.device) && !snapshot.ledger.conflicts.has(bound.device)) return true;
   }
   return false;
 }
@@ -329,15 +382,22 @@ export function createIdentityInbox(ports: IdentityInboxPorts): RuntimeAction<Id
     // Spec 05 §6 "only when missing": a missing root opens wraps only once it has stayed missing for the grace (a device delivery may be on its way).
     const gate = await inboxGate(core, snapshot, ports.device);
     if (!live()) return { kind: 'refused', reason: 'cancelled' };
-    let need = gate === 'roots' ? Math.min(progress.need ?? now, now) : undefined;
+    /** A root is looked for: one that is current, or an earlier one. */
+    const rooted = gate === 'roots' || gate === 'earlier', stillMissing = gate === 'earlier' ? earlierRootMissing : rootsMissing;
+    /** The day in which messages opened for an earlier root are counted, and how many it still has. */
+    const day: [number, number] = progress.earlier && progress.earlier[0] <= now && now - progress.earlier[0] < 86_400 ? [...progress.earlier] : [now, 0];
+    let need = rooted ? Math.min(progress.need ?? now, now) : undefined;
     // Saved as soon as it is first set, so a pass cancelled before it saves does not start the grace again.
     if (need !== undefined && progress.need === undefined && ports.progress) {
       try { await ports.progress.write({ ...progress, need }); } catch (error) { report(error); }
       if (!live()) return { kind: 'refused', reason: 'cancelled' };
     }
     const needAt = need;
-    const opening = gate === 'all' || gate === 'unlisted' || gate === 'roots' && (now - need! >= INBOX_ROOT_GRACE_SEC || !deliveryPossible(snapshot, person, ports.device));
-    const quietRegime = gate === 'roots' || gate === 'none';
+    const needed = gate === 'all' || gate === 'unlisted' || rooted && (gate === 'roots' || day[1] < INBOX_EARLIER_PER_DAY) && (now - need! >= INBOX_ROOT_GRACE_SEC || !deliveryPossible(snapshot, person, ports.device));
+    // Nothing missing asks for them, but the person did (05 §5: another guardian's restored device can reach this one only through the identity).
+    const asked = needed ? null : ports.signer?.waitingFor?.() ?? null, press = asked && asked.left > 0 ? asked : null;
+    const opening = needed || press !== null, perPass = press ? Math.min(INBOX_OPEN_PER_PASS, press.left) : needed && gate === 'earlier' ? INBOX_EARLIER_PER_DAY - day[1] : INBOX_OPEN_PER_PASS;
+    const quietRegime = rooted || gate === 'none';
     /** Wraps this device staged itself (its outbox queue rows): it made what they carry, so it never asks the signer to open one (the managing guardian's own
      * record copies to its identity). */
     const own = new Set(outbox.rows.filter(row => row.row.type === 'event').map(row => row.row.ref));
@@ -362,7 +422,7 @@ export function createIdentityInbox(ports: IdentityInboxPorts): RuntimeAction<Id
       const dep = n === 0 && !parked && quietRegime && saved === 'c' ? 'q' : saved;
       // A parked wrap whose dependency changed is tried again, once: it parks again (under the new state) if that try fails too.
       let state = states.get(dep);
-      if (parked && dep !== 't' && !state) { state = dependencyState(core, snapshot, dep); states.set(dep, state); }
+      if (parked && dep !== 't' && !state) { state = dependencyState(core, snapshot, dep, ports.device); states.set(dep, state); }
       // Time alone releases a signer park (`parked` holds the second it was parked; one that does not read as a number is released), and so does the person
       // pairing the signer again, or pressing to ask it, after it was parked: one more try each.
       const unparked = !parked ? false : dep === 't' ? !(now - Number(parked) < INBOX_SIGNER_PARK_SEC) || freed(Number(parked)) : parked !== await state!;
@@ -370,33 +430,37 @@ export function createIdentityInbox(ports: IdentityInboxPorts): RuntimeAction<Id
       // press is the person asking, 03 §3, and the inbox is the waiting work a press is for, 01 §2). The release is kept until that try is counted, so it outlasts a
       // pass that Fathom's hiding behind My Signet's screen retires. It shares the per-pass cap with the wraps given one more try for a change.
       if (!parked && dep === 't' && n > 0 && next > now && pressed !== null && next - INBOX_BACKOFF_SEC[Math.min(n, INBOX_BACKOFF_SEC.length) - 1]! < pressed) released.add(id);
+      if (ports.soon && !parked && dep === 't' && n > 0 && n < INBOX_SOON_TRIES && next > now) released.add(id);
       // A wrap backing off because it waits on something this device lacks (a predecessor record version, a sender's binding not yet readable, a root not yet
       // named, 05 §6) is tried at the next pass once that changes, not only after its back-off: a guardian's device that has just been given the bindings opens
       // the root lock it could not judge a minute ago. What a stranger can do never changes these states (`dependencyState`).
       const watch = !parked && watched !== undefined && next > now ? watched : '';
-      if (watch) { let current = states.get(dep); if (!current) { current = dependencyState(core, snapshot, dep); states.set(dep, current); } if (await current !== watch) released.add(id); }
-      tries.set(id, unparked || released.has(id) ? { at, n, next: 0, dep, parked: '', first, watch: '' } : { at, n, next, dep, parked, first, watch });
+      if (watch) { let current = states.get(dep); if (!current) { current = dependencyState(core, snapshot, dep, ports.device); states.set(dep, current); } if (await current !== watch) released.add(id); }
+      // One laid aside after a no has the usual tries once its device is listed, less the one that laid it aside.
+      tries.set(id, unparked || released.has(id) ? { at, n: unparked && dep.startsWith('l:') ? 1 : n, next: 0, dep, parked: '', first, watch: '' } : { at, n, next, dep, parked, first, watch });
     }
     /** Never-opened tries evicted past the tries kept (`INBOX_SHELF_KEPT`): quiet, off the network, until a pass may open them. */
     const shelf = new Map<string, { at: number; first: number }>();
     for (const [id, at, first] of progress.shelf ?? []) if (!known(id) && !tries.has(id)) shelf.set(id, { at, first });
-    const due = (id: string): boolean => { const state = tries.get(id); return !known(id) && (!state || !state.parked && state.next <= now); };
+    const due = (id: string): boolean => { const state = tries.get(id); return !known(id) && (!press || firstSeen(id) <= press.at) && (!state || !state.parked && state.next <= now); };
     const firstSeen = (id: string): number => tries.get(id)?.first ?? shelf.get(id)?.first ?? now;
     // A missing root (`roots`), by first-seen time (a time a sender cannot set): first the wraps first seen by the time the root was first missing (`need`),
     // newest first, so the lock that carries it (sent before anything names its root, 04 §6 step 4) is opened before older ones; then those first seen later,
     // oldest first, so a flood arriving after cannot hold the earlier ones back (the set ahead of any wrap is finite). Otherwise oldest first (05 §6).
     const later = (id: string): number => firstSeen(id) > needAt! ? 1 : 0;
-    const byGate = (a: string, x: number, b: string, y: number): number => gate === 'roots'
+    const byGate = (a: string, x: number, b: string, y: number): number => press ? firstSeen(b) - firstSeen(a) || y - x || (a < b ? -1 : a > b ? 1 : 0) : rooted
       ? later(a) - later(b) || (later(a) ? firstSeen(a) - firstSeen(b) : firstSeen(b) - firstSeen(a)) || x - y || (a < b ? -1 : a > b ? 1 : 0)
       : x - y || (a < b ? -1 : a > b ? 1 : 0);
     /** The tries kept (quiet or not) and shelved wraps this pass may open (as many as a pass opens, in its order): fetched by id if no relay served them (a paged
      * relay's window may have moved on past them). Other quiet and shelved wraps stay quiet, on the comparison's local side. */
     const lateTry = (id: string): number => (tries.get(id)?.n ?? 0) >= INBOX_MAX_TRIES ? 1 : 0;
-    const woken = new Set(!opening ? [] : [...[...tries].filter(([id]) => due(id)).map(([id, state]): [string, number] => [id, state.at]), ...[...shelf].map(([id, value]): [string, number] => [id, value.at])]
-      .sort(([a, x], [b, y]) => lateTry(a) - lateTry(b) || byGate(a, x, b, y)).slice(0, INBOX_OPEN_PER_PASS).map(([id]) => id));
+    const woken = new Set(!opening ? [] : [...[...tries].filter(([id]) => due(id)).map(([id, state]): [string, number] => [id, state.at]), ...[...shelf].filter(([, value]) => !press || value.first <= press.at).map(([id, value]): [string, number] => [id, value.at])]
+      .sort(([a, x], [b, y]) => lateTry(a) - lateTry(b) || byGate(a, x, b, y)).slice(0, perPass).map(([id]) => id));
     /** A press's pass (`quick`): the freed wraps waiting on the signer that this session still holds, opened with no relay read; with none, nothing to do. */
     const early = !ports.quick || !opening ? [] : [...tries].filter(([id, state]) => state.dep === 't' && due(id) && ports.kept?.has(id)).map(([id]) => id);
-    if (ports.quick && !early.length) return { kind: 'finished', opened: 0, remaining: 0, stopped: null };
+    // What waits for the press itself is fetched by id first, before any sweep of a relay, so the ask comes inside the tap's 30 seconds.
+    const direct = ports.quick === true && press !== null && woken.size > 0;
+    if (ports.quick && !early.length && !direct) return { kind: 'finished', opened: 0, remaining: 0, stopped: null };
     const relays: Record<string, InboxRelayProgress> = {};
     for (const target of configuration.relays) relays[target.id] = { ...(progress.relays[target.id] ?? { since: 0 }) };
 
@@ -470,41 +534,45 @@ export function createIdentityInbox(ports: IdentityInboxPorts): RuntimeAction<Id
       /** Ids a relay answered a fetch by id without (at EOSE, or a full page): only these count as a failed try. A relay that did not answer (offline, a timeout, an
        * AUTH demand) proves nothing, and the wrap is asked for again next pass. */
       const unserved = new Set<string>();
-      async function fetchIds(endpoint: string, ids: readonly string[]): Promise<void> {
+      async function fetchIds(endpoint: string, ids: readonly string[]): Promise<boolean> {
         const seen = new Set<string>();
+        let answered = true;
         for (let i = 0; i < ids.length && live(); i += IDENTITY_WRAP_MAX_IDS) {
           const chunk = ids.slice(i, i + IDENTITY_WRAP_MAX_IDS);
           const page = await query(endpoint, { kinds: [1059], '#p': [person], ids: chunk, limit: chunk.length }, seen);
-          if (page) for (const id of chunk) if (!found.has(id)) unserved.add(id);
+          if (page) { for (const id of chunk) if (!found.has(id)) unserved.add(id); } else answered = false;
         }
+        return answered && live() !== null;
       }
 
       /** Paged read (05 §6, relays without NIP-77): from the top (or the saved resume point) back to the window's lower bound, until a page brings nothing this sweep
        * has not seen (a relay may cap a page below the limit, or ignore `until`). Junk the page handed on counts. Out of pages, it saves where it stopped. */
-      async function paged(endpoint: string, state: InboxRelayProgress): Promise<void> {
+      async function paged(endpoint: string, state: InboxRelayProgress): Promise<'ended' | 'more' | 'stopped'> {
         const since = Math.max(0, state.since - WRAP_OVERLAP_SEC), seen = new Set<string>();
         let until = state.until, top = state.until === undefined ? undefined : state.top;
         for (let n = 0; n < INBOX_PAGES; n++) {
-          if (!live()) return;
+          if (!live()) return 'stopped';
           const filter: IdentityWrapFilter = { kinds: [1059], '#p': [person], limit: INBOX_PAGE, since, ...(until === undefined ? {} : { until }) };
           const page = await query(endpoint, filter, seen);
-          if (!page) return;
+          if (!page) return 'stopped';
           if (page.newest !== null) top = top === undefined ? page.newest : Math.max(top, page.newest);
           if (page.fresh === 0 || page.oldest === null || page.oldest <= since) {
             // The sweep reached the end: the next starts from the top again, from a lower bound set as progress is saved (`save`).
             delete state.until; delete state.top;
             swept.set(endpoint, { base: state.since, top });
-            return;
+            return 'ended';
           }
           until = page.oldest;
         }
         state.until = until; if (top !== undefined) state.top = top;
+        return 'more';
       }
 
       /** Windowless comparison (05 §6) against what this device needs no copy of now: the wraps waiting out a back-off or parked, the settled wraps, then the junk
        * set aside, as far as the client's ceiling allows. Anything left out that the relay holds comes back as needed and is dropped here as known (`due`).
        * `partial`: the client hit one of its own bounds (a relay holding more than 16,384 wraps this device lacks, a junk flood say): what it found is fetched all
        * the same, and the relay is paged too this pass but compared again next pass, so what a relay serves never switches the comparison off. */
+      const unread = new Set<string>(), reading = new Set<string>();
       async function compare(endpoint: string): Promise<'agreed' | 'partial' | 'unsupported' | 'skipped'> {
         if (typeof reader.identityNegentropy !== 'function') return 'unsupported';
         const local: InventoryPoint[] = [];
@@ -543,7 +611,7 @@ export function createIdentityInbox(ports: IdentityInboxPorts): RuntimeAction<Id
         // A shelved wrap (left off the local side when the client's ceiling is reached) is not fetched while it stays quiet.
         const fetch = [...need].filter(id => due(id) && !found.has(id) && (!shelf.has(id) || woken.has(id)));
         for (const id of fetch) wanted.add(id);
-        await fetchIds(endpoint, fetch);
+        if (!(await fetchIds(endpoint, fetch))) unread.add(endpoint);
         return bound ? 'partial' : 'agreed';
       }
 
@@ -554,21 +622,22 @@ export function createIdentityInbox(ports: IdentityInboxPorts): RuntimeAction<Id
           const comparing = typeof reader.identityNegentropy === 'function' && (state.paged === undefined || now - state.paged >= INBOX_NEG_RETRY_SEC);
           const compared = comparing ? await compare(target.id) : 'unsupported';
           if (compared === 'agreed') { delete state.paged; continue; }
-          if (compared === 'skipped') continue;
+          if (compared === 'skipped') { unread.add(target.id); continue; }
           if (compared === 'partial') delete state.paged;
           else if (comparing) state.paged = now;
-          await paged(target.id, state);
-        } catch (error) { report(error); }
+          const read = await paged(target.id, state);
+          if (read !== 'ended') (read === 'more' ? reading : unread).add(target.id);
+        } catch (error) { unread.add(target.id); report(error); }
       }
       if (!live()) return { kind: 'refused', reason: 'cancelled' };
       /** One more try against a wrap, waiting on `on` (else on what it waited on before, else the accepted record): backed off, or parked after 8 under the state of
-       * what it waits on now. */
-      const fail = async (id: string, at: number, on?: WrapDependency | 'signer', seen?: number): Promise<void> => {
-        const before = tries.get(id), n = (before?.n ?? 0) + 1, key = on ? depKey(on) : before?.dep && before.dep !== 'q' ? before.dep : 'c', dep = DEP.test(key) ? key : 'c', first = before?.first ?? seen ?? now;
+       * what it waits on now; one laid `aside` is parked at once. */
+      const fail = async (id: string, at: number, on?: WrapDependency | 'signer', seen?: number, aside = false): Promise<void> => {
+        const before = tries.get(id), n = Math.max((before?.n ?? 0) + 1, aside ? INBOX_MAX_TRIES : 0), key = on ? depKey(on) : before?.dep && before.dep !== 'q' ? before.dep : 'c', dep = DEP.test(key) ? key : 'c', first = before?.first ?? seen ?? now;
         const current = live(), view = current?.snapshot();
-        const parked = n < INBOX_MAX_TRIES ? '' : dep === 't' ? String(now) : current && view ? await dependencyState(current, view, dep) : 'unknown';
+        const parked = n < INBOX_MAX_TRIES ? '' : dep === 't' ? String(now) : current && view ? await dependencyState(current, view, dep, ports.device) : 'unknown';
         // Backing off: the state it waits on now, so a change releases it (a signer refusal waits out its time).
-        const watch = parked || dep === 't' || dep === 'q' || !current || !view ? '' : await dependencyState(current, view, dep);
+        const watch = parked || dep === 't' || dep === 'q' || !current || !view ? '' : await dependencyState(current, view, dep, ports.device);
         released.delete(id);
         tries.set(id, { at, n, next: parked ? 0 : now + INBOX_BACKOFF_SEC[Math.min(n, INBOX_BACKOFF_SEC.length) - 1]!, dep, parked, first, watch });
         shelf.delete(id);
@@ -582,7 +651,7 @@ export function createIdentityInbox(ports: IdentityInboxPorts): RuntimeAction<Id
         shelf.delete(id);
       }
       // Woken wraps a relay did not serve this pass (a paged relay reads a window that has moved on past them; a shelved one is never on it) are fetched by id.
-      for (const target of woken.size && !ports.quick ? configuration.relays : []) {
+      for (const target of woken.size && (!ports.quick || direct) ? configuration.relays : []) {
         const ids = [...woken].filter(id => !found.has(id) && !known(id));
         if (!ids.length || !live()) break;
         try { await fetchIds(target.id, ids); } catch (error) { report(error); }
@@ -601,11 +670,11 @@ export function createIdentityInbox(ports: IdentityInboxPorts): RuntimeAction<Id
       const order = (a: string, x: Found, b: string, y: Found): number => late(a) - late(b) || byGate(a, x.at, b, y.at);
       // Nothing is opened while nothing is missing.
       const candidates = opening ? [...found].filter(([id]) => due(id)).sort(([a, x], [b, y]) => order(a, x, b, y)) : [];
-      const chosen = new Set(gate === 'roots' ? [] : candidates.filter(([id]) => !tries.get(id)?.n)
+      const chosen = new Set(rooted || press ? [] : candidates.filter(([id]) => !tries.get(id)?.n)
         .sort(([a, x], [b, y]) => tries.get(b)!.first - tries.get(a)!.first || y.at - x.at || (a < b ? -1 : a > b ? 1 : 0)).slice(0, INBOX_NEWEST_PER_PASS).map(([id]) => id));
       let unparked = 0;
       for (const [id] of candidates) {
-        if (chosen.size >= INBOX_OPEN_PER_PASS) break;
+        if (chosen.size >= perPass) break;
         if (chosen.has(id)) continue;
         if (late(id) || released.has(id)) { if (unparked >= INBOX_UNPARKED_PER_PASS) continue; unparked++; }
         chosen.add(id);
@@ -634,10 +703,10 @@ export function createIdentityInbox(ports: IdentityInboxPorts): RuntimeAction<Id
         await ports.progress.write({ v: 4, relays, settled: [...done].map(([id, at]): [number, string] => [at, id]),
           tries: [...tries].map(([id, state]): InboxTry => state.watch ? [id, state.at, state.n, state.next, state.dep, state.parked, state.first, state.watch]
             : [id, state.at, state.n, state.next, state.dep, state.parked, state.first]),
-          junk: [...junk].map(([id, at]): [number, string] => [at, id]), gone: [...gone], ...(need === undefined ? {} : { need }),
+          junk: [...junk].map(([id, at]): [number, string] => [at, id]), gone: [...gone], ...(need === undefined ? {} : { need }), ...(day[1] > 0 ? { earlier: day } : {}),
           ...(shelf.size ? { shelf: [...shelf].map(([id, value]): [string, number, number] => [id, value.at, value.first]) } : {}) });
       };
-      const total = Math.min(waiting.length, INBOX_OPEN_PER_PASS);
+      const total = Math.min(waiting.length, perPass);
       if (total) panel({ opened, total });
       /** Root hellos opened this pass that wait for their root's lock (`root-not-held`), with their tokens: tried once more at the end of the pass if a root was
        * installed meanwhile (wraps are back-dated at random, so a hello is often opened before the lock it waits for). */
@@ -645,13 +714,13 @@ export function createIdentityInbox(ports: IdentityInboxPorts): RuntimeAction<Id
       const access = live()?.keyAccessRevision;
       let halted = false;
       for (const [id, value] of waiting) {
-        if (opened >= INBOX_OPEN_PER_PASS) break;
+        if (opened >= perPass) break;
         core = live();
         if (!core) { halted = true; break; }
         // A missing root: stop asking the signer once this device holds every root the record names for this person (its delivery came, or a lock opened here).
-        if (gate === 'roots') {
+        if (rooted && !press) {
           const view = core.snapshot();
-          if (!view || !(await rootsMissing(core, view, ports.device!))) { need = undefined; break; }
+          if (!view || !(await stillMissing(core, view, ports.device!))) { need = undefined; break; }
           if (!live()) { halted = true; break; }
         }
         // Bigger than any identity wrap Fathom sends: junk, set aside without asking the signer.
@@ -661,6 +730,7 @@ export function createIdentityInbox(ports: IdentityInboxPorts): RuntimeAction<Id
         if (!connected()) { stopped = 'signer'; halted = true; break; }
         const result = await bounded(core.openIdentityWrap(value.wire));
         if (result?.kind === 'busy') { halted = true; break; }
+        if (press) press.left--; else if (gate === 'earlier') day[1]++;
         let end = false;
         if (result === null || result.kind === 'signer-unavailable') {
           // The signer refused or did not answer: counted against this wrap, and the pass ends (a pass that is stopping, or whose signer went away, counts nothing).
@@ -674,14 +744,15 @@ export function createIdentityInbox(ports: IdentityInboxPorts): RuntimeAction<Id
           if (routed === 'done') settle(id, value.at);
           else if (routed === 'stop') { if (!connected()) { stopped = 'signer'; halted = true; break; } await fail(id, value.at, 'signer'); keep(id, value.wire); stopped = 'signer'; end = true; }
           else {
-            await fail(id, value.at, routed.on);
+            await fail(id, value.at, routed.on, undefined, routed.aside);
             if (routed.awaitingRoot) awaitingRoot.push({ id, at: value.at, token: result.token });
           }
         }
         opened++;
         panel({ opened, total });
         try { await save(); } catch (error) { report(error); }
-        if (end) break;
+        // A no in My Signet, or no answer, ends the press: the rest wait for the next one.
+        if (end) { if (press) press.left = 0; break; }
       }
       // Once the others are opened: a root installed this pass (key access moved; by a lock opened here or a device delivery on the live lane) gives each hello
       // that waited for it one more judgement, from its token (the signer is not asked to open it again); already counted, it is not counted again.
@@ -698,12 +769,15 @@ export function createIdentityInbox(ports: IdentityInboxPorts): RuntimeAction<Id
       }
       // A missing root held by the end of the pass (the last wrap opened carried it): no longer missing.
       core = live();
-      if (gate === 'roots' && need !== undefined && !halted && core) {
+      if (rooted && need !== undefined && !halted && core) {
         const view = core.snapshot();
-        if (view && !(await rootsMissing(core, view, ports.device!))) need = undefined;
+        if (view && !(await stillMissing(core, view, ports.device!))) need = undefined;
       }
       // Saved once more when nothing was opened, or when a missing root came to be held during the pass.
-      if (!opened || gate === 'roots' && need === undefined) { try { await save(); } catch (error) { report(error); } }
+      if (!opened || rooted && need === undefined) { try { await save(); } catch (error) { report(error); } }
+      ports.looked?.({ unread: [...unread], reading: [...reading], held: halted || [...tries].some(([id, state]) => state.dep === 't' && state.n > 0 && !known(id)),
+        quiet: needed ? 0 : [...tries].filter(([id, state]) => state.n === 0 && !known(id)).length + shelf.size,
+        read: !halted && !ports.quick && reading.size === 0 && total === candidates.length && configuration.relays.some(target => !unread.has(target.id)) });
       return { kind: 'finished', opened, remaining: opening ? [...found].filter(([id]) => !known(id) && !tries.get(id)?.parked).length : 0, stopped };
     } finally {
       panel(null);
@@ -713,7 +787,7 @@ export function createIdentityInbox(ports: IdentityInboxPorts): RuntimeAction<Id
   }
   /** One opened wrap through the 1059 router: settled, kept for a later try (counted, with what it waits on; `awaitingRoot`: a root hello waiting for its root's
    * lock), the Core busy (or the pass stopping), or the signer did not sign or answer. */
-  async function route(core: Fathom, token: IdentityWrapToken): Promise<'done' | { on: WrapDependency; awaitingRoot: boolean } | 'busy' | 'stop'> {
+  async function route(core: Fathom, token: IdentityWrapToken): Promise<'done' | { on: WrapDependency; awaitingRoot: boolean; aside: boolean } | 'busy' | 'stop'> {
     const controller = new AbortController(), abort = (): void => controller.abort();
     stopping.signal.addEventListener('abort', abort, { once: true });
     try {
@@ -722,7 +796,7 @@ export function createIdentityInbox(ports: IdentityInboxPorts): RuntimeAction<Id
       if (routed.kind === 'stop') return live() ? 'stop' : 'busy';
       if (routed.kind === 'done') return 'done';
       if (routed.as === 'busy' || !live()) return 'busy';
-      return { on: routed.on, awaitingRoot: routed.as === 'root-hello' && routed.waiting === 'root-not-held' };
+      return { on: routed.on, awaitingRoot: routed.as === 'root-hello' && routed.waiting === 'root-not-held', aside: routed.aside === true };
     } finally { stopping.signal.removeEventListener('abort', abort); }
   }
   /** `work`, or null once the signer wait has passed or the pass is stopping (`controller`, when given, is aborted then, so the work stops waiting too). */

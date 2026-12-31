@@ -21,7 +21,8 @@ function keptExport(win: Window & typeof globalThis, name: string): DeviceExport
         return saveAndroidSource(androidFiles(), downloadName(name, EXPORT_EXTENSION), EXPORT_MIME, blobSource(whole()));
       }
       const saved = await saveExport(browserFilesDom(win), whole(), name);
-      return saved === null ? null : { name: saved };
+      // The page only starts the download: it is never told what became of the file.
+      return saved === null ? null : { name: saved, unconfirmed: true };
     },
     abort: () => Promise.resolve(),
   };

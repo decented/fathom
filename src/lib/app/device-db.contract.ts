@@ -72,6 +72,29 @@ export function deviceDbContract(name: string, make: () => Promise<DeviceDb>): v
       expect(results.filter(result => result.status === 'rejected')).toHaveLength(1); expect(await db.profiles()).toHaveLength(1); await db.close();
     });
 
+    it('adds a profile in the place of others in one write: they leave the list with what is held for them and their settings, and nothing else does', async () => {
+      const db = await make(), one = (n: string, k: number) => ({ ...base(n), person: pk(k), device: String(k).repeat(64) });
+      for (const [n, k] of [['old', 1], ['other', 2]] as const) { await db.addProfile(one(n, k)); await db.advance(n, { hold: [4, 5] }); await db.putSetting(heldJudgedKey(n), '1'); }
+      const other = await db.profile('other'), added = await db.addProfile({ ...one('new', 1), device: '3'.repeat(64), replaced: [{ id: 'old', device: '1'.repeat(64) }] });
+      expect(added.replaced).toEqual([{ id: 'old', device: '1'.repeat(64) }]);
+      expect((await db.profiles()).map((p) => p.id).sort()).toEqual(['new', 'other']);
+      expect(await db.profile('other')).toEqual(other);
+      expect([await db.held('old'), await db.held('other')]).toEqual([[], [4, 5]]);
+      expect([await db.setting(heldJudgedKey('old')), await db.setting(heldJudgedKey('other'))]).toEqual([null, '1']);
+      expect((await db.updateProfile('new', { replaced: [] }))!.replaced).toEqual([]); await db.close();
+    });
+
+    it('leaves the list as it was when the profile that would take a place can\'t be added, and never drops one whose id or device is another\'s, or a set-up in progress', async () => {
+      const db = await make(), one = (n: string, k: number) => ({ ...base(n), person: pk(k), device: String(k).repeat(64) }), gone = { id: 'old', device: '1'.repeat(64) };
+      await db.addProfile(one('old', 1)); await db.addProfile(one('other', 2)); await db.reserveDeviceSetupProfile({ ...one('target', 4), role: 'adult' }, '11'.repeat(16));
+      const before = await db.profiles();
+      await expect(db.addProfile({ ...one('other', 1), replaced: [gone] })).rejects.toBeInstanceOf(DuplicateProfile);
+      await expect(db.addProfile({ ...one('new', 5), replaced: [gone, { id: 'target', device: '4'.repeat(64) }] })).rejects.toBeInstanceOf(DeviceSetupProfileConflict);
+      expect(await db.profiles()).toEqual(before);
+      await db.addProfile({ ...one('new', 5), replaced: [{ id: 'old', device: '2'.repeat(64) }, { id: 'nobody', device: '1'.repeat(64) }] });
+      expect((await db.profiles()).map((p) => p.id).sort()).toEqual(['new', 'old', 'other', 'target']); await db.close();
+    });
+
     it('serializes two target reservations with exactly one visible row', async () => {
       const db = await make();
       const results = await Promise.allSettled([db.reserveDeviceSetupProfile({ ...base('target-a'), role: 'adult' }, '11'.repeat(16)),

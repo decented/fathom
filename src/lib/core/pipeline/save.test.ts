@@ -58,7 +58,7 @@ async function harness(opts: { device?: DeviceName; key?: DeviceKey; bare?: bool
   const caches = { verify: new Set<string>(), open: new Map<string, OpenResult>() };
   const build = async (extra?: readonly VerifiedEvent[]): Promise<Snapshot | null> => {
     const stored = (await store.events()).map((r) => trustStored(parseWire(r.wire))!);
-    return rebuild({
+    return rebuild({ removals: [],
       events: extra ? [...stored, ...extra] : stored,
       seedRecords: s.fx.recordEvents,
       anchor: s.fx.people.mum.pubkey,
@@ -302,6 +302,12 @@ describe('save pipeline (spec 03 §2, 05 §3-5; M1c decision 3)', () => {
     expect(trustStored(parseWire(stored.wire))!.id).toBe(r.event.id);
   });
 
+  it('dates no more than 16 facts of one save in one second, the last ones with its own time', async () => {
+    const h = await harness(), made = await saveMany(Array.from({ length: 40 }, (_, n) => ({ ...entry(h), content: { ...entry(h).content, item: (n + 1).toString(16).padStart(32, '0') } })), h.session);
+    if (!made.ok) throw Error(JSON.stringify(made));
+    expect(made.events.map((e) => NOW - e.created_at)).toEqual([...Array<number>(8).fill(2), ...Array<number>(16).fill(1), ...Array<number>(16).fill(0)]);
+    expect(made.events.map((e) => readFactTags(e)!.counter)).toEqual(made.events.map((_, n) => readFactTags(made.events[0]!)!.counter + n));
+  });
   it('clamps created_at to the latest relay time plus 5 minutes when a clock runs years ahead, and still saves', async () => {
     const h = await harness({ clock: fixedClock(NOW + 3 * 365 * 86_400) });
     await h.store.commit({ meta: { [META.latestRelaySec]: String(NOW) } });
@@ -368,7 +374,7 @@ describe('save pipeline (spec 03 §2, 05 §3-5; M1c decision 3)', () => {
     h.session.snap = snap;
 
     h.session.noKey = true;
-    expect(await save(entry(h), h.session)).toEqual({ ok: false, reason: 'no-key' });
+    expect(await save(entry(h), h.session)).toEqual({ ok: false, reason: 'no-key', waits: { name: 'Mum', own: true, newPhone: null } });
     h.session.noKey = false;
 
     await h.store.commit({ meta: { [META.highWater]: '9'.repeat(78) } });
@@ -650,6 +656,67 @@ describe('save pipeline (spec 03 §2, 05 §3-5; M1c decision 3)', () => {
       return { ...snap, ledger: { ...snap.ledger, facts, status } };
     };
     expect((await save(entry(h, 'x', { content: { type: 'entry', item: '0e'.repeat(16), op: 'create', set: { date: '2026-01-01', mode: 'write', text: 'x' } } }), h.session)).ok).toBe(true);
+  });
+
+  describe('a deletion after a move this device made (spec 05 §3, §7)', () => {
+    const OTHER = '0b'.repeat(16), PURGE = '0c'.repeat(16);
+    const at = (h: Harness, item: string, tierName: TierName, content: Partial<SaveRequest['content']>): SaveRequest => ({ vaultOwner: h.s.fx.people.mum.pubkey, tierName, content: { type: 'entry', item, op: 'create', ...content } as SaveRequest['content'] });
+    const set = { date: '2026-01-01', mode: 'write', text: 'hello' };
+    /** Two entries, both moved from the private tier to the family's by this device: each old create is dropped by a purge of its own. */
+    async function moved() {
+      const h = await harness();
+      const run = async (reqs: SaveRequest[]): Promise<VerifiedEvent[]> => { const r = await saveMany(reqs, h.session); if (!r.ok) throw Error(JSON.stringify(r)); await h.session.refresh(); return r.events; };
+      const [first, second] = await run([at(h, ITEM, 'private', { set }), at(h, OTHER, 'private', { set })]);
+      const moves = await run([at(h, ITEM, 'family', { set }), at(h, PURGE, 'family', { type: 'purge', set: { item: ITEM, ids: [first!.id] } }), at(h, OTHER, 'family', { set }), at(h, '0d'.repeat(16), 'family', { type: 'purge', set: { item: OTHER, ids: [second!.id] } })]);
+      const purge = moves[1]!.id, otherPurge = moves[3]!.id;
+      for (const id of [purge, otherPurge]) expect(h.session.snap!.model.status.get(id)?.kind).toBe('accepted');
+      return { h, first: first!.id, purge, otherPurge };
+    }
+    const tombstone = (h: Harness, item: string) => at(h, item, 'family', { op: 'tombstone' });
+    /** The candidate as it is, with one purge refused for `reason`, and with `back` no longer dropped. */
+    const doctor = (h: Harness, purge: string, reason: string, back?: string): void => {
+      const real = h.session.candidate;
+      h.session.candidate = async (extra) => {
+        const snap = (await real(extra))!, status = new Map(snap.model.status), deleted = new Set(snap.model.deleted);
+        status.set(purge, { kind: 'refused', reason }); if (back) deleted.delete(back);
+        return { ...snap, model: { ...snap.model, status, deleted } };
+      };
+    };
+
+    it('is saved, though it leaves that move\'s purge refused, and leaves the other item\'s purge accepted', async () => {
+      const { h, first, purge, otherPurge } = await moved();
+      expect(await save(tombstone(h, ITEM), h.session)).toMatchObject({ ok: true });
+      await h.session.refresh();
+      expect(h.session.snap!.model.status.get(purge)).toEqual({ kind: 'refused', reason: 'purge-target-tombstoned' });
+      expect(h.session.snap!.model.status.get(otherPurge)?.kind).toBe('accepted');
+      expect(h.session.snap!.model.deleted.has(first)).toBe(true);
+    });
+
+    it.each([
+      ['a save that deletes nothing', (h: Harness) => at(h, '0e'.repeat(16), 'private', { set })],
+      ['a deletion of another item', (h: Harness) => tombstone(h, OTHER)],
+    ])('%s that would leave the purge refused as for a deleted item is still refused, and writes nothing', async (_name, req) => {
+      const { h, purge } = await moved(), before = await dump(h.store);
+      doctor(h, purge, 'purge-target-tombstoned');
+      expect(await save(req(h), h.session)).toEqual({ ok: false, reason: 'refused', detail: `would-unaccept-own:${purge}` });
+      expect(await dump(h.store)).toEqual(before);
+    });
+
+    it('the deletion itself is still refused if a fact the move dropped would come back, or the purge is refused for any other reason', async () => {
+      for (const [reason, back] of [['purge-target-tombstoned', true], ['purge-not-allowed', false], ['purge-no-target', false]] as const) {
+        const { h, first, purge } = await moved(), before = await dump(h.store);
+        doctor(h, purge, reason, back ? first : undefined);
+        expect(await save(tombstone(h, ITEM), h.session), reason).toEqual({ ok: false, reason: 'refused', detail: `would-unaccept-own:${purge}` });
+        expect(await dump(h.store)).toEqual(before);
+      }
+    });
+
+    it('someone who may not delete the item is refused as before, whatever moved it', async () => {
+      const { h } = await moved(), dad = h.s.fx.people.dad.pubkey, before = await dump(h.store);
+      const r = await save({ ...tombstone(h, ITEM), vaultOwner: dad }, h.session);
+      expect(r).toMatchObject({ ok: false, reason: 'refused' }); if (!r.ok && r.reason === 'refused') expect(r.detail).not.toMatch(/would-unaccept-own/);
+      expect(await dump(h.store)).toEqual(before);
+    });
   });
 
   describe('saveMany', () => {

@@ -117,6 +117,7 @@ test('add a device by camera with the Android app as target and as source; entri
     const [chooser] = await Promise.all([a.waitForEvent('filechooser'), a.getByRole('button', { name: 'Choose your file' }).click()]);
     await chooser.setFiles(seed);
     await a.getByRole('button', { name: 'Restore', exact: true }).click();
+    await a.getByRole('button', { name: 'Restore it', exact: true }).click(); // how old the backup is (05 §9)
     await expect(a.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
     await expect(a.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0, { timeout: 60_000 });
     await expect.poll(() => relays.every((relay) => relay.events().some((event) => event.kind === 4460 && event.tags[0]?.[0] === 'v' && event.tags[0]?.[1] === privateTier)), { timeout: 60_000 }).toBe(true);

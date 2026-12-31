@@ -1,11 +1,12 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
-  import { cachedView, changeFor, communityAddress, copyLinkOf, markGone, markSeen, readCommunities, type CommunityView, type CopyLink, type Follow } from '../../../app/communities';
+  import { cachedView, changeFor, communityAddress, copyLinkOf, markGone, readCommunities, type CommunityView, type CopyLink, type Follow } from '../../../app/communities';
   import { cachedPrivateView, readHeldKeys } from '../../../app/private-calendars';
   import { sessionKeys } from './session-keys';
   import { shell } from '../../shell/shell.svelte';
   import { t } from '../../t';
   import { addressKey } from './rows';
+  import { keepMine } from './share-run';
 
   // On a family event that was copied from a community event (spec 09 §13): what the community did since, judged from what this device already holds, with no network.
   // Only the follow this event was copied from is looked at, and only this event's own entry in it, so an event that was not copied costs a single settings read.
@@ -44,7 +45,7 @@
     try {
       const now = Math.floor(Date.now() / 1000);
       if (change === 'gone') await markGone(db, id, owner, eventId);
-      else if (current) await markSeen(db, id, owner, eventId, current.id, now, current.createdAt);
+      else if (current) await keepMine(db, id, copy, current, now);
       held = await load(db, id, owner, eventId);
     } catch { failed = true; }
   }

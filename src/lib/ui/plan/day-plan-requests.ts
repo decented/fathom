@@ -55,15 +55,25 @@ export function addBlockRequest(snap: Snapshot, owner: string, date: string, id:
   return { vaultOwner: owner, tierName, content: { type: 'plan.block', item: id, op: 'create', set } };
 }
 
-/** Changes a block: only what differs is written. A key left out is untouched; a null start means "any time". */
-export function editBlockRequest(snap: Snapshot, owner: string, id: string, v: { start?: string | null; minutes?: number | null; title?: string; done?: boolean }): SaveRequest | null {
+/** What a block's form holds. */
+export interface BlockValues {
+  start?: string | null;
+  minutes?: number | null;
+  title?: string;
+}
+
+/**
+ * Changes a block: only what differs is written. A key left out is untouched; a null start means "any time". With `base` (the values the form
+ * opened with) a field is written only when it differs from `base` as well, so a change made elsewhere meanwhile is not put back.
+ */
+export function editBlockRequest(snap: Snapshot, owner: string, id: string, v: BlockValues & { done?: boolean }, base?: BlockValues): SaveRequest | null {
   const f = blockFields(snap, owner, id);
   if (!f) return null;
   const set: Record<string, unknown> = {};
-  if (v.start !== undefined && startOf(v.start) !== (f.start ?? null)) set.start = startOf(v.start);
-  if (v.minutes !== undefined && minutesOf(v.minutes) !== (f.minutes ?? null)) set.minutes = minutesOf(v.minutes);
+  if (v.start !== undefined && startOf(v.start) !== (f.start ?? null) && (!base || startOf(v.start) !== startOf(base.start))) set.start = startOf(v.start);
+  if (v.minutes !== undefined && minutesOf(v.minutes) !== (f.minutes ?? null) && (!base || minutesOf(v.minutes) !== minutesOf(base.minutes))) set.minutes = minutesOf(v.minutes);
   const title = v.title?.trim() ?? '';
-  if (title !== '' && title !== f.title) set.title = title.slice(0, BLOCK_TITLE_MAX);
+  if (title !== '' && title !== f.title && title !== base?.title?.trim()) set.title = title.slice(0, BLOCK_TITLE_MAX);
   if (v.done !== undefined && v.done !== (f.done === true)) set.done = v.done;
   return edit(snap, owner, id, set);
 }

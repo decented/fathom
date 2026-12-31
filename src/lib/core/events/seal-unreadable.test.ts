@@ -102,7 +102,7 @@ describe('openFactMemo (spec 05 §4)', () => {
 describe('rebuild shares the verdicts (spec 05 §4)', () => {
   type Scenario = ReturnType<typeof scenario>;
   const inputFor = (s: Scenario, events: readonly VerifiedEvent[], keys: RebuildInput['keys'], caches: RebuildInput['caches']): RebuildInput => ({
-    events, seedRecords: s.fx.recordEvents, anchor: s.fx.people.mum.pubkey, familyId: s.fx.familyId, keys, caches });
+    events, seedRecords: s.fx.recordEvents, removals: [], anchor: s.fx.people.mum.pubkey, familyId: s.fx.familyId, keys, caches });
   const statusOf = (snap: NonNullable<Awaited<ReturnType<typeof rebuild>>>): [string, FactStatus][] => [...snap.ledger.status].sort(([a], [b]) => (a < b ? -1 : 1));
 
   it('decodes an unreadable row once per rebuild (not once for the chain rounds and again for the ledger) and not again on the next', async () => {

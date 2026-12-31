@@ -10,6 +10,7 @@
   import { createPlanActions } from './actions.svelte';
   import { liveClock } from './clock.svelte';
   import './plan.css';
+  import GoneForms from './GoneForms.svelte';
   import TodoItem from './TodoItem.svelte';
   import UndoToast from './UndoToast.svelte';
 
@@ -34,6 +35,8 @@
 
 <svelte:head><title>{t('plan.todoTitle')}</title></svelte:head>
 
+{#if live.value}<div class="todo-view"><GoneForms snap={live.value} {actions} {clock} projects={ownerProjects} {readOnly} /></div>{/if}
+
 {#if row}
   <article class="todo-view" aria-labelledby="todo-h">
     <a class="back" href={calendarBack ?? '/plan'}>{calendarBack ? t('calendar.back') : t('common.back')}</a>
@@ -41,16 +44,16 @@
     <h1 id="todo-h" class="visually-hidden">{row.title}</h1>
     {#if actions.error && actions.itemEdits === 0}<p class="plan-error" role="alert">{actions.error}</p>{/if}
     <ul>
-      <TodoItem {row} {actions} {clock} projects={ownerProjects} {readOnly} />
+      <TodoItem {row} {actions} {clock} projects={ownerProjects} {readOnly} ownPage />
     </ul>
   </article>
-  <UndoToast {actions} />
 {:else if live.value}
   <p role="status">{t('errors.notFound')}</p>
   <a href="/plan">{t('common.back')}</a>
 {:else}
   <p role="status">{t('common.loading')}</p>
 {/if}
+<UndoToast {actions} />
 
 <style>
   .todo-view {

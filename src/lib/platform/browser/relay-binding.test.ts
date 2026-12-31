@@ -255,3 +255,130 @@ describe('spec 05 §6 live subscriptions on the shared device socket', () => {
     await binding.close();
   });
 });
+
+it('spec 05 §6: has room for three live subscriptions on each of four relays, and no more', async () => {
+  const f = fixture(), ports = f.ports as RelayBindingPorts & { monotonicNowMs(): number; yieldTask(): Promise<void> }; ports.monotonicNowMs = () => 0; ports.yieldTask = async () => {};
+  const binding = createRelayBinding(ports), stop = new AbortController(), open = Array.from({ length: 13 }, () => binding.live!({ endpoint, filter: { kinds: [4470], authors: ['b'.repeat(64)], limit: 32 } }, { batch: async () => 'ack' }, stop.signal)); await tick();
+  expect((await open[12]!.result).stop).toEqual({ kind: 'unavailable', reason: 'busy' }); f.connections[0]!.resolve(); await tick(); await tick();
+  expect(f.connections[0]!.frames.filter((frame) => frame.startsWith('["REQ"'))).toHaveLength(12); stop.abort(); await binding.close();
+});
+
+describe('spec 05 §6 a device read past the fourth relay', () => {
+  const relays = Array.from({ length: 5 }, (_, at) => `wss://relay-${at + 1}.example/`);
+  const filter = { kinds: [4460] as const, authors: ['c'.repeat(64)], '#v': ['d'.repeat(32)] };
+  const settle = async () => { for (let i = 0; i < 6; i++) await tick(); };
+  const kindsOf = (frames: readonly string[]) => frames.map((frame) => (JSON.parse(frame) as unknown[])[0]);
+  /** The pool as a catch-up pass finds it: live subscriptions on the first three relays, and relay 4's socket open since its own turn, with nothing on it (or, `busy`,
+   * with a publication still waiting). Relay 4's native close is slow: it holds its slot until `retire`. */
+  async function pool(busy = false) {
+    const sockets: { endpoint: string; callbacks: ConnectionCallbacks; frames: string[]; open(): void; retire(): void; close: ReturnType<typeof vi.fn> }[] = [];
+    const f = fixture(), ports = f.ports as RelayBindingPorts & { monotonicNowMs(): number; yieldTask(): Promise<void> };
+    ports.monotonicNowMs = () => 0; ports.yieldTask = async () => {};
+    ports.connectionFactory = (target, callbacks) => {
+      let open!: () => void, retire!: () => void;
+      const opened = new Promise<void>((yes) => { open = yes; }), retired = new Promise<void>((yes) => { retire = yes; });
+      const socket = { endpoint: target, callbacks, frames: [] as string[], open, retire, close: vi.fn(() => { if (target !== relays[3]) retire(); }) };
+      sockets.push(socket);
+      return { retired, connect: () => opened, sendWire: (frame) => { socket.frames.push(frame); }, close: socket.close };
+    };
+    const binding = createRelayBinding(ports), stop = new AbortController(), lives: { cancel(): void }[] = [];
+    for (const at of relays.slice(0, 3)) { lives.push(binding.live!({ endpoint: at, filter: { ...filter, limit: 8 } }, { batch: async () => 'ack' }, stop.signal)); await tick(); sockets.at(-1)!.open(); await tick(); }
+    const sent = binding.send({ ...input, endpoint: relays[3]! }, stop.signal); await tick();
+    const fourth = sockets.at(-1)!; fourth.open(); await tick();
+    if (!busy) { fourth.callbacks.receive(ack); expect(await sent).toEqual({ kind: 'accepted' }); }
+    expect(sockets.map((socket) => socket.endpoint)).toEqual(relays.slice(0, 4));
+    const signal = new AbortController();
+    const start = {
+      comparison: () => binding.negentropy!({ endpoint: relays[4]!, filter }, Uint8Array.of(0x61), { exchange: async () => ({ kind: 'finished' }) }, signal.signal),
+      query: () => binding.query!({ endpoint: relays[4]!, filter: { ...filter, limit: 8 } }, { batch: async () => 'ack' }, signal.signal),
+    };
+    const fire = (ms: number) => { for (const timer of [...f.timers]) if (timer.ms === ms) { f.timers.delete(timer); timer.fn(); } };
+    return { binding, sockets, lives, fourth, start, signal, fire, async close() { fourth.retire(); stop.abort(); await binding.close(); } };
+  }
+  const watch = (operation: { result: Promise<{ stop: unknown }>; settled: Promise<void> }) => {
+    const seen = { stop: null as unknown, settled: false };
+    void operation.result.then((value) => { seen.stop = value.stop; }); void operation.settled.then(() => { seen.settled = true; });
+    return seen;
+  };
+
+  it.each([['comparison', 'NEG-OPEN'], ['query', 'REQ']] as const)('a %s on a fifth relay waits for the idle fourth socket it asked to close, then runs', async (kind, opening) => {
+    const f = await pool();
+    const operation = f.start[kind](), seen = watch(operation); await settle();
+    expect(f.fourth.close).toHaveBeenCalledOnce();
+    expect(seen.stop).toBeNull();
+    // A retiring socket still holds the budget: no fifth socket beside it.
+    expect(f.sockets).toHaveLength(4);
+    f.fourth.retire(); await settle();
+    expect(f.sockets.map((socket) => socket.endpoint)).toEqual(relays);
+    f.sockets[4]!.open(); await settle();
+    expect(kindsOf(f.sockets[4]!.frames)).toEqual([opening]);
+    for (const live of f.sockets.slice(0, 3)) expect(live.close).not.toHaveBeenCalled();
+    operation.cancel(); await f.close();
+  });
+  it('a comparison with a slot free reads its scope once too, so the scope it was let in for is the one it asks for', async () => {
+    const f = fixture(), ports = f.ports as RelayBindingPorts & { monotonicNowMs(): number; yieldTask(): Promise<void> };
+    ports.monotonicNowMs = () => 0; ports.yieldTask = async () => {};
+    const binding = createRelayBinding(ports), signal = new AbortController();
+    let reads = 0;
+    // A family scope the first time, the identity's gift wraps after that.
+    const source = Object.defineProperty({ endpoint, filter }, 'filter', { enumerable: true, get() { return reads++ === 0 ? filter : { kinds: [1059], '#p': ['b'.repeat(64)] }; } });
+    const operation = binding.negentropy!(source, Uint8Array.of(0x61), { exchange: async () => ({ kind: 'finished' }) }, signal.signal); await settle();
+    expect(reads).toBe(1);
+    f.connections[0]!.resolve(); await settle();
+    const opening = JSON.parse(f.connections[0]!.frames[0]!) as unknown[];
+    expect([opening[0], opening[2]]).toEqual(['NEG-OPEN', filter]);
+    operation.cancel(); await binding.close();
+  });
+  it('a comparison that has to wait reads its scope once, and holds the one finite read while it does, so nothing started by the reading gets in first', async () => {
+    const f = await pool(), nested: ReturnType<typeof watch>[] = [];
+    let reads = 0;
+    const source = Object.defineProperty({ endpoint: relays[4]!, filter }, 'filter', { enumerable: true, get() {
+      reads++; nested.push(watch(f.start.query()), watch(f.start.comparison()));
+      return filter;
+    } });
+    const operation = f.binding.negentropy!(source, Uint8Array.of(0x61), { exchange: async () => ({ kind: 'finished' }) }, f.signal.signal), seen = watch(operation); await settle();
+    expect(reads).toBe(1);
+    for (const each of nested) expect(each).toEqual({ stop: { kind: 'unavailable', reason: 'busy' }, settled: true });
+    expect(seen.stop).toBeNull();
+    f.fourth.retire(); await settle(); f.sockets[4]!.open(); await settle();
+    expect(kindsOf(f.sockets[4]!.frames)).toEqual(['NEG-OPEN']); expect(reads).toBe(1);
+    operation.cancel(); await f.close();
+  });
+  it.each(['comparison', 'query'] as const)('a waiting %s closes no second idle socket when something else ends meanwhile', async (kind) => {
+    const f = await pool();
+    // Relay 3's live subscription ends during the wait, which leaves its socket idle.
+    const operation = f.start[kind](), seen = watch(operation); await settle();
+    f.lives[2]!.cancel(); f.sockets[2]!.callbacks.receive(JSON.stringify(['CLOSED', JSON.parse(f.sockets[2]!.frames[0]!)[1], ''])); await settle();
+    expect(seen.stop).toBeNull(); expect(f.fourth.close).toHaveBeenCalledOnce();
+    expect(f.sockets[2]!.close).not.toHaveBeenCalled();
+    f.fourth.retire(); await settle();
+    expect(f.sockets.map((socket) => socket.endpoint)).toEqual(relays); expect(f.sockets[2]!.close).not.toHaveBeenCalled();
+    operation.cancel(); await f.close();
+  });
+  it.each(['comparison', 'query'] as const)('a %s is busy at once when all four sockets have work on them', async (kind) => {
+    const f = await pool(true);
+    const seen = watch(f.start[kind]()); await settle();
+    expect(seen).toEqual({ stop: { kind: 'unavailable', reason: 'busy' }, settled: true });
+    expect(f.sockets).toHaveLength(4); expect(f.fourth.close).not.toHaveBeenCalled();
+    await f.close();
+  });
+  it.each(['comparison', 'query'] as const)('a %s gives up as busy when the closing socket never goes, and leaves the one finite read free', async (kind) => {
+    const f = await pool();
+    const seen = watch(f.start[kind]()); await settle(); expect(seen.stop).toBeNull();
+    f.fire(10_000); await settle();
+    expect(seen).toEqual({ stop: { kind: 'unavailable', reason: 'busy' }, settled: true });
+    f.fourth.retire(); await settle(); expect(f.sockets).toHaveLength(4);
+    const next = watch(f.start.query()); await settle();
+    expect(next.stop).toBeNull(); expect(f.sockets).toHaveLength(5);
+    await f.close();
+  });
+  it.each([['comparison', 'cancel'], ['comparison', 'abort'], ['comparison', 'pause'], ['query', 'cancel'], ['query', 'abort'], ['query', 'pause']] as const)('a waiting %s ended by %s opens nothing once the socket has gone', async (kind, how) => {
+    const f = await pool();
+    const operation = f.start[kind](), seen = watch(operation); await settle(); expect(seen.stop).toBeNull();
+    if (how === 'cancel') operation.cancel(); else if (how === 'abort') f.signal.abort(); else f.binding.pause!();
+    await settle(); f.fourth.retire(); await settle();
+    expect(seen).toEqual({ stop: { kind: 'unavailable', reason: 'cancelled' }, settled: true });
+    expect(f.sockets).toHaveLength(4);
+    await f.close();
+  });
+});

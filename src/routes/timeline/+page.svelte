@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PartFailed from '$lib/ui/shell/PartFailed.svelte';
   import { page } from '$app/state';
   import TimelineScreen from '$lib/ui/timeline/TimelineScreen.svelte';
   import { t } from '$lib/ui/t';
@@ -11,12 +12,14 @@
 <svelte:head><title>{page.url.searchParams.has('portfolio') ? t('portfolio.pageTitle') : proof ? t('proof.title') : t('timeline.title')}</title></svelte:head>
 
 {#if page.url.searchParams.has('portfolio')}
-  {#await import('$lib/ui/timeline/PortfolioRoute.svelte') then route}<route.default />{:catch}<p role="alert">{t('errors.notFound')}</p>{/await}
+  {#await import('$lib/ui/timeline/PortfolioRoute.svelte') then route}<route.default />{:catch}<PartFailed />{/await}
 {:else if proof}
   {#await import('$lib/ui/proof/ProofExport.svelte')}
     <p role="status">{t('common.loading')}</p>
   {:then screen}
     <screen.default />
+  {:catch}
+    <PartFailed />
   {/await}
 {:else}
   <TimelineScreen />

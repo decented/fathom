@@ -3,6 +3,8 @@ package org.fathom.trial;
 import static org.junit.Assert.*;
 
 import android.content.Intent;
+import android.net.Uri;
+import android.provider.MediaStore;
 import android.webkit.WebChromeClient.FileChooserParams;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -62,8 +64,33 @@ public class FileChooserTest {
         assertArrayEquals(new String[] {"*/*"}, prepared.getAcceptTypes());
     }
 
-    @Test public void cameraAndOtherPickerRequestsRetainCapacitorHandling() {
+    @Test public void fathomTakesAStillPhotoItselfAndNothingElse() {
+        assertTrue(FathomWebChromeClient.takesPhoto(pick(new String[] {"image/*"}, true, FileChooserParams.MODE_OPEN)));
+        assertFalse(FathomWebChromeClient.takesPhoto(pick(new String[] {"image/*"}, false, FileChooserParams.MODE_OPEN)));
+        assertFalse(FathomWebChromeClient.takesPhoto(pick(new String[] {"video/*"}, true, FileChooserParams.MODE_OPEN)));
+        // Capacitor films when a request accepts both.
+        assertFalse(FathomWebChromeClient.takesPhoto(pick(new String[] {"image/*", "video/*"}, true, FileChooserParams.MODE_OPEN)));
+    }
+
+    @Test public void theCameraIsAskedToWriteTheOnePrivateFile() {
+        Uri uri = Uri.parse("content://org.decented.fathom.fileprovider/camera/photo-1.jpg");
+        Intent intent = FathomWebChromeClient.cameraIntent(uri);
+        assertEquals(MediaStore.ACTION_IMAGE_CAPTURE, intent.getAction());
+        assertEquals(uri, intent.getParcelableExtra(MediaStore.EXTRA_OUTPUT));
+        assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION, intent.getFlags());
+    }
+
+    @Test public void withNoCameraAppAPhotoIsChosenThroughTheDocumentPicker() {
         FileChooserParams camera = pick(new String[] {"image/*"}, true, FileChooserParams.MODE_OPEN);
+        FileChooserParams prepared = FathomWebChromeClient.documentPickerParams(FathomWebChromeClient.withoutCapture(camera));
+        // Capacitor takes the photo itself, on shared storage, when this is true.
+        assertFalse(prepared.isCaptureEnabled());
+        assertEquals(Intent.ACTION_OPEN_DOCUMENT, prepared.createIntent().getAction());
+        assertEquals("image/*", prepared.createIntent().getType());
+    }
+
+    @Test public void videoCaptureAndOtherPickerRequestsRetainCapacitorHandling() {
+        FileChooserParams camera = pick(new String[] {"video/*"}, true, FileChooserParams.MODE_OPEN);
         FileChooserParams clips = pick(new String[] {"audio/*", "video/*"}, false, FileChooserParams.MODE_OPEN_MULTIPLE);
         FileChooserParams arbitrary = pick(new String[] {"*/*"}, false, FileChooserParams.MODE_OPEN);
         for (FileChooserParams params : new FileChooserParams[] {camera, clips, arbitrary}) {

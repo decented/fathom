@@ -3,7 +3,8 @@ import { getEventHash } from 'nostr-tools/pure';
 import { HEX64 } from '../bytes';
 import type { Batch } from '../batches/batch';
 import type { QueueItem, SignQueue } from '../batches/sign-queue';
-import { KIND_DEVICE_REMOVAL } from '../bindings/bindings';
+import { readFactHeader } from '../crypto/fact-cipher';
+import { verifySignedEvent } from '../events/event';
 import { clampCreatedAt, readFactTags } from '../events/fact-event';
 import { wireJson } from '../events/wire';
 import type { TierName } from '../facts/authority';
@@ -13,31 +14,37 @@ import type { EventTemplate, IdentitySigner, Rng, SignedEvent } from '../ports';
 import type { Fathom } from '../session';
 import type { DeletedRow, EventRow } from '../store/store';
 import { countedContent, nextBatchTemplate } from './batching';
+import { bindingEpochs, introductionEpoch, readableCopies, removalTemplate } from './readable-removal';
 import type { Snapshot } from './rebuild';
 import type { SaveFailure, SaveManyResult, SaveRequest, SealedFact } from './save';
+import { addedPastACut, boundItself, hiddenPastCut, liveDevices, standingCut, wouldReturn } from './standing-cut';
 
 // Recovery after restore (spec 02 §2 case 2, §4; 05 §9 restore; 06 §4 batch and device rows; M1c Task 13).
 
 /**
  * `final` marks a round that made no progress and will not by itself (`stuck:<why>`, spec 02 §2 "Closing batches are chained"): the caller shows
- * the reason and retries only on request, never on a timer. Every other failure is a wait or a refusal as before.
+ * the reason and retries only on request, never on a timer. Every other failure is a wait or a refusal as before. `moved` (with `waiting-for-signer`): more of an old
+ * device's work came in while the signer was asked, so nothing was stored; the next call moves the cut on and asks for that (spec 02 §2). The caller bounds how often.
+ * `unasked`: devices of the person that this recovery would remove and that the caller didn't name in `asked`, and children's that it named neither in `replaces` nor in `leaves`. Nothing is queued or asked
+ * for before the caller has.
  */
-export type RecoverResult = { ok: true; removed: string[]; willCut?: WillCut[] } | { ok: false; reason: string; final?: true };
+export type RecoverResult = { ok: true; removed: string[]; willCut?: WillCut[] } | { ok: false; reason: string; final?: true; moved?: true; unasked?: string[] };
 
 /**
  * Facts recovery leaves to be cut away, for the app to show (spec 02 §2): `count` facts of `device` after the last batch recovery covered.
  * `why` `unlinked-child`: a child's device this guardian has no 4465 link for, left out of the identity removals (02 §4 rule 7); the app removes it after the
  * person confirms. `chain-hole`: a counter of the device is held neither as a fact nor as a deleted row (a truncated or altered export), so the closing
- * batches stop there and the facts past it are cut.
+ * batches stop there and the facts past it are cut. `removed-before`: a replaced device that another device had removed: it keeps that cut, so what it wrote afterwards stays hidden (02 §4).
  */
 export interface WillCut {
   device: string;
   count: number;
-  why: 'unlinked-child' | 'chain-hole';
+  why: 'unlinked-child' | 'chain-hole' | 'removed-before';
 }
 
 /**
- * What a recovery may be told (spec 02 §2 "Recovery also removes the key it replaces"). `replaces` names the device key(s) of the profile being restored or re-keyed:
+ * What a recovery may be told (spec 02 §2 "Recovery also removes the key it replaces"). Every device of the person that counts here is removed, listed or not, in the
+ * same save as the closing batches (spec 02 §2 "Another device"). `replaces` names the device key(s) of the profile being restored or re-keyed:
  * each is removed by the identity like a listed device, whether the record lists it or not. A key the identity has already removed is skipped, listed or named.
  * A key may also be a child's device (spec 02 §2 "A guardian's recovery also removes the child devices the replaced device set up", §4): one the ledger binds to a
  * child, bound by a device key also named in `replaces` that is bound to this person. When this person has a guardian link (4465) from that child, the guardian's
@@ -48,6 +55,19 @@ export interface RecoverOptions {
   label?: string;
   platform?: string;
   replaces?: readonly string[];
+  /** The person agreed that what still arrives may be cut: once a removal is queued, nothing more is looked for (as `CloseChildOptions.dropLater`). */
+  dropLater?: boolean;
+  /** The person's devices the caller has asked about, the replaced one among them: any other that would be removed too ends the call before anything is queued (`unasked`). Absent: none is asked about. */
+  asked?: readonly string[];
+  /** The children's devices that a replaced key set up and that this recovery leaves alone (spec 02 §2): the child still uses them, or lives on this device. Any other that is live and not in `replaces`
+   * ends the call before anything is queued (`unasked`), so that none is confirmed or left without a word. Absent: none is looked for. */
+  leaves?: readonly string[];
+  /** What was removed before this recovery and stays so (spec 02 §4). Of these, a child's device this person can't speak for (no 4465 link) is removed by this device itself, at the cut it has now, in
+   * the save that binds it; and of one also in `replaces`, the result says what it wrote after its removal. The rest the caller has had signed (`confirmRemovals`). */
+  stay?: readonly string[];
+  /** The epoch of the person's widest tier that this recovery is stored under while the current root of their own vault isn't here, which the person agreed to go on without (spec 02 §2, 04 §6 "A root nobody
+   * stands behind"). Left aside once that root is here. Absent: such a recovery isn't begun (`own-root-missing`). */
+  under?: string;
 }
 
 export { RESTORE_MARKER } from './recovery-meta';
@@ -67,6 +87,11 @@ export interface RecoveryPort {
   locked<T>(fn: () => Promise<T>): Promise<T>;
   /** Every fact row of `author` the store holds, stored or parked, with its counter. Lock held. */
   factRows(author: string): Promise<EventRow[]>;
+  /** Every event and parked fact held, and the epoch this device writes a tier under now (null without a key): what a readable removal is made from (spec 02 §4, 04 §6). */
+  allRows(): Promise<readonly { id: string; wire: string }[]>;
+  epochNow(vaultOwner: string, tierName: TierName): string | null;
+  /** Whether this device can write under that epoch of the tier. */
+  epochHeld(vaultOwner: string, tierName: TierName, epoch: string): boolean;
   deletedRows(author: string): Promise<DeletedRow[]>;
   latestRelaySec(): Promise<number | null>;
   /** Whether a restore is still under way (its resume marker is in `meta`; spec 05 §9). Lock held. */
@@ -105,9 +130,13 @@ export const recoveryQueueIds = {
 /** The queue id of a first device's self-binding batch (spec 02 §2 case 1), stable so every retry resends the first template. */
 export const selfBindQueueId = (device: string): string => `selfbind:${device}`;
 
-type Outcome = { ok: true } | { ok: false; reason: string; final?: true };
+type Outcome = { ok: true } | { ok: false; reason: string; final?: true; moved?: true };
+/** What `runRecovery` found with the lock held: the plan, or why there is none. */
+type Planned = { old: OldDevice[]; willCut: WillCut[]; stay: Staying[]; back: string[] } | { unasked: string[] } | 'restore-incomplete' | 'own-root-missing' | 'invalid-replaces' | 'child-tier-missing';
 /** An old device to remove: whose person's chain it is (a child's device: the child) and its queued closing batches, in chain order. */
-type OldDevice = { device: string; person: string; closes: readonly string[] };
+type OldDevice = { device: string; person: string; closes: readonly string[]; items: readonly QueueItem[]; cut: string | undefined; rest: number };
+/** A child's device this device removes itself, at the cut it has (`RecoverOptions.stay`). */
+type Staying = { device: string; person: string; cut: string };
 
 const tagOf = (t: { tags: string[][] }, name: string): string | undefined => t.tags.find((x) => x[0] === name)?.[1];
 
@@ -120,11 +149,6 @@ function cutNaming(t: EventTemplate, signer: string): string {
 function lastCut(chain: readonly Batch[]): string {
   const last = chain[chain.length - 1];
   return last ? `${last.n}:${last.eventId}` : '0';
-}
-
-/** spec 02 §4: kind 4469, tags `p`, `cut`, `app` = `fathom` (that order), content "". */
-function removalTemplate(oldDevice: string, cut: string, createdAt: number): EventTemplate {
-  return { kind: KIND_DEVICE_REMOVAL, created_at: createdAt, tags: [['p', oldDevice], ['cut', cut], ['app', 'fathom']], content: '' };
 }
 
 /** A sealed fact as the row it will be once stored, for building the covering batch over it. */
@@ -177,6 +201,48 @@ const embed = (ev: SignedEvent): unknown => JSON.parse(wireJson(ev)) as unknown;
 /** The batch that would follow the closing batch template `t`: its range end, next position and the id `t` has once `signer` signs it. */
 const nextAfter = (t: EventTemplate, signer: IdentitySigner) => ({ lastEnd: Number(t.tags.find((x) => x[0] === 'range')?.[2]), n: Number(tagOf(t, 'n')) + 1, prev: getEventHash({ ...t, pubkey: signer.pubkey }) });
 
+/** What the closing batches of one device are built from. */
+type Closing = { snap: Snapshot; d: string; person: string; rows: readonly EventRow[]; deleted: readonly DeletedRow[]; signer: IdentitySigner; now: number; relay: number | null };
+
+/** Whether a closing batch of the device can count (spec 02 §2): its `device` fact is held, and doesn't lie past the cut of the device that added it. */
+const closable = (a: Closing): boolean => a.snap.ledger.deviceFactSeen(a.d, a.person) && !addedPastACut(a.snap, a.d);
+
+/** The device's next closing batch after `items` (its queued ones, in chain order), or null when nothing is left that a batch can cover. */
+function nextClosing(port: RecoveryPort, a: Closing, items: readonly QueueItem[]): EventTemplate | null {
+  const { snap, d, person, rows, deleted } = a;
+  if (!closable(a)) return null;
+  const last = items[items.length - 1];
+  const after = last ? nextAfter(last.template, a.signer) : undefined;
+  if (!unbatched(snap, rows, deleted, d, person, after?.lastEnd)) return null;
+  return nextBatchTemplate(snap, rows, d, person, port.rng, a.now, { deleted, latestRelaySec: a.relay, after });
+}
+
+/** The cut a removal of the device must name to keep all that `items` and its valid chain cover. */
+function cutAfter(a: Closing, items: readonly QueueItem[]): string {
+  const last = items[items.length - 1];
+  return last ? cutNaming(last.template, a.signer.pubkey) : lastCut(a.snap.ledger.chainFor(a.d, a.person));
+}
+
+/** spec 02 §4: whether the queued closing batches still follow the device's last valid batch. A later batch of its own that came in since would leave them on a fork. */
+function followsChain(a: Closing, items: readonly QueueItem[]): boolean {
+  const first = items[0];
+  if (!first) return true;
+  const chain = a.snap.ledger.chainFor(a.d, a.person), last = chain[chain.length - 1];
+  return Number(tagOf(first.template, 'n')) === (last?.n ?? 0) + 1 && (last === undefined || tagOf(first.template, 'prev') === last.eventId);
+}
+
+/** Whether a removal at `cut`, after the closing batches `items`, would leave out something a closing batch or the device's own later batches cover. */
+function leavesOut(port: RecoveryPort, a: Closing, items: readonly QueueItem[], cut: string | undefined): boolean {
+  return !followsChain(a, items) || cut !== cutAfter(a, items) || nextClosing(port, a, items) !== null;
+}
+
+/** spec 03 §3: facts of the device no closing batch can cover, for a counter before them that is held neither as a fact nor as a deleted row. */
+function beyondHole(a: Closing, items: readonly QueueItem[]): number {
+  if (!closable(a)) return 0;
+  const last = items[items.length - 1];
+  return countAfter(a.snap, a.rows, a.deleted, a.d, a.person, last ? nextAfter(last.template, a.signer).lastEnd : undefined, true);
+}
+
 /**
  * Queues the closing batches of one device (spec 02 §2 case 2, 03 §3): its next batch over its stored facts and its deleted rows, then as many more, each chained to the one before, as the
  * batch limit needs (spec 02 §2 "Closing batches are chained": a recovery never cuts away a saved fact). `items` holds the ones an earlier call queued, in chain order (a crash between two
@@ -184,22 +250,19 @@ const nextAfter = (t: EventTemplate, signer: IdentitySigner) => ({ lastEnd: Numb
  * from it (nothing, or facts that can't count without that binding, even parked `unknown-device`): its cut is its last valid batch, or 0. A child's device is closed by its linked
  * guardian, who signs (spec 06 §4 batch row).
  */
-async function queueClosing(
-  port: RecoveryPort,
-  a: { snap: Snapshot; d: string; person: string; rows: readonly EventRow[]; deleted: readonly DeletedRow[]; signer: IdentitySigner; now: number; relay: number | null },
-  items: QueueItem[],
-): Promise<void> {
-  const { snap, d, person, rows, deleted, signer, now, relay } = a;
-  if (!snap.ledger.deviceFactSeen(d, person)) return;
-  let after = items.length > 0 ? nextAfter(items[items.length - 1]!.template, signer) : undefined;
-  if (!unbatched(snap, rows, deleted, d, person, after?.lastEnd)) return;
-  for (;;) {
-    const t = nextBatchTemplate(snap, rows, d, person, port.rng, now, { deleted, latestRelaySec: relay, after });
-    if (!t) break;
-    items.push(await port.queue.enqueue(recoveryQueueIds.close(d, items.length), 'Keep what your old device saved', t));
-    after = nextAfter(t, signer);
-    if (!unbatched(snap, rows, deleted, d, person, after.lastEnd)) break;
+async function queueClosing(port: RecoveryPort, a: Closing, items: QueueItem[]): Promise<void> {
+  for (let t = nextClosing(port, a, items); t !== null; t = nextClosing(port, a, items)) {
+    items.push(await port.queue.enqueue(recoveryQueueIds.close(a.d, items.length), 'Keep what your old device saved', t));
   }
+}
+
+/** What of `stay` this device has to remove itself (`RecoverOptions.stay`). */
+function stayingRemoved(snap: Snapshot, stay: readonly string[]): Staying[] {
+  const { children } = familyViewOf(snap.ledger.record);
+  return [...new Set(stay)].sort().flatMap((device) => {
+    const bound = snap.ledger.devices.get(device), cut = standingCut(snap, device);
+    return bound && cut !== null && bound.by !== 'identity' && children.has(bound.person) ? [{ device, person: bound.person, cut }] : [];
+  });
 }
 
 /**
@@ -208,7 +271,9 @@ async function queueClosing(
  * valid batch, its own facts and its `deleted` rows (none to close: the cut names its last batch; no batch at all
  * either: cut `0`, spec 02 §4; a listed device whose `device` fact isn't held, whatever else is held from it, gets no
  * closing batch, and its cut is its last valid batch or 0, spec 02 §2), and (b) a 4469 identity removal whose cut names that batch; then (d) its own `device`
- * fact with `record_version` and (e) an identity batch covering its facts. Every identity signature goes through the sign
+ * fact with `record_version` and (e) an identity batch covering its facts. The old device's work may still be coming in from the relays: a queued plan is moved on once
+ * the signer has answered it, and looked at again before the cover is asked for and before the save (`moved`), so nothing held is left past the cut (spec 02 §2). A device that is removed
+ * already (`standingCut`) gets no closing batch and keeps the cut it has, whatever it wrote since and whoever had removed it (spec 02 §2, §4). Every identity signature goes through the sign
  * queue with stable ids, so retries are byte-identical and a late answer counts (03 §3). All facts are stored in ONE
  * save, so the settle loop decides the carrier, the removals and the self-binding together (02 §4 rule 6); until every
  * signature is in, nothing is stored. The `device` fact comes first: every later fact's `l` must exceed it (05 §3).
@@ -232,42 +297,83 @@ export async function runRecovery(port: RecoveryPort, signer: IdentitySigner, op
   // spec 02 §2: the replaced keys are device public keys (64 lowercase hex).
   if (!replaces.every((d) => HEX64.test(d))) return fail('invalid-replaces');
 
-  // 1. The closing batches and removals, one queue item each; an existing item is never rebuilt (spec 03 §3).
-  const planned = await port.locked(async (): Promise<{ old: OldDevice[]; willCut: WillCut[] } | 'restore-incomplete' | 'own-root-missing' | 'invalid-replaces' | 'child-tier-missing'> => {
+  /** The queued closing batches of a device, in chain order. Lock held. */
+  const queuedCloses = async (d: string): Promise<QueueItem[]> => {
+    const out: QueueItem[] = [];
+    for (let item = await port.queue.get(ids.close(d)); item; item = await port.queue.get(ids.close(d, out.length))) out.push(item);
+    return out;
+  };
+  /**
+   * Whether an unlisted device stops counting with what is queued: what added it, or the device that did, lies past the cut its author gets. Lock held.
+   */
+  const pastTheCut = async (snap: Snapshot, d: string, seen: readonly string[] = []): Promise<boolean> => {
+    const added = snap.ledger.facts.get(snap.ledger.devices.get(d)?.bindingFactId ?? ''), by = added?.author;
+    if (!added || !by || by === d || by === me || seen.includes(by)) return false;
+    if ((await port.queue.get(ids.remove(by))) === null) return pastTheCut(snap, by, [...seen, d]);
+    const last = (await queuedCloses(by)).at(-1);
+    return added.batchN === null && (last === undefined || added.counter > nextAfter(last.template, signer).lastEnd);
+  };
+  /**
+   * The person's devices this recovery has to remove (spec 02 §2): those the record lists, and any other that counts here, but this one and those the identity has removed. Where the person agreed that
+   * what still arrives may be cut (`dropLater`), one that only that would bring is left to the cut. Lock held.
+   */
+  const leaving = async (snap: Snapshot): Promise<string[]> => {
+    const listed = snap.records.at(-1)?.devices[P] ?? [], out = new Set(listed);
+    for (const d of liveDevices(snap, P)) if (!out.has(d) && !(opts.dropLater === true && (await pastTheCut(snap, d)))) out.add(d);
+    return [...out].filter((d) => d !== me && snap.ledger.devices.get(d)?.by !== 'identity');
+  };
+  /** Of those, the ones not in `known`. Lock held. */
+  const unknownTo = async (snap: Snapshot, known: readonly string[]): Promise<string[]> => (await leaving(snap)).filter((d) => !known.includes(d) && snap.ledger.identityCuts(d, P).length === 0);
+  /** The child a device is bound to, where one of the replaced keys, bound to this person, set it up (spec 02 §2, §4); else null. */
+  const childOf = (snap: Snapshot, d: string): string | null => {
+    const b = snap.ledger.devices.get(d), record = snap.records.at(-1);
+    if (!b || !record || !familyViewOf(record).children.has(b.person)) return null;
+    const by = snap.ledger.facts.get(b.bindingFactId)?.author;
+    return by !== undefined && by !== d && replaces.includes(by) && snap.ledger.devices.get(by)?.person === P ? b.person : null;
+  };
+  /** The live ones of those that the caller hasn't looked at (`RecoverOptions.leaves`). Lock held. */
+  const unknownKids = async (snap: Snapshot): Promise<string[]> => {
+    const out: string[] = [];
+    if (opts.leaves) for (const [d, b] of snap.ledger.devices) if (b.by === null && !replaces.includes(d) && !opts.leaves.includes(d) && childOf(snap, d) !== null && !(opts.dropLater === true && (await pastTheCut(snap, d)))) out.push(d);
+    return out;
+  };
+
+  // 1. The closing batches and removals, one queue item each; an existing item is rebuilt only when the signer has answered and more has come in since (spec 02 §2, 03 §3).
+  const planned = await port.locked(async (): Promise<Planned> => {
     const snap = port.snapshot();
     const record = snap?.records[snap.records.length - 1];
-    if (!snap || !record) return { old: [], willCut: [] };
+    if (!snap || !record) return { old: [], willCut: [], stay: [], back: [] };
     // spec 02 §2 "Recovery also removes the key it replaces": a replaced key the caller names must be bound to this person in the ledger (an unknown key or another adult's key is
     // refused as `invalid-replaces`, nothing asked or queued: the person's identity may remove only its own person's devices, and a key taken from an untrusted file must not become
     // a removal that applies once that key binds elsewhere). One exception, spec 02 §2 "A guardian's recovery also removes the child devices the replaced device set up", §4: a child's
     // device, when the ledger binds it to a child this person is a linked guardian of and the binding fact was written by a replaced key of this person.
     const mine = (d: string): boolean => snap.ledger.devices.get(d)?.person === P;
-    const replacedKeys = new Set(replaces.filter(mine));
-    const childOf = (d: string): string | null => {
-      const b = snap.ledger.devices.get(d);
-      if (!b || !familyViewOf(record).children.has(b.person)) return null;
-      const by = snap.ledger.facts.get(b.bindingFactId)?.author;
-      return by !== undefined && by !== d && replacedKeys.has(by) ? b.person : null;
-    };
-    if (!replaces.every((d) => mine(d) || childOf(d) !== null)) return 'invalid-replaces';
-    // The devices the record lists for the person and the replaced keys, minus this device, minus keys the identity has already removed (a removed key stays listed for
-    // history, 01 §3, and is not removed again).
-    const listedKeys = record.devices[P] ?? [];
+    if (!replaces.every((d) => mine(d) || childOf(snap, d) !== null)) return 'invalid-replaces';
+    // The devices the record lists for the person, the others of theirs that count, and the replaced keys, minus this device, minus keys the identity has already removed (a removed key stays
+    // listed for history, 01 §3, and is not removed again).
     const gone = (d: string): boolean => snap.ledger.devices.get(d)?.by === 'identity';
-    const listed = [...new Set([...listedKeys, ...replaces])].filter((x) => x !== me && !gone(x)).sort();
+    const listed = [...new Set([...(await leaving(snap)), ...replaces])].filter((x) => x !== me && !gone(x)).sort();
     // spec 02 §2: refused only while the restore is incomplete or the person's own vault root isn't held (the old
     // device's `device` facts and batches are under it).
     if (await port.restoreIncomplete()) return 'restore-incomplete';
-    if (!port.ownRootHeld()) return 'own-root-missing';
+    if (!port.ownRootHeld() && (opts.under === undefined || !port.epochHeld(P, familyViewOf(record).children.has(P) ? 'own' : 'family', opts.under))) return 'own-root-missing';
+    // spec 02 §2 "Another device": the person is asked about each before anything is queued for the signer.
+    const unasked = [...(opts.asked ? await unknownTo(snap, [...opts.asked, ...replaces]) : []), ...(await unknownKids(snap))];
+    if (unasked.length > 0) return { unasked };
     // spec 02 §2: every counter held of the old device, in `events`, `parked` or the barrier, readable or not.
     const held = new Map<string, { rows: EventRow[]; deleted: DeletedRow[] }>();
     for (const d of listed) held.set(d, { rows: await port.factRows(d), deleted: await port.deletedRows(d) });
     // spec 02 §2, §4 rule 7: a child's device is removed (and closed) only by a guardian with a link from that child. Without one it is left out of the identity removals,
     // and the result says how many of its facts a removal would cut.
     const willCut: WillCut[] = [];
+    // spec 02 §4: what a replaced device wrote after another device had removed it stays hidden, and is told.
+    for (const d of new Set(replaces)) {
+      const count = (gone(d) ? opts.stay?.includes(d) : standingCut(snap, d) !== null) === true ? hiddenPastCut(snap, d) : 0;
+      if (count > 0) willCut.push({ device: d, count, why: 'removed-before' });
+    }
     const left = new Set<string>();
     for (const d of listed) {
-      const c = childOf(d);
+      const c = childOf(snap, d);
       if (c === null || linkedGuardians(record, c).has(P)) continue;
       const { rows, deleted } = held.get(d)!;
       willCut.push({ device: d, count: countAfter(snap, rows, deleted, d, c, undefined, true), why: 'unlinked-child' });
@@ -275,40 +381,51 @@ export async function runRecovery(port: RecoveryPort, signer: IdentitySigner, op
     }
     // spec 02 §2: closing a child's device writes into the child's own tier; without its key the seal would fail on every call, so say so up front.
     for (const d of listed) {
-      const c = childOf(d);
+      const c = childOf(snap, d);
       if (c !== null && !left.has(d) && !port.writeTierHeld(c, 'own')) return 'child-tier-missing';
     }
+    const stay = stayingRemoved(snap, opts.stay ?? []);
+    if (stay.some((d) => !port.writeTierHeld(d.person, 'own'))) return 'child-tier-missing';
     const now = port.nowSeconds();
     const relay = await port.latestRelaySec();
     const out: OldDevice[] = [];
     for (const d of listed.filter((x) => !left.has(x))) {
-      const child = childOf(d);
+      const child = childOf(snap, d);
       const person = child ?? P;
       // The queued closing batches of an earlier call, in chain order.
-      const queued: QueueItem[] = [];
-      for (let k = 0; ; k++) {
-        const item = await port.queue.get(ids.close(d, k));
-        if (!item) break;
-        queued.push(item);
-      }
-      const items = [...queued];
+      let items = await queuedCloses(d);
       const { rows, deleted } = held.get(d)!;
-      if ((await port.queue.get(ids.remove(d))) === null) {
-        await queueClosing(port, { snap, d, person, rows, deleted, signer, now, relay }, items);
-        const last = items[items.length - 1];
-        const cut = last ? cutNaming(last.template, signer.pubkey) : lastCut(snap.ledger.chainFor(d, person));
-        await port.queue.enqueue(ids.remove(d), 'Remove your old device', removalTemplate(d, cut, clampCreatedAt(now, relay)));
+      const closing: Closing = { snap, d, person, rows, deleted, signer, now, relay };
+      let removal = await port.queue.get(ids.remove(d));
+      // spec 02 §2, §4: what is removed already stays removed where it is cut. A plan made before that was known is dropped, signed or not.
+      const standing = standingCut(snap, d);
+      if (standing !== null) {
+        if (items.length > 0 || (removal !== null && tagOf(removal.template, 'cut') !== standing)) await port.forget([...items.map((x) => x.id), ids.remove(d)]);
+        await port.queue.enqueue(ids.remove(d), 'Remove your old device', removalTemplate(d, standing, clampCreatedAt(now, relay)));
+        out.push({ device: d, person, closes: [], items: [], cut: standing, rest: 0 });
+        continue;
       }
-      const holds = snap.ledger.deviceFactSeen(d, person);
+      if (removal !== null && opts.dropLater !== true && [...items, removal].every((x) => x.state === 'signed') && leavesOut(port, closing, items, tagOf(removal.template, 'cut'))) {
+        // Only the removal, unless the old device's own later batch came in: then the closing batches are built again after it, never beside it (spec 02 §4).
+        const forked = !followsChain(closing, items);
+        await port.forget([ids.remove(d), ...(forked ? items.map((x) => x.id) : [])]);
+        removal = null;
+        if (forked) items = [];
+      }
+      if (removal === null) {
+        await queueClosing(port, closing, items);
+        removal = await port.queue.enqueue(ids.remove(d), 'Remove your old device', removalTemplate(d, cutAfter(closing, items), clampCreatedAt(now, relay)));
+      }
       // spec 03 §3: a batch range has no holes. A counter held neither as a fact nor as a deleted row (a truncated or altered export) ends the chain there; say what is cut.
-      const rest = holds ? countAfter(snap, rows, deleted, d, person, items.length > 0 ? nextAfter(items[items.length - 1]!.template, signer).lastEnd : undefined, true) : 0;
+      const rest = beyondHole(closing, items);
       if (rest > 0) willCut.push({ device: d, count: rest, why: 'chain-hole' });
-      out.push({ device: d, person, closes: items.map((x) => x.id) });
+      out.push({ device: d, person, closes: items.map((x) => x.id), items, cut: tagOf(removal.template, 'cut'), rest });
     }
-    return { old: out, willCut };
+    return { old: out, willCut, stay, back: wouldReturn(snap, out.map((o) => o.device), P, me).map((d) => d.device) };
   });
   if (typeof planned === 'string') return planned === 'child-tier-missing' ? { ok: false, reason: planned, final: true } : fail(planned);
-  const { old, willCut } = planned;
+  if ('unasked' in planned) return { ok: false, reason: 'waiting-for-signer', moved: true, unasked: planned.unasked };
+  const { old, willCut, stay, back } = planned;
   // spec 02 §2: with nothing to remove, a recovery that names no replaced key has nothing to do; one that names keys the identity has already removed binds this device alone.
   if (old.length === 0 && replaces.length === 0) return fail('nothing-to-recover');
 
@@ -333,9 +450,49 @@ export async function runRecovery(port: RecoveryPort, signer: IdentitySigner, op
     }
   }
 
+  /** Whether more of an old device's work is held now than these requests keep. Lock held. */
+  const more = async (): Promise<boolean> => {
+    const snap = port.snapshot();
+    if (!snap) return false;
+    if (JSON.stringify(stayingRemoved(snap, opts.stay ?? [])) !== JSON.stringify(stay)) return true;
+    // Another device the replaced ones had removed is known only now: the caller has it signed first.
+    if (wouldReturn(snap, old.map((o) => o.device), port.person, port.device).some((d) => !back.includes(d.device))) return true;
+    // Nor does a device of the person that turned up since come to count by this save (spec 02 §2).
+    if ((await unknownTo(snap, old.map((o) => o.device))).length > 0 || (await unknownKids(snap)).length > 0) return true;
+    const now = port.nowSeconds(), relay = await port.latestRelaySec();
+    for (const o of old) {
+      const standing = standingCut(snap, o.device);
+      if (standing !== null) {
+        if (o.items.length > 0 || o.cut !== standing) return true;
+        continue;
+      }
+      if (opts.dropLater === true) continue;
+      const closing: Closing = { snap, d: o.device, person: o.person, rows: await port.factRows(o.device), deleted: await port.deletedRows(o.device), signer, now, relay };
+      if (leavesOut(port, closing, o.items, o.cut) || beyondHole(closing, o.items) > o.rest) return true;
+    }
+    return false;
+  };
+  // Before the signer is asked to cover facts that name a cut already behind.
+  if (await port.locked(more)) return { ok: false, reason: 'waiting-for-signer', moved: true };
+
   // 3-4. This device's own facts and the covering batch, then everything in one save.
-  const bound = await bindSelf(port, { old, signed, coverId: ids.cover(me), opts });
+  const bound = await bindSelf(port, { old, stay, signed, coverId: ids.cover(me), opts, more });
   return bound.ok ? { ok: true, removed: old.map((o) => o.device), ...(willCut.length > 0 ? { willCut } : {}) } : bound;
+}
+
+/**
+ * The version of the family record that a device which binds itself names (spec 02 §2, 05 §3): the newest. One exception: that version came as a message, so its place isn't known here. It can be further on
+ * than anything this device holds, and then whoever has the `family` fact that carries it would find this device's fact before it, and nobody would bind the device. So it names the newest version
+ * whose place is known here and which lists no device of the person, in itself or in any later one, that the identity hasn't removed: by then, with those `leaving` in this same save. That is what every phone
+ * checks (`selfBindOk` in bindings.ts); a device that only another device removed doesn't pass. Where no version fits, the newest, with room left above everything held (save.ts).
+ */
+function versionToName(snap: Snapshot, person: string, leaving: readonly string[]): number {
+  const { records, ledger } = snap, newest = records.at(-1)!.version, listed = (at: number): string[] => records[at]!.devices[person] ?? [];
+  // Up to the first version that lists a device of the person, the place is 0 for everybody.
+  const first = records.findIndex((_, at) => listed(at).length > 0), placed = (at: number): boolean => first < 0 || at < first || ledger.selfBindAnchor(person, records[at]!.version) !== null;
+  if (placed(records.length - 1)) return newest;
+  for (let at = records.length - 1; at >= 0 && listed(at).every((d) => leaving.includes(d) || ledger.identityCuts(d, person).length > 0); at--) if (placed(at)) return records[at]!.version;
+  return newest;
 }
 
 /**
@@ -346,14 +503,14 @@ export async function runRecovery(port: RecoveryPort, signer: IdentitySigner, op
  */
 async function bindSelf(
   port: RecoveryPort,
-  ctx: { old: readonly OldDevice[]; signed: ReadonlyMap<string, SignedEvent>; coverId: string; opts: { label?: string; platform?: string } },
+  ctx: { old: readonly OldDevice[]; stay?: readonly Staying[]; signed: ReadonlyMap<string, SignedEvent>; coverId: string; opts: Pick<RecoverOptions, 'label' | 'platform' | 'under'>; more?: () => Promise<boolean> },
 ): Promise<Outcome> {
   const me = port.device;
   const P = port.person;
   const ids = recoveryQueueIds;
-  const { old, signed, coverId, opts } = ctx;
+  const { old, stay = [], signed, coverId, opts } = ctx;
   // The request set's identity: the old devices (sorted), their queue ids with the events signed for them, and the cover id.
-  const key = JSON.stringify({ old: old.map((o) => o.device), ids: old.flatMap((o) => [ids.remove(o.device), ...o.closes]).map((id) => `${id}=${signed.get(id)!.id}`), cover: coverId });
+  const key = JSON.stringify({ old: old.map((o) => o.device), ids: old.flatMap((o) => [ids.remove(o.device), ...o.closes]).map((id) => `${id}=${signed.get(id)!.id}`), cover: coverId, ...(stay.length > 0 ? { stay } : {}) });
 
   // This device's facts, sealed once and kept until the covering batch is signed (its template covers these ids).
   const sealed = await port.locked(async (): Promise<SealedFact[] | Outcome> => {
@@ -373,28 +530,39 @@ async function bindSelf(
       await port.forget([coverId]);
       // spec 06 §4 batch, device rows: the person's widest tier.
       const tierName: TierName = familyViewOf(record).children.has(P) ? 'own' : 'family';
-      const reqs: SaveRequest[] = [
-        // spec 02 §2: the self-bound fact names the record version it was made against.
+      // spec 02 §2, 04 §6: under the key an earlier device of the person was introduced under, so that whoever could read that one reads this one.
+      // Where the current root isn't here, all of it goes under the older epoch the person agreed to, the closing batches too (04 §6).
+      const older = port.epochNow(P, tierName) === null ? opts.under : undefined, named = older === undefined ? {} : { epochId: older };
+      const under = introductionEpoch(snap, await port.allRows(), P, (epoch) => port.epochHeld(P, tierName, epoch)) ?? older ?? null;
+      // spec 02 §2: the self-bound fact names a record version (`versionToName`). A device that had bound itself before has that fact already: it counts again once what stood in its way is removed.
+      const reqs: SaveRequest[] = old.length > 0 && boundItself(snap, me) ? [] : [
         {
           vaultOwner: P,
           tierName,
-          content: { type: 'device', item: deviceItemId(me), op: 'create', set: { device: me, label: opts.label ?? 'This device', platform: opts.platform ?? 'web', record_version: record.version } },
+          ...(under === null ? {} : { epochId: under }),
+          content: { type: 'device', item: deviceItemId(me), op: 'create', set: { device: me, label: opts.label ?? 'This device', platform: opts.platform ?? 'web', record_version: versionToName(snap, P, old.filter((o) => o.person === P).map((o) => o.device)) } },
         },
       ];
       for (const o of old) {
         for (const id of o.closes) {
           const b = signed.get(id)!;
           // spec 06 §4 batch row: a closing batch sits in its chain's person's widest tier (a child's: `own`), carried here by this guardian's device.
-          reqs.push({ vaultOwner: o.person, tierName: o.person === P ? tierName : 'own', content: { type: 'batch', item: b.id.slice(0, 32), op: 'create', set: { batch: embed(b) } } });
+          reqs.push({ vaultOwner: o.person, tierName: o.person === P ? tierName : 'own', ...(o.person === P ? named : {}), content: { type: 'batch', item: b.id.slice(0, 32), op: 'create', set: { batch: embed(b) } } });
         }
         const rm = signed.get(ids.remove(o.device))!;
         // spec 06 §4 device row: the removal is an edit of the old device's item, with the signed 4469 verbatim; a child's device item is in the child's vault, under its widest tier (spec 02 §4).
         reqs.push({
           vaultOwner: o.person,
           tierName: o.person === P ? tierName : 'own',
+          ...(o.person === P ? named : {}),
           content: { type: 'device', item: deviceItemId(o.device), op: 'edit', set: { removal: { by: 'identity', cut: tagOf(rm, 'cut')!, event: embed(rm) } } },
         });
+        // spec 02 §4, 04 §6: and once more under each epoch the old device was bound under, for a phone that has missed the current one.
+        const now = port.epochNow(o.person, o.person === P ? tierName : 'own') ?? (o.person === P ? older : undefined);
+        reqs.push(...readableCopies(o.person, o.person === P ? tierName : 'own', verifySignedEvent(rm)!, o.device, tagOf(rm, 'cut')!, bindingEpochs(snap, await port.allRows(), o.device, o.person).filter((epoch) => epoch !== now)));
       }
+      // spec 02 §4: what only a replaced device had removed, and this person can't sign for, this device removes: the same batch covers it, so it never counts in between.
+      for (const d of stay) reqs.push({ vaultOwner: d.person, tierName: 'own', content: { type: 'device', item: deviceItemId(d.device), op: 'edit', set: { removal: { by: 'device', cut: d.cut } } } });
       const r = await port.seal(reqs);
       if (!r.ok) return fail(`seal:${r.reason}${r.detail ? `:${r.detail}` : ''}`);
       kept = r.sealed;
@@ -425,7 +593,11 @@ async function bindSelf(
     // Resealed meanwhile (another call, another request set): this cover no longer matches; the next call goes on.
     if (!kept || kept.key !== key) return fail('waiting-for-signer');
     const tierName: TierName = familyViewOf(record).children.has(P) ? 'own' : 'family';
-    const cover: SaveRequest = { vaultOwner: P, tierName, content: { type: 'batch', item: item.signed.id.slice(0, 32), op: 'create', set: { batch: embed(item.signed) } } };
+    // It is read where the `device` fact it confirms is read: under the same key. A device that had bound itself before has that fact and its first batch there already; this later batch goes where all else it writes goes.
+    const [first] = kept.sealed, introduced = first!.req.content.type === 'device' && first!.req.content.op === 'create';
+    const cover: SaveRequest = { vaultOwner: P, tierName, ...(introduced ? { epochId: readFactHeader(first!.event.content).epochId } : {}), content: { type: 'batch', item: item.signed.id.slice(0, 32), op: 'create', set: { batch: embed(item.signed) } } };
+    // spec 02 §2: the last look, under the lock the save runs in.
+    if (ctx.more && (await ctx.more())) return { ok: false, reason: 'waiting-for-signer', moved: true };
     // The pending set is cleared in the save's own commit (M1c final review L2): never a stored set with a pending copy.
     const saved = await port.save(kept.sealed, [cover]);
     if (!saved.ok) {
@@ -445,21 +617,39 @@ async function bindSelf(
 /** A child's device closed and removed by its linked guardian: the cut the removal names, and how many closing batches were stored. */
 export type CloseChildResult = { ok: true; cut: string; batches: number } | { ok: false; reason: string; final?: true };
 
+export interface CloseChildOptions {
+  /** The person agreed that work may be dropped: what arrives after the removal was queued is not covered. */
+  dropLater?: boolean;
+  /** Asked once every signature is in, right before anything is stored: `false` stores nothing (`more-to-close`; what is signed is kept). For a caller that must first keep the child from writing. */
+  beforeStore?: () => Promise<boolean>;
+}
+
 /**
  * A linked guardian closes a child's device and removes it, without touching its own device's binding (spec 02 §2 "Closing batches are chained", §4 rules 1 and 7; 06 §4 batch row): chained
  * closing batches over the facts of `device` this profile holds (stored, parked or deleted rows), signed by the guardian's identity `signer` (which needs a 4465 link from the child), and the
  * identity's removal of the device at the last of them, all carried by this device in the child's `own` tier in ONE save, as a recovery does for a child's device. The removal is part of it
  * because the ledger admits a carried closing batch only while an identity removal names it (06 §4 batch row). So a caller that cannot open the child's profile (a PIN nobody knows) still keeps
  * every fact of the child this profile holds. Nothing is stored until every signature is in (`waiting-for-signer`; call again); a repeat after a stop sends byte-identical requests (queue ids
- * as for `recover`, 03 §3). Returns the cut, `<n>:<batch id>` of the chain's last batch (`0` for none). Reasons: `not-a-child-device`, `not-linked` (no 4465 link: the device can only be removed
+ * as for `recover`, 03 §3).
+ *
+ * The child can go on writing until the removal is stored, and nothing they write may be cut without a word (15 §3). So each call first looks for more than the queued closing batches
+ * cover: if there is any, only the queued removal is forgotten, signed or not, the further closing batches are chained after the last one, and the removal is queued again at the new cut.
+ * It looks again under the lock right before the save, and stores nothing (`more-to-close`; call again) when something arrived while the signer was asked. The closing batches already signed
+ * are kept, so every round covers more. A refused item is left as it is (03 §3: asked again only when the person asks). `dropLater`: the person agreed that work may be dropped, so what
+ * arrives once the removal is queued is not looked for, and the removal ends with the signer's first answers. Once the removal is stored, what is written after it is past its cut.
+ *
+ * Returns the cut, `<n>:<batch id>` of the chain's last batch (`0` for none). Reasons: `not-a-child-device`, `not-linked` (no 4465 link: the device can only be removed
  * at the batch it already has, by the guardian's device, 02 §4 rule 7), `already-removed` (by a device removal), `signer-not-allowed`, `child-tier-missing` (final), `recovery-in-progress`,
- * `waiting-for-signer`, `signer-refused`, `cut-mismatch` (final), `stuck:<why>` (final), `not-writer`.
+ * `waiting-for-signer`, `more-to-close`, `signer-refused`, `cut-mismatch` (final), `stuck:<why>` (final), `not-writer`.
  */
-export async function runCloseChildDevice(port: RecoveryPort, signer: IdentitySigner, device: string): Promise<CloseChildResult> {
+export async function runCloseChildDevice(port: RecoveryPort, signer: IdentitySigner, device: string, opts: CloseChildOptions = {}): Promise<CloseChildResult> {
   const failC = (reason: string): CloseChildResult => ({ ok: false, reason });
   if (!HEX64.test(device)) return failC('not-a-child-device');
   const ids = recoveryQueueIds;
-  const planned = await port.locked(async (): Promise<{ child: string; closes: string[]; done: string | null } | string> => {
+  /** What the closing batches are built from as the store is now. Lock held. */
+  const closingOf = async (snap: Snapshot, person: string): Promise<Closing> =>
+    ({ snap, d: device, person, rows: await port.factRows(device), deleted: await port.deletedRows(device), signer, now: port.nowSeconds(), relay: await port.latestRelaySec() });
+  const planned = await port.locked(async (): Promise<{ child: string; items: QueueItem[]; cut: string | undefined; done: string | null } | string> => {
     const snap = port.snapshot();
     const record = snap?.records[snap.records.length - 1];
     if (!snap || !record) return 'no-family';
@@ -473,25 +663,33 @@ export async function runCloseChildDevice(port: RecoveryPort, signer: IdentitySi
     // The save below clears the recovery's pending set in its commit; never one that is waiting for its own cover.
     if (b.by === null && (await port.pending()) !== null) return 'recovery-in-progress';
     // Already removed by the identity (an earlier call stored it and stopped before it forgot its queue items): nothing more to store.
-    if (b.by === 'identity') return { child: b.person, closes: [], done: b.cut ?? '0' };
+    if (b.by === 'identity') return { child: b.person, items: [], cut: undefined, done: b.cut ?? '0' };
     const items: QueueItem[] = [];
     for (let k = 0; ; k++) {
       const item = await port.queue.get(ids.close(device, k));
       if (!item) break;
       items.push(item);
     }
-    const now = port.nowSeconds();
-    const relay = await port.latestRelaySec();
-    if ((await port.queue.get(ids.remove(device))) === null) {
-      await queueClosing(port, { snap, d: device, person: b.person, rows: await port.factRows(device), deleted: await port.deletedRows(device), signer, now, relay }, items);
-      const last = items[items.length - 1];
-      const cut = last ? cutNaming(last.template, signer.pubkey) : lastCut(snap.ledger.chainFor(device, b.person));
-      await port.queue.enqueue(ids.remove(device), 'Remove your old device', removalTemplate(device, cut, clampCreatedAt(now, relay)));
+    const closing = await closingOf(snap, b.person);
+    let removal = await port.queue.get(ids.remove(device));
+    const refused = [...items, removal].some((x) => x?.state === 'rejected');
+    // Not while one of them still waits for the signer: each new plan would be another request on its screen (03 §3). The look before the save sees what came meanwhile.
+    const answered = [...items, removal].every((x) => x === null || x.state === 'signed');
+    if (removal !== null && !refused && answered && opts.dropLater !== true && leavesOut(port, closing, items, tagOf(removal.template, 'cut'))) {
+      const forked = !followsChain(closing, items);
+      await port.forget([ids.remove(device), ...(forked ? items.map((x) => x.id) : [])]);
+      if (forked) items.length = 0;
+      removal = null;
     }
-    return { child: b.person, closes: items.map((x) => x.id), done: null };
+    if (removal === null) {
+      await queueClosing(port, closing, items);
+      removal = await port.queue.enqueue(ids.remove(device), 'Remove your old device', removalTemplate(device, cutAfter(closing, items), clampCreatedAt(closing.now, closing.relay)));
+    }
+    return { child: b.person, items, cut: tagOf(removal.template, 'cut'), done: null };
   });
   if (typeof planned === 'string') return planned === 'child-tier-missing' ? { ok: false, reason: planned, final: true } : failC(planned);
-  const { child, closes, done } = planned;
+  const { child, items, cut: plannedCut, done } = planned;
+  const closes = items.map((x) => x.id);
   if (done !== null) {
     await port.locked(() => port.forget([...closes, ids.remove(device)]));
     return { ok: true, cut: done, batches: 0 };
@@ -509,6 +707,8 @@ export async function runCloseChildDevice(port: RecoveryPort, signer: IdentitySi
   const removal = await port.queue.get(ids.remove(device));
   if (removal?.state === 'rejected') return failC('signer-refused');
   if (!removal || removal.state !== 'signed' || !removal.signed) return failC('waiting-for-signer');
+  // A later call has queued the removal again at a further cut while this one waited: that one goes on with it.
+  if (tagOf(removal.template, 'cut') !== plannedCut) return failC('more-to-close');
   const rm = removal.signed;
   const last = signed[signed.length - 1];
   const cut = tagOf(rm, 'cut') ?? '';
@@ -517,12 +717,18 @@ export async function runCloseChildDevice(port: RecoveryPort, signer: IdentitySi
     await port.locked(() => port.forget([...closes, ids.remove(device)]));
     return { ok: false, reason: 'cut-mismatch', final: true };
   }
+  if (opts.beforeStore !== undefined && !(await opts.beforeStore())) return failC('more-to-close');
   return port.locked(async (): Promise<CloseChildResult> => {
-    if (!port.snapshot()) return failC('no-family');
+    const snap = port.snapshot();
+    if (!snap) return failC('no-family');
     if ((await port.pending()) !== null) return failC('recovery-in-progress');
+    // What arrived while the signer was asked: the next call closes over it. Judged against the batches this call is about to store, whatever the queue holds by now.
+    if (opts.dropLater !== true && leavesOut(port, await closingOf(snap, child), items, cut)) return failC('more-to-close');
     // spec 06 §4 batch row: the closing batches sit in the child's `own` tier, carried by this guardian's device; spec 06 §4 device row: the removal is an edit of the child's device item.
     const reqs: SaveRequest[] = signed.map((b) => ({ vaultOwner: child, tierName: 'own', content: { type: 'batch', item: b.id.slice(0, 32), op: 'create', set: { batch: embed(b) } } }));
     reqs.push({ vaultOwner: child, tierName: 'own', content: { type: 'device', item: deviceItemId(device), op: 'edit', set: { removal: { by: 'identity', cut, event: embed(rm) } } } });
+    const under = port.epochNow(child, 'own');
+    reqs.push(...readableCopies(child, 'own', verifySignedEvent(rm)!, device, cut, bindingEpochs(snap, await port.allRows(), device, child).filter((epoch) => epoch !== under)));
     const saved = await port.save([], reqs);
     if (!saved.ok) {
       await port.forget([...closes, ids.remove(device)]);
@@ -537,17 +743,18 @@ export async function runCloseChildDevice(port: RecoveryPort, signer: IdentitySi
 
 /**
  * The person asked to try again (spec 03 §3: a refusal is retried only then, and a new template is built only then; review G1-01): forgets this signer's
- * refused recovery, close-child and self-binding items, so the next `recover`, `closeChildDevice` or `selfBind` builds them anew and asks again. A refused
+ * refused recovery, close-child and self-binding items, and this device's own refused batch, so the next `recover`, `closeChildDevice`, `selfBind` or `requestBatch` builds them anew and asks again. A refused
  * closing batch takes the later closing batches of its chain and the removal with it (each names the one before); a refused removal goes alone (it is
- * rebuilt at the same cut); a refused cover or self-binding goes alone (it is rebuilt over the kept sealed facts). Nothing else is touched or asked.
+ * rebuilt at the same cut); a refused cover or self-binding goes alone (it is rebuilt over the kept sealed facts). While this device is bound to nobody, so are the removals a recovery has signed
+ * before it begins (`confirmRemovals`), and so they are while a restore or a new sign-in isn't over yet (`finishing`): it saves them once it is bound, and waits for them. Nothing else is touched or asked.
  */
-export async function retryRefusedRecovery(port: RecoveryPort): Promise<void> {
+export async function retryRefusedRecovery(port: RecoveryPort, finishing = false): Promise<void> {
   await port.locked(async () => {
-    const items = await port.queue.list();
+    const items = await port.queue.list(), bound = port.snapshot()?.ledger.devices.get(port.device)?.person === port.person;
     const close = /^recover:([0-9a-f]{64}):close(?::(\d+))?$/;
     const drop = new Set<string>();
     for (const item of items) {
-      if (item.state !== 'rejected' || !/^(?:recover|selfbind):/.test(item.id)) continue;
+      if (item.state !== 'rejected' || !(bound && !finishing ? /^(?:recover|selfbind|batch):/ : /^(?:recover|selfbind|batch|readable-removal):/).test(item.id)) continue;
       drop.add(item.id);
       const m = close.exec(item.id);
       if (!m) continue;
@@ -587,6 +794,6 @@ export async function runSelfBind(port: RecoveryPort, signer: IdentitySigner, op
  * the identity `signer`, then bind this device to itself. Returns `waiting-for-signer` until every signature is in; call
  * again (on foreground, reconnect, or every 30 s while visible) to continue. Nothing is stored before then.
  */
-export function recover(f: Fathom, deps: { signer: IdentitySigner; label?: string; platform?: string; replaces?: readonly string[] }): Promise<RecoverResult> {
-  return f.recover(deps.signer, { label: deps.label, platform: deps.platform, replaces: deps.replaces });
+export function recover(f: Fathom, deps: { signer: IdentitySigner; label?: string; platform?: string; replaces?: readonly string[]; stay?: readonly string[] }): Promise<RecoverResult> {
+  return f.recover(deps.signer, { label: deps.label, platform: deps.platform, replaces: deps.replaces, stay: deps.stay });
 }

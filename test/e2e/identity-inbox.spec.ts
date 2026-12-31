@@ -8,6 +8,7 @@ import { tempDir } from './fixtures/exports';
 import { createRelay, type RelayFixture } from './fixtures/relay';
 import { makeSyncFamilyFixture } from './fixtures/sync-family';
 import { selfSignedTls } from './fixtures/tls';
+import { pressRestoreIt, restoreOver } from './helpers';
 
 // Spec 05 §6 identity inbox (M4 task 5b review): one browser of a family in mode 2 on three fixture relays. The live lane holds device sockets on all three, so each
 // identity read must wait for the pool's fourth slot in turn. Gift wraps to the person's identity sit only on relays 2 and 3: relay 2 has no NIP-77 (the inbox pages
@@ -67,7 +68,7 @@ test.beforeAll(async ({ browser }) => {
   page.on('console', (message) => { if (message.type() === 'error') problems.push(`console: ${message.text()}`); });
   const dir = tempDir('identity-inbox');
   mkdirSync(dir, { recursive: true });
-  const fixture = await makeSyncFamilyFixture(dir, 'seed.fathom', { relays: relays.map((relay) => relay.endpoint), otherDevice: getPublicKey(generateSecretKey()), facts: 1 });
+  const fixture = await makeSyncFamilyFixture(dir, 'seed.fathom', { relays: relays.map((relay) => relay.endpoint), facts: 1 });
   await page.goto('/');
   await page.getByRole('link', { name: 'Set up Fathom' }).click();
   await page.getByRole('button', { name: 'Yes, I have' }).click();
@@ -76,8 +77,9 @@ test.beforeAll(async ({ browser }) => {
   await chooser.setFiles(fixture.path);
   await expect(page.getByText(/\.fathom \(/)).toBeVisible();
   await page.getByRole('button', { name: 'Restore', exact: true }).click();
+  await pressRestoreIt(page); // how old the backup is (05 §9)
   await expect(page.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
-  await expect(page.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0, { timeout: 60_000 });
+  await restoreOver(page);
 });
 test.afterAll(async () => {
   await context?.close().catch(() => {});
@@ -100,12 +102,8 @@ test('reads the person\'s gift wraps from every relay on the identity connection
   // is slow, not lost, by design (spec 05 §6), and a test demanding no skip would flake on a legitimately busy slot.
   await page.goto('/settings/sync').catch(() => {});
   const syncNow = page.getByRole('button', { name: /Sync now/ });
-  // Sync now is drawn a moment after the page loads, and the family's offer to list a new device may be open over it, so this waits for it rather than asking once whether it is there yet.
-  await expect(async () => {
-    const offer = page.getByRole('dialog');
-    if (await offer.isVisible()) await offer.getByRole('button', { name: 'Cancel', exact: true }).click({ timeout: 2_000 });
-    await syncNow.first().click({ timeout: 2_000 });
-  }).toPass({ timeout: 60_000 });
+  // Sync now is drawn a moment after the page loads.
+  await syncNow.first().click({ timeout: 60_000 });
   await expect.poll(async () => { const ids = await storedIds(); return [ids.includes(paged.id), ids.includes(late.id)]; }, SLOW).toEqual([true, true]);
   // Every relay was read for the person's wraps, only ever on a connection that never authenticated: relay 2 refused the comparison and was paged; relay 3 compared.
   for (const relay of relays) expect(identityReads(relay).length).toBeGreaterThan(0);
@@ -113,6 +111,6 @@ test('reads the person\'s gift wraps from every relay on the identity connection
   expect(identityReads(relays[1]!).some((read) => read.kind === 'REQ')).toBe(true);
   expect(identityReads(relays[2]!).map((read) => read.kind)).toContain('NEG-OPEN');
   // The device's own wrap reads did authenticate (the live lane's device-wrap REQ), so the separation is real.
-  expect(relays.some((relay) => relay.connections.some((connection) => connection.authenticated.size > 0))).toBe(true);
+  await expect.poll(() => relays.some((relay) => relay.connections.some((connection) => connection.authenticated.size > 0)), SLOW).toBe(true);
   expect(problems).toEqual([]);
 });

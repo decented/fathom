@@ -138,3 +138,64 @@ test('first run as a family: add a child with a profile; the guardian sees the c
   await expect(page.getByRole('link', { name: /Sam day/ })).toBeVisible();
   await expect(page.getByText('Mum private')).toHaveCount(0);
 });
+
+/** The test signer answers with "Allow always" off, from before the first pairing: its page handle is changed as it appears. */
+async function allowAlwaysOff(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    Object.defineProperty(globalThis, '__fathomTestSigner', {
+      configurable: true,
+      set(handle: { fake: { setAllowAlways(on: boolean): void } }) {
+        handle.fake.setAllowAlways(false);
+        Object.defineProperty(globalThis, '__fathomTestSigner', { value: handle, configurable: true, writable: true });
+      },
+    });
+  });
+}
+
+test('Cancel works while "Allow always" is off, and while a check waits for a Signet that does not answer', async ({ page }) => {
+  await allowAlwaysOff(page);
+  await page.goto('/');
+  for (const asleep of [false, true]) {
+    await page.getByRole('link', { name: 'Set up Fathom' }).click();
+    await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible({ timeout: 45_000 });
+    if (asleep) {
+      await page.evaluate(() => { (globalThis as unknown as { __fathomTestSigner: { fake: { asleep(): void } } }).__fathomTestSigner.fake.asleep(); });
+      await page.getByRole('button', { name: 'Try again' }).click();
+      await expect(page.getByRole('status').filter({ hasText: 'Checking that Signet will answer' })).toBeVisible();
+    }
+    await page.getByRole('button', { name: /Cancel/ }).click();
+    await expect(page.getByRole('heading', { level: 1, name: 'Welcome to Fathom' })).toBeVisible({ timeout: 45_000 });
+    // What was made is gone, and how to disconnect it in Signet is on the screen.
+    await expect(page.getByText('Set-up not finished')).toHaveCount(0);
+    await expect(page.getByText(/npub1/).first()).toBeVisible();
+    await expect(page.getByText('Nothing was saved')).toHaveCount(0);
+  }
+});
+
+test('a set-up left half-way shows on the welcome screen, and an identity already on the device leads to the list of people', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('link', { name: 'Set up Fathom' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Have you used Fathom before?' })).toBeVisible({ timeout: 45_000 });
+  await page.goto('/setup');
+  await expect(page.getByRole('heading', { level: 1, name: 'Welcome to Fathom' })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 2, name: 'Set-up not finished' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /^Remove set-up/ })).toBeVisible();
+  // The same Signet signs in again.
+  await page.getByRole('link', { name: 'Set up Fathom' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Already set up on this device' })).toBeVisible({ timeout: 45_000 });
+  await page.getByRole('button', { name: 'Show the list of people' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Who is using Fathom?' })).toBeVisible({ timeout: 45_000 });
+  await page.getByRole('button', { name: /^Continue set-up/ }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Have you used Fathom before?' })).toBeVisible();
+});
+
+test('"Add another device" says to turn on sync first, and leads to Storage', async ({ page }) => {
+  await firstRun(page, { name: 'Rowan' });
+  await nav(page, '/settings');
+  await page.locator('a[href="/settings/device-setup"]').first().click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Add another device' })).toBeFocused();
+  await expect(page.getByText('Turn on sync first, in Settings, Storage. A new device gets your data through sync.', { exact: true })).toBeVisible();
+  await expect(page.getByText('Setup has paused', { exact: false })).toHaveCount(0);
+  await page.locator('main a[href="/settings/storage"]').click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Storage', exact: true })).toBeVisible();
+});

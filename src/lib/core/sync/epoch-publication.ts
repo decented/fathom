@@ -68,7 +68,7 @@ export async function inspectCurrentEpochPublication(deps: Deps,
     const rows = captureEpochFanoutRows(await storeReads.rows(), check), held = inspectEpochHeld(rows, check);
     const barriers = async (): Promise<DeletedRow[]> => {
       const raw = await storeReads!.barriers(); check();
-      if (!Array.isArray(raw) || raw.length > 16384) fail('invalid-local-state');
+      if (!Array.isArray(raw)) fail('invalid-local-state'); if (raw.length > 16384) fail('scope-too-large');
       const count = raw.length, owned: DeletedRow[] = [];
       for (let i = 0; i < count; i++) {
         const { type, id, author, c, l, at, cause } = raw[i]!; check();
@@ -194,6 +194,7 @@ export async function inspectCurrentEpochPublication(deps: Deps,
     return { kind: 'refused', reason: error instanceof PublicationError ? error.reason
       : error instanceof EpochTrialHold ? 'state-not-ready'
       : error instanceof EpochFanoutInventoryError && error.reason === 'sender-not-bound' ? 'sender-not-bound'
+      : (error instanceof EpochFanoutInventoryError || error instanceof EpochFanoutStoreError || error instanceof DeviceEpochEnvelopeError) && error.reason === 'scope-too-large' ? 'scope-too-large'
       : error instanceof EpochFanoutStoreError && error.reason === 'storage-error' || error instanceof DeviceEpochEnvelopeError && error.reason === 'storage-error' ? 'storage-error'
       : error instanceof EpochFanoutInventoryError || error instanceof EpochFanoutEvidenceError || error instanceof EpochFanoutStoreError
         || error instanceof DeviceEpochEnvelopeError || error instanceof MetaSealError ? 'invalid-local-state' : 'storage-error' };

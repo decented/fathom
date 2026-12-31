@@ -1,5 +1,6 @@
 import { compareFacts, HEX32, HEX64, itemKey, newId, type FactType, type Rng, type SaveRequest, type Snapshot } from '../../core';
 import { addDays, expandEvent, isCalendarDate, validateCalendarEvent, type CalendarEvent, type CalendarTime, type EventOverride } from '../../core/calendar';
+import { purgeIds } from '../../core/model/dropped';
 import { PURGE_IDS_MAX } from '../log/requests';
 
 export interface CalendarValues {
@@ -121,7 +122,7 @@ export function editCalendarRequest(snap: Snapshot, viewer: string, owner: strin
 }
 
 export function purgeRequests(snap: Snapshot, owner: string, id: string, type: FactType, tierId: string, rng: Rng): SaveRequest[] {
-  const ids = [...snap.ledger.facts.values()].filter((f) => f.vaultOwner === owner && f.content.item === id && f.content.type === type && f.content.op !== 'tombstone' && !snap.model.deleted.has(f.id)).map((f) => f.id);
+  const ids = purgeIds(snap, owner, id, type);
   const out: SaveRequest[] = [];
   for (let i = 0; i < ids.length; i += PURGE_IDS_MAX) out.push({ vaultOwner: owner, tierName: 'audience', tierId, content: { type: 'purge', item: newId(rng), op: 'create', set: { item: id, ids: ids.slice(i, i + PURGE_IDS_MAX) } } });
   return out;

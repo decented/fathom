@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { journalPayload, journalReply, type JournalTask, type JournalReply } from '../../ai/journal';
+  import { suggestion } from '../../ai/suggestion';
   import type { Choice, Selection } from '../../ai/models';
   import type { EntryEditor, EditorMedia } from './editor.svelte';
   import { journalInput } from './journal-input';
@@ -11,7 +12,7 @@
   import { todayLocal } from './browser';
   import { checkedHere, describe, modelSettings, resolveCurrent } from '../settings/model-access';
   import { checkTextModel, modelJob } from '../settings/model-client';
-  import { accountUsage, budgetAvailable, estimateTokens } from '../settings/model-budget';
+  import { budgetAvailable, countedRequest } from '../settings/model-budget';
 
   let { editor, feature, clip }: { editor: EntryEditor; feature: JournalTask | 'transcribe'; clip?: EditorMedia } =
     $props();
@@ -146,32 +147,28 @@
         if (!bytes || !dispatch()) throw Error();
         const audio = new Blob([bytes as BlobPart], { type: selectedClip.ref.mime });
         bytes.fill(0);
-        const response = await modelJob({ ...common, task, clip: audio }, controller.signal, dispatch);
-        if (!authorised() || !('text' in response)) return;
-        await accountUsage(s, estimateTokens(response.tokens, response.text.length), day);
-        if (authorised()) transcript = response.text;
+        const response = await countedRequest(s, day, 0, (sent) =>
+          modelJob({ ...common, task, clip: audio }, controller.signal, dispatch, sent),
+        );
+        if (authorised() && 'text' in response) transcript = response.text;
       } else {
         if (!data) return;
-        const response = await modelJob(
-          { ...common, task: 'journal', feature: task, input: data },
-          controller.signal,
-          dispatch,
+        // Measured before it goes: the writing may have changed by the time the reply is dropped.
+        const characters = JSON.stringify(payload(ref)).length;
+        const response = await countedRequest(s, day, characters, (sent) =>
+          modelJob({ ...common, task: 'journal', feature: task, input: data }, controller.signal, dispatch, sent),
         );
         if (!authorised() || !('text' in response)) return;
-        await accountUsage(
-          s,
-          estimateTokens(response.tokens, JSON.stringify(payload(ref)).length + response.text.length),
-          day,
-        );
-        if (!authorised()) return;
-        const result = journalReply(task, response.text, data);
+        const result = suggestion(() => journalReply(task, response.text, data));
+        // Dropped without a word (spec 12 §4), but the other model is offered, as after a failure.
+        if (!result) { failed = true; return; }
         const sealed = result.concern
           ? await s.fathom().prepareJournalConcern({ entry: editor.id, note: result.concern }, task)
           : undefined;
         if (!authorised() || (result.concern && !sealed)) throw Error();
         result.concern = null;
         editor.rememberJournalUse(sealed ?? undefined);
-        if (task === 'log_turn') await editor.applyJournal(result);
+        if (task === 'log_turn') await editor.applyJournal(result, authorised);
         else proposed = result;
       }
     } catch {

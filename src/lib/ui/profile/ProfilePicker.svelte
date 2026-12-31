@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { openableProfiles } from './openable-profiles';
+  import PartFailed from '../shell/PartFailed.svelte';
+  import { notInFamily, openableProfiles } from './openable-profiles';
   import PersonCounter from '../PersonCounter.svelte';
   import { t } from '../t';
   import { shell } from '../shell/shell.svelte';
@@ -11,8 +12,11 @@
   // A profile whose forgotten-lock re-key is under way cannot be opened meanwhile (spec 15 §4): it is shown with the re-key, to continue, not as someone to pick.
   const pending = $derived(shell.snap.profiles.filter(p => Object.hasOwn(p, 'deviceSetup')));
   const unfinished = $derived(shell.snap.unfinished);
+  // One a given-up add left (spec 01 §5) is still someone's to open: it holds what the child wrote. No family is open here to ask, so its mark alone says so.
   const profiles = $derived(openableProfiles(shell.snap));
 </script>
+
+<svelte:head><title>{t('profile.pickerTitle')}</title></svelte:head>
 
 <main class="picker">
   <RemovedNotice />
@@ -24,11 +28,12 @@
           <button type="button" class="person" data-colour={p.colour} onclick={() => void shell.choose(p.id)}>
             <PersonCounter colour={p.colour} />
             <span class="name">{p.name}</span>
+            {#if notInFamily(p)}<span class="hint">{t('profile.leftHint')}</span>{/if}
             {#if p.lock !== 'none'}
               <span class="hint">{t('profile.locked')}</span>
             {/if}
           </button>
-          {#if p.role === 'child'}<p class="child-space">{t('profile.childSpace', { child: p.name })}</p>{/if}
+          {#if p.role === 'child'}<p class="child-space">{t(notInFamily(p) ? 'profile.leftNote' : 'profile.childSpace', { child: p.name })}</p>{/if}
         </li>
       {/each}
     </ul>
@@ -58,6 +63,8 @@
       <p role="status">{t('common.loading')}</p>
     {:then panel}
       <panel.default setups={unfinished} />
+    {:catch}
+      <PartFailed />
     {/await}
   {/if}
 </main>
@@ -73,6 +80,7 @@
     margin: 0;
     padding: 0;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 0.75rem;
   }
   .person {

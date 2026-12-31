@@ -81,10 +81,13 @@ it('public session stop retains Core and ordinary signing readiness until actual
   await stopping; await h.observations[0]; expect(done).toBe(true); session.requestOutbox(); await actualEntry(h.attachments, 2);
 });
 it('requires explicit intent and the actual signed mode2 record before loading and ACKing original wire', async () => {
-  const h = await runtimeOutboxFixture(cleanup, 1), t = h.tab(), session = await t.open();
-  session.requestOutbox(); await turn(); expect(h.attachments).toEqual([]); await h.mode(session.fathom(), 2); await actualEntry(h.attachments, 1);
-  const event = await h.save(session), counter = await h.stores.mum.meta(META.counter); await until(async () => (await h.stores.mum.outbox()).find(row => row.ref === event.id)?.relays[RELAY]?.state === 'ok');
-  expect(h.sends.at(-1)!.input.payload).toEqual({ kind: 'event', eventId: event.id, wire: wireJson(event) }); expect(await h.stores.mum.meta(META.counter)).toBe(counter);
+  const h = await runtimeOutboxFixture(cleanup, 1), t = h.tab(), session = await t.open(), held = [...session.snapshot()!.ledger.facts.values()];
+  session.requestOutbox(); await turn(); expect(h.attachments).toEqual([]); expect(h.sends).toEqual([]); await h.mode(session.fathom(), 2); await actualEntry(h.attachments, 1);
+  const event = await h.save(session), counter = await h.stores.mum.meta(META.counter); await until(async () => (await h.stores.mum.outbox()).filter(row => row.relays[RELAY]?.state === 'ok').length > held.length);
+  // Sync was on, off and is on again here, so what this device held before goes out as well (05 §1): its devices and batches, each once, and nothing else beside the new entry.
+  expect(new Set(held.map(fact => fact.content.type))).toEqual(new Set(['device', 'batch']));
+  expect(h.sends.map(({ input: { payload } }) => payload.kind === 'event' ? payload.eventId : payload.kind).sort()).toEqual([event.id, ...held.map(fact => fact.id)].sort());
+  expect(h.sends.map(send => send.input.payload)).toContainEqual({ kind: 'event', eventId: event.id, wire: wireJson(event) }); expect(await h.stores.mum.meta(META.counter)).toBe(counter);
   await t.runtime.closeProfile(); await h.observations[0]; expect(h.errors).toEqual([]);
 });
 it.each(['hidden', 'offline'] as const)('defers the actual loader getter while %s and revokes a pending send on loss', async gate => {

@@ -1,4 +1,7 @@
-import { itemKey, MAX_CONTENT_CHARS, newId, type Rng, type SaveRequest, type Snapshot, type TierName } from '../../core';
+import { type FactType, itemKey, MAX_CONTENT_CHARS, newId, type Rng, type SaveRequest, type Snapshot, type TierName } from '../../core';
+import { purgeIds } from '../../core/model/dropped';
+import { keptRequests } from '../../core/model/kept';
+import type { LedgerFact } from '../../core/model/ledger';
 
 // What the entry editor saves (spec 07 §3, §4, §6; 08 §4; 06 §4). Pure: it builds the `SaveRequest`s, the screen hands them to
 // `Fathom.saveMany`. An entry's blobs travel on its request, so they are stored in the same commit as the fact that cites them (05 §5).
@@ -36,7 +39,7 @@ const isChild = (snap: Snapshot, owner: string): boolean => snap.ledger.record.c
 
 /**
  * The tier an entry lives in (spec 08 §4, 06 §4 entry row): a child's `own`; an adult's `private`, or `family` when it links to a
- * project the adult has shared ("an entry linked to both a shared and a private project lives under `family`").
+ * project the adult has shared ("an entry linked to both a shared and a private project lives under `family`"), unless the person keeps it private (`editEntryRequests`).
  */
 export function entryTier(snap: Snapshot, owner: string, sharedProjectLinked: boolean): TierName {
   if (isChild(snap, owner)) return 'own';
@@ -106,6 +109,15 @@ export function newEntryRequests(args: { snap: Snapshot; owner: string; id: stri
 /** Spec 06 §4 purge row: `ids` holds at most 500 event ids (about 33 KB of JSON, far under the size cap). */
 export const PURGE_IDS_MAX = 500;
 
+/** What a move's purge names (core/model/dropped.ts), as purge requests of at most `PURGE_IDS_MAX` ids each (spec 06 §4 purge row), in the new tier. */
+export function purgeRequests(snap: Snapshot, owner: string, id: string, type: FactType, tier: TierName, rng: Rng, ending?: readonly LedgerFact[]): SaveRequest[] {
+  const old = purgeIds(snap, owner, id, type, ending);
+  const out: SaveRequest[] = [];
+  for (let i = 0; i < old.length; i += PURGE_IDS_MAX)
+    out.push({ vaultOwner: owner, tierName: tier, content: { type: 'purge', item: newId(rng), op: 'create', set: { item: id, ids: old.slice(i, i + PURGE_IDS_MAX) } } });
+  return out;
+}
+
 const sameList = (a: readonly unknown[], b: readonly unknown[]): boolean => JSON.stringify(a) === JSON.stringify(b);
 
 /** What an edit form opened with: a save writes only the fields the person changed from these, so a change made on another device meanwhile is never put back (R9-01). */
@@ -115,7 +127,7 @@ export type EntryBase = Pick<EntryValues, 'date' | 'title' | 'text' | 'media' | 
  * Edits an entry (spec 07 §6: the owner, at any time; an edit is a new fact). Only the changed keys go in `set`, and `null` clears
  * an optional one. When the new links change the tier (an adult's entry now linked to a shared project, or no longer), the entry is
  * moved the way 08 §4 moves a shared project's items (the links it will have decide: the form's if the person changed them, else the entry's now): a fresh `create` under the new tier with the current fields, then a `purge` of its
- * old events, in one write. Returns no requests when nothing changed. With `base` (the values the form opened with, R9-01) a field counts as
+ * old events, in one write. A private entry is never moved to the family but by a link to a shared project that it hasn't yet, and not even then with `keepPrivate`: it is then a private entry in a shared project. Returns no requests when nothing changed. With `base` (the values the form opened with, R9-01) a field counts as
  * changed only when it differs from `base` as well as from the entry now, so what another device changed meanwhile stays.
  */
 export function editEntryRequests(args: {
@@ -128,6 +140,7 @@ export function editEntryRequests(args: {
   /** Whether a project is shared (its items go in the family tier, 08 §4). */
   isShared: (projectId: string) => boolean;
   base?: EntryBase;
+  keepPrivate?: boolean;
   rng: Rng;
 }): SaveRequest[] {
   const { snap, owner, id, values, blobs, newProjects, rng, base } = args;
@@ -157,7 +170,8 @@ export function editEntryRequests(args: {
   // The tier follows the links the entry will have (review V-ui): the form's when the person changed them, otherwise the entry's as it is now, as to-dos and
   // projects do, so a link changed on another device never leaves the tier and the links disagreeing.
   const links = changed.projects ? projectIds : rawProjects.filter((value): value is string => typeof value === 'string');
-  const next = entryTier(snap, owner, links.some((value) => args.isShared(value)));
+  const follows = entryTier(snap, owner, links.some((value) => args.isShared(value))), linked = links.some((value) => !rawProjects.includes(value) && args.isShared(value));
+  const next = was === 'private' && follows === 'family' && (!linked || args.keepPrivate) ? was : follows;
 
   if (next !== was) {
     // Move: every current field carries over (turns, summary and so on), the changed ones replaced, cleared ones left out (never null).
@@ -180,12 +194,9 @@ export function editEntryRequests(args: {
       if (projectIds.length > 0) full.project_ids = projectIds;
       else delete full.project_ids;
     }
-    // Every old fact is purged (review L5): a purge names at most PURGE_IDS_MAX ids (06 §4), so a long history takes several, one saveMany.
-    const old = [...(snap.model.items.get(itemKey(owner, id, 'entry'))?.result.state?.factIds ?? [])];
-    const purges: SaveRequest[] = [];
-    for (let i = 0; i < old.length; i += PURGE_IDS_MAX)
-      purges.push({ vaultOwner: owner, tierName: next, content: { type: 'purge', item: newId(rng), op: 'create', set: { item: id, ids: old.slice(i, i + PURGE_IDS_MAX) } } });
-    return [...projectReqs, { vaultOwner: owner, tierName: next, content: { type: 'entry', item: id, op: 'create', set: full }, ...attach }, ...purges];
+    // Every fact of the old version is purged (review L5): a purge names at most PURGE_IDS_MAX ids (06 §4), so a long history takes several, one saveMany.
+    const purges = purgeRequests(snap, owner, id, 'entry', next, rng);
+    return [...projectReqs, ...keptRequests(snap, owner, id, 'entry'), { vaultOwner: owner, tierName: next, content: { type: 'entry', item: id, op: 'create', set: full }, ...attach }, ...purges];
   }
 
   const set: Record<string, unknown> = {};

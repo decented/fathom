@@ -4,7 +4,8 @@ import { type DraftBody } from '../../app/drafts';
 import type { ProfileSession } from '../../app/runtime';
 import { HEX32, HEX64, itemKey, newId, type Snapshot } from '../../core';
 import { startRecording, type RecordingSession } from '../../platform/browser/capture';
-import { pickFiles } from '../../platform/browser/files';
+import { type FileLike, pickFiles } from '../../platform/browser/files';
+import { clearCameraPhotos } from '../../platform/camera-photos';
 import {
   assertRoomFor,
   bytesSource,
@@ -22,8 +23,13 @@ import {
 import { entryDetail, projects, type MediaRef } from '../../views';
 import type { BlobSource } from './blob';
 import { logPlatform, todayLocal } from './browser';
+import { droppedPhotos } from './drop';
 import { mediaErrorMessage, saveErrorMessage } from './errors';
-import { deleteEntryRequest, editEntryRequests, type EntryBase, entryGone, type EntryValues, newEntryRequests, nearCap, type NewProject, rawFields } from './requests';
+import { leaveBlocked } from './leave';
+import type { UnderWay } from '../shell/under-way';
+import { deleteEntryRequest, editEntryRequests, type EntryBase, entryGone, entryTier, type EntryValues, newEntryRequests, nearCap, type NewProject, rawFields } from './requests';
+import { saveShown } from '../share/ask';
+import { type Shown, shownItem, tierReaders } from '../share/widening';
 import { t } from '../t';
 import { nextPrompt, treeTurns, type TreeContext, type TreePrompt } from '../../core/tree';
 import { type GuideDraft, promptText, readGuideDraft } from './guidance';
@@ -74,6 +80,8 @@ export interface EditorInit {
    * put back (R9-01). A resumed draft carries it from the draft; absent (a fresh edit, or a draft from before it was kept) the baseline above is used.
    */
   opened?: EntryBase;
+  /** Who the person was told can read the entry when it was opened or begun, and what it held then (08 §4 "The question"). A draft carries it; one from before it was kept says nobody, so its save asks. */
+  shown?: Shown;
   /** Set by `initFromDraft`: this editor was started from a stored draft, which `drafts.track` then counts as written (spec 07 §7). */
   resumedDraft?: boolean;
 }
@@ -96,6 +104,9 @@ export function shownMedia(ref: MediaReference): MediaRef {
     ...(ref.transcript !== undefined ? { transcript: ref.transcript } : {}),
   };
 }
+
+/** An entry that was deleted while its edit was open. */
+class Gone extends Error {}
 
 const cites = (ref: MediaReference): string[] => [ref.sha256, ...(ref.poster ? [ref.poster.sha256] : [])];
 
@@ -139,9 +150,17 @@ export class EntryEditor {
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
 
   private rec: RecordingSession | null = null;
+  /** Replies that wait until nothing is under way (`letOn`). */
+  private waiting: (() => void)[] = [];
+  /** The files being made ready. Each belongs to a round; `dropUnfinished` starts a new one, and what an older round still brings is thrown away. */
+  private readonly jobs = new Set<Promise<void>>();
+  private round = 0;
+  /** The last thing added or recorded could not be kept (its reason is in `error`). */
+  private mediaFailed = false;
   private untrack: (() => void) | null = null;
   private readonly base: string;
   private readonly opened: EntryBase;
+  private shown: Shown;
   private readonly resumedHashes: string[] | null;
   private disposed = false;
 
@@ -175,7 +194,23 @@ export class EntryEditor {
     this.base = this.baseKey(init.base ?? init);
     const from = init.base ?? init;
     this.opened = init.opened ?? { date: from.date ?? this.date, title: from.title ?? '', text: from.text ?? '', media: (from.media ?? []).map((m) => m.ref), projectIds: [...(from.projectIds ?? [])], ...(from.turns ? { turns: [...from.turns] } : {}) };
+    this.shown = init.shown ?? (init.resumedDraft === true || init.kind === 'edit' ? { item: init.id, readers: [], facts: [] } : this.showing());
     this.resumedHashes = init.resumedDraft === true ? this.media.flatMap((m) => m.blobs.map((b) => b.sha256)) : null;
+  }
+
+  /** Who will read a new entry with the projects chosen now: what the page says beside them. */
+  private showing(): Shown {
+    let readers: string[] = [];
+    try {
+      const snap = this.session.fathom().snapshot();
+      if (snap) readers = tierReaders(snap, this.owner, entryTier(snap, this.owner, this.projectIds.some(this.sharedIn(snap))));
+    } catch { /* the session is closing: nobody was told anything, so a save would ask */ }
+    return { item: this.id, readers };
+  }
+
+  private sharedIn(snap: Snapshot): (id: string) => boolean {
+    const rows = projects(snap, this.owner, this.viewer);
+    return (id) => rows.find((r) => r.id === id)?.shared === true;
   }
 
   private baseKey(v: { date?: string; title?: string; text?: string; media?: EditorMedia[]; projectIds?: string[]; turns?: EntryValues['turns'] }): string {
@@ -211,17 +246,17 @@ export class EntryEditor {
     return {
       kind: this.kind,
       owner: this.owner,
-      fields: { summary:this.summary,suggestedTicks:this.suggestedTicks,...(this.concern ? {concern:this.concern} : {}),date: this.date, title: this.title, text: this.text, mode: this.mode, turns: [...this.turns], eventIds: [...this.eventIds], guide: this.guide, suggestedProjects: [...this.suggestedProjects], projectIds: [...this.projectIds], newProjects: [...this.newProjects], step: this.step, ...(this.kind === 'edit' ? { opened: this.opened } : {}) },
+      fields: { summary:this.summary,suggestedTicks:this.suggestedTicks,...(this.concern ? {concern:this.concern} : {}),date: this.date, title: this.title, text: this.text, mode: this.mode, turns: [...this.turns], eventIds: [...this.eventIds], guide: this.guide, suggestedProjects: [...this.suggestedProjects], projectIds: [...this.projectIds], newProjects: [...this.newProjects], step: this.step, shown: this.shown, ...(this.kind === 'edit' ? { opened: this.opened } : {}) },
       media: this.media.map((m) => ({ ref: m.ref, blobs: m.existing ? [] : m.blobs, cites: cites(m.ref) })),
     };
   }
 
-  /** Stops tracking (writing the last state) and drops any recording. */
+  /** Stops tracking (writing the last state) and drops any recording, and any file not yet ready. */
   dispose(): void {
     this.disposed = true;
     this.clearTickToast();
-    this.rec?.cancel();
-    this.rec = null;
+    this.dropUnfinished();
+    this.letOn();
     this.untrack?.();
     this.untrack = null;
   }
@@ -259,7 +294,7 @@ export class EntryEditor {
   async answerGuide(text: string, choice?: string, finish = false): Promise<void> {
     const guide = this.guide;
     const prompt = this.prompt;
-    if (!guide || !prompt || this.answering || this.busy || this.recording) return;
+    if (!guide || !prompt || this.answering || this.busy || this.starting || this.recording) return;
     this.answering = true;
     this.error = null;
     try {
@@ -284,6 +319,7 @@ export class EntryEditor {
       this.changed();
     } finally {
       this.answering = false;
+      this.letOn();
     }
   }
 
@@ -311,7 +347,22 @@ export class EntryEditor {
     this.changed();
   }
 
-  async applyJournal(reply: JournalReply) {
+  /** While the person records, or a file, an answer or the entry itself is being kept, no answer can be taken and the question may not change under them. */
+  private get occupied(): boolean {
+    return !this.disposed && (this.saving || this.starting || this.recording !== null || this.busy || this.answering);
+  }
+
+  private letOn(): void {
+    if (this.occupied) return;
+    const waiting = this.waiting;
+    this.waiting = [];
+    for (const go of waiting) go();
+  }
+
+  /** Takes in the AI's reply: at once, or when a recording or a file under way is over. `wanted` says, at that moment, whether it still answers what is written. */
+  async applyJournal(reply: JournalReply, wanted: () => boolean = () => true) {
+    while (this.occupied) await new Promise<void>((go) => this.waiting.push(go));
+    if (this.disposed || !wanted()) return;
     const guide=this.guide;
     if(reply.say && guide) {
       if(guide.aiQuestion) this.keepAiAnswer();
@@ -322,7 +373,8 @@ export class EntryEditor {
         this.toDone();
       } else {
         this.step='write';
-        this.guide={...this.guide!,aiQuestion:reply.say,input:''};
+        // Taking the answer above emptied the box. If it was not taken, what is typed stays in it.
+        this.guide={...this.guide!,aiQuestion:reply.say};
       }
     }
     if(reply.title && reply.summary) {
@@ -334,6 +386,7 @@ export class EntryEditor {
   }
 
   async finishGuide(): Promise<void> {
+    if (this.starting || this.recording !== null) return;
     if(this.guide?.aiQuestion) { this.keepAiAnswer(); this.toDone(); return; }
     if (this.prompt && this.guide) await this.answerGuide(this.guide.input, undefined, true);
     else this.toDone();
@@ -452,14 +505,120 @@ export class EntryEditor {
       what === 'files'
         ? await pickFiles(dom, { accept: 'audio/*,video/*', multiple: true })
         : await pickFiles(dom, what === 'camera' ? { accept: 'image/*', capture: 'environment' } : { accept: 'image/*', multiple: true });
-    await this.addFiles(picked);
+    try {
+      await this.addFiles(picked);
+    } finally {
+      // Each file has been read, or could not be: nothing here keeps it.
+      if (what === 'camera') await clearCameraPhotos();
+    }
+  }
+
+  /** Whether photos may be dropped now: on the writing screen, when its own Add a photo button can be pressed. */
+  get canDrop(): boolean {
+    return this.step === 'write' && !this.busy && !this.starting && this.recording === null && !this.saving && !this.disposed;
+  }
+
+  /** Photos dropped on the page (spec 07 §5). Anything else dropped with them is left out, and the person is told. */
+  async drop(files: readonly FileLike[]): Promise<void> {
+    if (!this.canDrop || files.length === 0) return;
+    const { photos, refused } = droppedPhotos(files);
+    this.error = null;
+    await this.addFiles(photos);
+    if (refused && this.error === null) this.error = t('media.errDropPhotos');
+  }
+
+  /** Makes media ready: `busy` until every such piece of work is over, and nothing is added once the person has gone on without it. */
+  private prepare(run: (add: (p: ProcessedMedia) => boolean) => Promise<void>): Promise<void> {
+    const round = this.round;
+    this.busy = true;
+    const job = (async () => {
+      try {
+        await run((p) => {
+          if (round !== this.round) return false;
+          this.add(p);
+          return true;
+        });
+      } catch (e) {
+        if (round === this.round) {
+          this.mediaFailed = true;
+          this.fail(e);
+        }
+      }
+    })().finally(() => {
+      if (round !== this.round) return;
+      this.jobs.delete(job);
+      this.busy = this.jobs.size > 0;
+      this.letOn();
+    });
+    this.jobs.add(job);
+    return job;
+  }
+
+  /**
+   * Finishes what is under way and has it in the stored draft (spec 07 §7): stops a recording, waits until everything is ready, writes the draft. False when any of it
+   * could not be kept; the reason is then on the page.
+   */
+  async keepUnfinished(): Promise<boolean> {
+    await this.stopRecording();
+    while (this.jobs.size > 0) await Promise.all([...this.jobs]);
+    if (this.disposed || this.mediaFailed) return false;
+    return this.keepDraft();
+  }
+
+  /** Has what is written in the stored draft now (spec 07 §7). False when it could not be; the reason is then on the page. */
+  async keepDraft(): Promise<boolean> {
+    // An entry deleted elsewhere has no draft to keep anything in.
+    if (this.goneElsewhere) {
+      this.error = t('editor.deletedElsewhere');
+      return false;
+    }
+    await this.session.drafts.flush(this.id);
+    if (this.disposed) return false;
+    if (this.draftFailed) return false; // the page says so, with a retry
+    if (this.session.drafts.kept(this.id)) return true;
+    this.error = t('drafts.writeFailed');
+    return false;
+  }
+
+  /** What handing the device over would lose (spec 07 §7): a recording, a file not yet ready, or a draft that would not write. Null when there is nothing. */
+  get underWay(): UnderWay | null {
+    const media = leaveBlocked(this);
+    if (!media && !this.draftFailed) return null;
+    return {
+      what: this.recording !== null ? 'recording' : 'work',
+      keep: async () => {
+        if (await (media ? this.keepUnfinished() : this.keepDraft())) return null;
+        return (this.draftFailed ? null : this.error) ?? t('drafts.writeFailed');
+      },
+      drop: () => this.dropUnfinished(),
+    };
+  }
+
+  /** The app is about to lock (spec 07 §7): what is under way goes into the draft while there is still a session to write it. */
+  async keepBeforeLock(): Promise<void> {
+    if (!leaveBlocked(this)) return;
+    const recording = this.recording !== null;
+    if ((await this.keepUnfinished()) && recording && !this.disposed) this.error = t('media.recordingEndedForLock');
+  }
+
+  /** Throws away a recording and any file not yet ready, at once. With `had`, also the media added since those were all there was. */
+  dropUnfinished(had?: ReadonlySet<string>): void {
+    this.round++;
+    this.jobs.clear();
+    this.busy = false;
+    const rec = this.rec;
+    this.rec = null;
+    this.recording = null;
+    rec?.cancel();
+    if (had) this.media = this.media.filter((m) => had.has(m.ref.media_id));
+    this.letOn();
   }
 
   async addFiles(files: readonly FileSource[]): Promise<void> {
     if (files.length === 0) return;
     this.error = null;
-    this.busy = true;
-    try {
+    this.mediaFailed = false;
+    await this.prepare(async (add) => {
       for (const f of files) {
         const type: MediaType | null = mediaTypeOf(f.mime);
         if (type !== null)
@@ -467,44 +626,50 @@ export class EntryEditor {
             this.media.map((m) => m.ref),
             type,
           );
-        this.add(await processFile(f, logPlatform().media));
+        add(await processFile(f, logPlatform().media));
       }
-    } catch (e) {
-      this.fail(e);
-    } finally {
-      this.busy = false;
-    }
+    });
   }
 
   /** Starts recording audio or video (spec 07 §5): the screen is kept awake and the person ends it with "I'm done". */
   async record(kind: 'audio' | 'video'): Promise<void> {
     if (this.rec !== null || this.starting) return;
     this.error = null;
+    this.mediaFailed = false;
     this.starting = true;
+    const step = this.step, round = this.round;
     try {
       assertRoomFor(
         this.media.map((m) => m.ref),
         kind,
       );
       const session = await startRecording(logPlatform().capture, kind, { onTick: (elapsed) => (this.recording = { kind, elapsed }) });
-      if (this.disposed) {
+      // Gone, or moved on to where nothing shows it or stops it: it is let go.
+      if (this.disposed || this.step !== step || this.round !== round) {
         session.cancel();
         return;
       }
       this.rec = session;
       this.recording = { kind, elapsed: 0 };
       session.finished.then(
-        (r) => void this.finishRecording(kind, r),
+        (r) => {
+          if (this.rec === session) void this.finishRecording(kind, r);
+        },
         (e: unknown) => {
+          if (this.rec !== session) return; // dropped already
           this.rec = null;
           this.recording = null;
-          if (!(e instanceof MediaError && e.code === 'Cancelled')) this.fail(e);
+          this.letOn();
+          if (e instanceof MediaError && e.code === 'Cancelled') return;
+          this.mediaFailed = true;
+          this.fail(e);
         },
       );
     } catch (e) {
       this.fail(e);
     } finally {
       this.starting = false;
+      this.letOn();
     }
   }
 
@@ -524,18 +689,13 @@ export class EntryEditor {
   private async finishRecording(kind: 'audio' | 'video', r: { bytes: Uint8Array; mime: string; durationS: number; stoppedBy: string }): Promise<void> {
     this.rec = null;
     this.recording = null;
-    this.busy = true;
-    try {
+    await this.prepare(async (add) => {
       const deps = logPlatform().media;
       const src = bytesSource(kind === 'audio' ? 'voice-note' : 'video', r.mime, r.bytes);
-      this.add(kind === 'audio' ? await processAudio(src, deps, r.durationS) : await processVideo(src, deps, r.durationS));
+      const added = add(kind === 'audio' ? await processAudio(src, deps, r.durationS) : await processVideo(src, deps, r.durationS));
       // A recording that ended itself (its microphone went away) is kept, and the person is told it did not end as they chose.
-      if (r.stoppedBy === 'lost') this.error = t('media.recordingEndedItself');
-    } catch (e) {
-      this.fail(e);
-    } finally {
-      this.busy = false;
-    }
+      if (added && r.stoppedBy === 'lost') this.error = t('media.recordingEndedItself');
+    });
   }
 
   // ---- the done screen (spec 07 §3) --------------------------------------------------------------------------------------------
@@ -545,9 +705,14 @@ export class EntryEditor {
     return this.text.trim() !== '' || this.title.trim() !== '' || this.media.length > 0 || this.turns.some((t) => t.from === 'person' && t.text.trim() !== '');
   }
 
-  /** The date is a real date, today or earlier (spec 07 §2). */
+  /** The date is a real date, today or earlier (spec 07 §2). An edit may keep the date it opened with: an entry written further east can be dated tomorrow here. */
   get dateOk(): boolean {
-    return /^\d{4}-\d{2}-\d{2}$/.test(this.date) && this.date <= todayLocal();
+    return /^\d{4}-\d{2}-\d{2}$/.test(this.date) && (this.date <= todayLocal() || (this.kind === 'edit' && this.date === this.opened.date));
+  }
+
+  /** The latest date the picker offers: today, or the later date an edit opened with, so that the form does not refuse what `dateOk` accepts. */
+  latestDate(today: string): string {
+    return this.kind === 'edit' && this.opened.date > today ? this.opened.date : today;
   }
 
   /** Near the size cap (06 §4): the editor warns before saving. Computed only for long texts, never for a short note. */
@@ -555,8 +720,25 @@ export class EntryEditor {
     return (this.text.length > 20000 || this.turns.reduce((n, t) => n + t.text.length, 0) > 20000) && nearCap(this.values());
   }
 
+  /** The entry being edited was deleted on another device (spec 07 §6). */
+  private get goneElsewhere(): boolean {
+    if (this.kind !== 'edit') return false;
+    try {
+      const snap = this.session.fathom().snapshot();
+      return snap !== null && entryGone(snap, this.owner, this.id);
+    } catch {
+      return false; // the session is closing; a save answers for itself
+    }
+  }
+
   toDone(): void {
+    // A recording's controls are on the writing screen, so it is not left while one runs or is starting.
+    if (this.starting || this.recording !== null) return;
     this.error = null;
+    if (this.goneElsewhere) {
+      this.error = t('editor.deletedElsewhere');
+      return;
+    }
     if (!this.dateOk) {
       this.error = t('editor.dateFuture');
       return;
@@ -571,6 +753,7 @@ export class EntryEditor {
 
   toggleProject(id: string): void {
     this.projectIds = this.projectIds.includes(id) ? this.projectIds.filter((x) => x !== id) : [...this.projectIds, id];
+    if (this.kind === 'new') this.shown = this.showing();
   }
 
   addProject(title: string): void {
@@ -587,9 +770,12 @@ export class EntryEditor {
     return { date: this.date, title: this.title, text: this.text, summary:this.summary, media: this.media.map((m) => m.ref), projectIds: this.projectIds, mode: this.mode, turns: this.turns, eventIds: this.eventIds };
   }
 
-  /** Saves (spec 07 §3): the entry and any new project in one write, blobs with the entry. Resolves true when it is stored. */
-  async save(sharing?: { record: string | null; projects: readonly string[] }): Promise<boolean> {
-    if (this.saving || this.ticking) return false;
+  /**
+   * Saves (spec 07 §3): the entry and any new project in one write, blobs with the entry. Resolves true when it is stored. When somebody would newly read it, it is asked first (08 §4), and false without an error means
+   * that the person went back to the form. "Keep it private" saves a new link to a shared project and leaves the entry private.
+   */
+  async save(): Promise<boolean> {
+    if (this.saving || this.ticking || this.starting) return false;
     this.error = null;
     if (!this.dateOk) {
       this.error = t('editor.dateFuture');
@@ -598,48 +784,32 @@ export class EntryEditor {
     this.saving = true;
     try {
       const fathom = this.session.fathom();
-      const snap = fathom.snapshot();
-      if (snap === null) {
+      if (fathom.snapshot() === null) {
         this.error = t('errors.saveFailed');
         return false;
       }
-      // Deleted on another device while this edit was open: there is nothing to write to. The person is told and the words stay on screen (R9-03); the stored
-      // draft goes with the erasure when it reaches this device (spec 07 §7, `drafts.erased`).
-      if (this.kind === 'edit' && entryGone(snap, this.owner, this.id)) {
-        this.error = t('editor.deletedElsewhere');
+      // As they are at the press: a question may stay open for a while.
+      const values = this.values(), newProjects = this.newProjects, blobs = this.media.filter((m) => !m.existing).flatMap((m) => m.blobs);
+      const saved = await saveShown(fathom, (snap, keepPrivate) => {
+        // Deleted on another device while this edit was open: there is nothing to write to. The person is told and the words stay on screen (R9-03); the stored
+        // draft goes with the erasure when it reaches this device (spec 07 §7, `drafts.erased`).
+        if (this.kind === 'edit' && entryGone(snap, this.owner, this.id)) throw new Gone();
+        const isShared = this.sharedIn(snap), args = { snap, owner: this.owner, id: this.id, values, blobs, newProjects };
+        return this.kind === 'new' ? newEntryRequests({ ...args, sharedProjectLinked: values.projectIds.some(isShared) }) : editEntryRequests({ ...args, isShared, base: this.opened, keepPrivate, rng: logPlatform().rng });
+      }, { shown: this.shown, ...(this.concern && this.kind === 'new' ? { save: { concern: this.concern } } : {}) });
+      if (saved === 'back') return false;
+      if (saved !== 'nothing' && !saved.result.ok) {
+        this.error = saveErrorMessage(saved.result, saved.requests);
         return false;
-      }
-      const rows = projects(snap, this.owner, this.viewer);
-      const isShared = (id: string): boolean => rows.find((r) => r.id === id)?.shared === true;
-      const sharedProjectLinked = this.projectIds.some(isShared);
-      const blobs = this.media.filter((m) => !m.existing).flatMap((m) => m.blobs);
-      const args = { snap, owner: this.owner, id: this.id, values: this.values(), blobs, newProjects: this.newProjects };
-      const reqs = this.kind === 'new' ? newEntryRequests({ ...args, sharedProjectLinked }) : editEntryRequests({ ...args, isShared, base: this.opened, rng: logPlatform().rng });
-      if (reqs.length > 0) {
-        // The save may have adopted links changed on a second device. Check the actual re-issued row before publishing it.
-        const widening = reqs.find(req => req.content.type === 'entry' && req.content.op === 'create' && req.tierName === 'family');
-        if (sharing && widening) {
-          const links = widening.content.set?.project_ids;
-          if (sharing.record !== snap.ledger.record.eventId || !Array.isArray(links)
-            || !links.some(id => typeof id === 'string' && sharing.projects.includes(id) && isShared(id))) {
-            this.error = t('writing.reviewLinks');
-            return false;
-          }
-        }
-        const options = sharing && widening ? {expectedRecord:snap.ledger.record.eventId} : undefined;
-        const r = await fathom.saveMany(reqs, this.concern && this.kind==='new' ? {...options,concern:this.concern} : options);
-        if (!r.ok) {
-          this.error = saveErrorMessage(r);
-          return false;
-        }
       }
       await this.session.drafts.remove(this.id);
       return true;
-    } catch {
-      this.error = t('errors.saveFailed');
+    } catch (e) {
+      this.error = t(e instanceof Gone ? 'editor.deletedElsewhere' : 'errors.saveFailed');
       return false;
     } finally {
       this.saving = false;
+      this.letOn();
     }
   }
 
@@ -681,6 +851,7 @@ export function storedEditInit(snap: Snapshot, owner: string, id: string, viewer
     eventIds: detail.form.eventIds,
     media: (Array.isArray(raw.media) ? (raw.media as MediaReference[]) : []).map((ref) => ({ ref, blobs: [], existing: true })),
     projectIds: detail.form.projectIds,
+    shown: shownItem(snap, owner, id, 'entry'),
   };
 }
 
@@ -751,10 +922,12 @@ export function initFromDraft(id: string, body: DraftBody): EditorInit | null {
   const opened: EntryBase | undefined = o && typeof o === 'object' && typeof o.date === 'string' && typeof o.title === 'string' && typeof o.text === 'string' && Array.isArray(o.media) && Array.isArray(o.projectIds)
     ? { date: o.date, title: o.title, text: o.text, media: o.media, projectIds: strs(o.projectIds), ...(Array.isArray(o.turns) ? { turns: turnList(o.turns) } : {}) }
     : undefined;
+  const told = f.shown as Partial<Record<keyof Shown, unknown>> | undefined | null;
   return {
     kind: body.kind,
     id,
     owner: body.owner,
+    shown: { item: id, readers: strs(told?.readers), facts: strs(told?.facts) },
     date: typeof f.date === 'string' ? f.date : undefined,
     title: typeof f.title === 'string' ? f.title : '',
     text: typeof f.text === 'string' ? f.text : '',

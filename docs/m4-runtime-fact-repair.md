@@ -6,7 +6,10 @@ permissions must be own literal true fields, with no extra or symbol fields.
 Metadata approval covers held, unpublished and media-blocked IDs, times and
 fingerprints. Publication approval separately covers eligible stored fact
 ciphertext. Existing comparison and incoming-ciphertext permissions do not grant
-publication. No Settings repair approval is introduced by this API.
+publication. An optional second argument names the configured relay by its
+place in canonical order; without it the first is used. "Check and repair now"
+in the Sync panel (adults only) passes both permissions, for each relay in turn
+(spec 05 §6).
 
 Its place in the Runtime ingress lane ([sync lanes](m4-runtime-outbox.md)) is reserved before permission reflection,
 observers or provider callbacks. A selected ordinary ProfileSession, accepted

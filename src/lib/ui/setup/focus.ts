@@ -6,3 +6,8 @@
 export function focusOnMount(node: HTMLElement): void {
   node.focus({ preventScroll: false });
 }
+
+/** For a button that a form took the place of: it takes the focus back when the form was cancelled (`when`), and leaves it alone when the page is first drawn. */
+export function focusWhen(node: HTMLElement, when: boolean): void {
+  if (when) node.focus({ preventScroll: false });
+}

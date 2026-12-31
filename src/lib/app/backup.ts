@@ -19,9 +19,13 @@ import {
   type Locks,
   META,
   mediaRefs,
+  newerExport,
   openExportSource,
   type OpenedExport,
   openFathom,
+  parseBatch,
+  readFactHeader,
+  readFactTags,
   parseFamilyRecord,
   readExportHeader,
   readExportHeaderFrom,
@@ -32,17 +36,31 @@ import {
   type Store,
   writeExportTo,
 } from '../core';
+import { removedHere } from '../core/bindings/signer-only';
+import { deviceItemId } from '../core/facts/fields';
+import { boundItself, liveDevices } from '../core/pipeline/standing-cut';
+import { holdsRootOf } from '../core/keys/device-root';
+import { rootsMissing } from './identity-inbox';
+import { verifySignedEvent } from '../core/events/event';
+import { KIND_REMOVAL_NOTICE } from '../core/events/notice-shape';
 import { leavingConnection } from './leaving-connection';
 import { abortable, CorruptSetup, type Disconnect, readSetup, shortNpub } from './first-run';
 import { ask, signAndSaveVersion, Stop } from './child-profile';
 import { addChildStatus } from './family';
-import { childDevicesBoundBy } from './child-devices';
-import { type DeviceDb, lastExportKey, RESTORE_RECOVER_ID, restoreRecoverKey, setupSeq } from './device-db';
+import { childDevicesBoundBy, childrenLeft, type ChildrenLeft, readTell, toTell } from './child-devices';
+import { signStaying, stayingRemoved } from './stays-removed';
+import { type DeviceDb, lastExportKey, RESTORE_RECOVER_ID, restoreRecoverKey, restoreTellKey, setupSeq } from './device-db';
 import { CATCH_UP_PROGRESS_NAME, readDeviceKey, readSignerConnection, REKEY_LIST_NAME, usingClientKey, writerLockName } from './key-names';
 import { listingContent, sealedSlot } from './list-device';
 import { type ProfileRow, recordRole, removeProfile, restoredRole, syncLabels, updateSetup } from './profiles';
 export { restoredRole } from './profiles';
-import { rekeyOf } from './rekey-state';
+import { readStanding, rekeyOf } from './rekey-state';
+import { type KidsNamed, type RestoreWait, WAIT_PREFIX } from './restore-wait';
+import { devices } from '../views/people';
+import { groundOf } from './device-removal';
+import { nextRootFirst } from './roots-after-restore';
+import { currentRootOf, newestEpochOf } from './tier-rotation';
+export type { RestoreWait } from './restore-wait';
 import { RECONNECT_MS, type PendingOutcome, type ProfileSession } from './runtime';
 import type { SessionHost, SessionKeyStore, SessionSigner } from './runtime-ports';
 import { createSignerLane } from './signer-lane';
@@ -60,16 +78,14 @@ import { createSignerLane } from './signer-lane';
 //   Progress is `setup.restore` on the (still `usedBefore`) row, written compare-and-set: `importing` before the first store write (the file's hash, family id, anchor
 //   and the exporting device), `imported` once every root lock is settled. The registry row's `familyId` and `anchor` are NOT written until the end: a row with a family id
 //   cannot be removed (first-run.ts `removalVerdict`), and Remove stays offered until a restore has brought family data in (01 §4), which `removeSetup` judges from the store.
-//   At the end, with the new device bound to nobody yet, the `other-device` refusal is applied (02 §2: a re-key or restore is refused while the record lists another live
-//   device of the person), then the exporting device is kept for recovery in the device settings (`restoreRecoverKey`), and the profile's setup becomes `done`
+//   At the end, with the new device bound to nobody yet, the exporting device is kept for recovery in the device settings (`restoreRecoverKey`), and the profile's setup becomes `done`
 //   (with its family id, anchor, role, name and colour) in one write.
-//   The refusal cannot be applied before the first write: a device the identity removed stays listed in the record for history (01 §3) and only the ledger, built from the sealed
-//   facts, says which listed devices are still live. So a restore that stops here has family data in; it can be given up (`abandonRestore`) while nothing is authored.
 // While the note is set the session says it is finishing the restore and the app holds new saves (`SessionState.finishingRestore`; 01 §4 "Resuming, in detail").
 // Recovery (`resumeRecovery`): the open session registers it as pending work, so the scheduler retries it on every trigger until it is ok (03 §3): the closing batch over
 //   the exporting device's remaining facts, the identity's removal of that device, the self-binding, and, for the managing guardian, the record version that lists the new
-//   device (02 §2: the recovery is the confirmation). Any other member's new device is listed by the managing guardian's profile (list-device.ts). The other-device refusal is applied
-//   again right before core's recovery, which removes every live device the record lists for the person.
+//   device (02 §2: the recovery is the confirmation). Any other member's new device is listed by the managing guardian's profile (list-device.ts). Another live device of
+//   the person, listed or not, is asked about right before core's recovery, which removes every one: they still have it, and give the restore up while nothing is authored (`abandonRestore`),
+//   or don't, and it is removed too. Where the record comes to list one afterwards that the identity hasn't removed, this device counts for nobody until it is: the recovery is taken up again (`recoverAgain`).
 
 /** spec 05 §9 / plan Task 20: a browser or the Android app keeps the file it is building until the save, so a library bigger than this is warned about there. */
 export const EXPORT_WARN_BYTES = 500 * 1024 * 1024;
@@ -136,7 +152,7 @@ export async function readBackExport(bytes: Uint8Array, store: Store, device: De
   const found = await readBackCounts(bytesSource(bytes), device, person);
   if (found === null) return false;
   const all = await store.readAll();
-  const ids = new Set([...all.events, ...all.parked].map((r) => r.id));
+  const ids = new Set([...all.events.filter((r) => r.kind !== KIND_REMOVAL_NOTICE), ...all.parked].map((r) => r.id));
   return found.events === ids.size && found.blobs === all.blobHashes.length;
 }
 
@@ -320,7 +336,12 @@ export interface RestorePorts {
   onError?(error: unknown): void;
 }
 
+/** What the person is shown before anything of a backup is stored (spec 05 §9). `at`: the date the file carries, or (`from: 'newest'`) its newest entry's, in seconds; null when neither can be read. */
+export interface BackupShown { at: number | null; from: 'file' | 'newest'; /** The file's family keeps its data on this device only: later work is not looked for on any relay. */ deviceOnly: boolean }
+
 export interface RestoreHooks {
+  /** Shown before the first store write: how old the backup is, and that work after it may be affected. Resolves false when the person stops. Absent: nothing is shown. */
+  confirmBackup?(shown: BackupShown, signal: AbortSignal): Promise<boolean>;
   /** Asked when the managing guardian the file names is not the person; resolves false when the person declines (or the signal aborts). */
   confirmAnchor(choice: AnchorChoice, signal: AbortSignal): Promise<boolean>;
   onProgress?(p: RestoreProgressInfo): void;
@@ -348,8 +369,9 @@ export type RestoreReason =
   | 'not-a-member'
   /** The person did not confirm the managing guardian the file names. */
   | 'declined'
+  /** The person saw how old the backup is and stopped; nothing was stored. */
+  | 'stopped'
   /** The record lists another live device of the person: the add-a-device flow is used (02 §2). */
-  | 'other-device'
   /** The signer is asleep, unreachable or timed out, or the run was aborted: nothing is lost, call again (spec 03 §3). */
   | 'waiting'
   /** The signer is not the profile's person. */
@@ -477,7 +499,7 @@ async function go(id: string, file: ExportSource, ports: RestorePorts, hooks: Re
     }
     header = null;
   }
-  if (header === null && importing) return { ok: false, reason: 'cannot-open' };
+  if (header === null && importing) return { ok: false, reason: 'cannot-open', ...((await newerExport(file)) ? { detail: 'newer' } : {}) };
 
   // spec 05 §4 one writer: `openFathom` below takes the profile's writer lock, and a session that cannot (another tab holds it) is `open-elsewhere`.
   const kc = ports.keyStoreFor(row.id);
@@ -588,13 +610,14 @@ async function run(r: Run): Promise<RestoreOutcome> {
     report({ phase: 'opening', imported: 0, remainingLocks: null });
     // spec 05 §9: decrypt once. The signer is asked for the export key here and nowhere else in this run.
     // The whole file is read and checked here; if the wait is abandoned, what comes back late is closed so the key does not linger.
-    const opening = openExportSource(r.file, r.proxy, { signal });
+    let newer = false;
+    const opening = openExportSource(r.file, r.proxy, { signal, onNewer: () => (newer = true) });
     const opened = await ask(opening, signal).catch((e: unknown) => {
       void opening.then((late) => { if (late && 'close' in late) late.close(); }, () => undefined);
       throw e;
     });
     if (opened && 'signerError' in opened) return halt('waiting');
-    if (!opened) return halt('cannot-open');
+    if (!opened) return halt('cannot-open', newer ? 'newer' : undefined);
     try {
       progress = await importOpened(r, opened, progress, report);
     } finally {
@@ -613,6 +636,20 @@ async function unrestorable(store: Store, contents: OpenedExport): Promise<numbe
   return names.filter((n) => !held.has(n) && !barred.has(n)).length;
 }
 
+/** The backup's date for the person: the manifest's, else the newest entry's (spec 05 §9). */
+export function backupShown(contents: Pick<OpenedExport, 'manifest' | 'events'>, latest: Pick<FamilyRecord, 'storage'>): BackupShown {
+  const deviceOnly = latest.storage.mode === 1;
+  if (contents.manifest.created > 0) return { at: contents.manifest.created, from: 'file', deviceOnly };
+  let at: number | null = null;
+  for (const line of contents.events) {
+    try {
+      const made = (JSON.parse(typeof line === 'string' ? line : (line as { wire: string }).wire) as { created_at?: unknown }).created_at;
+      if (typeof made === 'number' && Number.isSafeInteger(made)) at = Math.max(at ?? 0, made);
+    } catch { /* A line that can't be read has no date; the restore itself judges it. */ }
+  }
+  return { at, from: 'newest', deviceOnly };
+}
+
 /** The file opened (spec 05 §9): checks whose it is, then restores it call by call until every root lock is settled. Stops by `halt`; gives the progress at `imported`. */
 async function importOpened(r: Run, contents: OpenedExport, begun: RestoreProgress | null, report: (p: Omit<RestoreProgressInfo, 'total' | 'blobs'> & { total?: number; blobs?: number }) => void): Promise<RestoreProgress> {
   const { ports, hooks, signal } = r;
@@ -629,6 +666,7 @@ async function importOpened(r: Run, contents: OpenedExport, begun: RestoreProgre
     const latest = seeds[0];
     if (!latest) return halt('no-family-record');
     if (recordRole(latest, r.row.person) !== 'guardian') return halt('not-a-member');
+    if (progress === null && hooks.confirmBackup && !(await ask(hooks.confirmBackup(backupShown(contents, latest), signal), signal))) return halt('stopped');
     let anchor: string;
     if (progress !== null) anchor = progress.anchor; // already confirmed by this person on an earlier run of this very file
     else {
@@ -696,13 +734,21 @@ async function importOpened(r: Run, contents: OpenedExport, begun: RestoreProgre
 }
 
 
-/** The other devices the newest record lists for the person that the ledger has not removed (spec 02 §2: they are live), minus `except` (the exporting device and this one). */
-export function otherLiveDevices(snap: Snapshot, person: string, except: readonly string[]): string[] {
-  const record = snap.records.at(-1);
-  return (record?.devices[person] ?? []).filter((d) => !except.includes(d) && snap.ledger.devices.get(d)?.by == null);
+/** Another device of the person, and whether the record lists it. */
+export interface OtherDevice { device: string; listed: boolean }
+/**
+ * The other devices of the person that a recovery would remove (spec 02 §2 "Another device"), minus `except` (the exporting device and this one): those the newest record lists that nothing has removed,
+ * bound here or not, then any other that counts here, the one added last first. The family hasn't confirmed those yet.
+ */
+export function otherLiveDevices(snap: Snapshot, person: string, except: readonly string[]): OtherDevice[] {
+  const inRecord = snap.records.at(-1)?.devices[person] ?? [];
+  const listed = inRecord.filter((d) => snap.ledger.devices.get(d)?.by == null && snap.ledger.identityCuts(d, person).length === 0), others = liveDevices(snap, person).filter((d) => !inRecord.includes(d));
+  return [...listed.map((device) => ({ device, listed: true })), ...others.map((device) => ({ device, listed: false }))].filter((d) => !except.includes(d.device));
 }
+/** The unlisted devices asked about by name, the last ones added; of any more only the number is told, once, and those that turn up after that go with them unasked (spec 02 §2). */
+export const UNLISTED_NAMED = 8;
 
-/** The end of a restore: the refusal, the recovery's to-do note, and the profile's setup `done` with its family id, anchor, role, name and colour in one write. */
+/** The end of a restore: the recovery's to-do note, and the profile's setup `done` with its family id, anchor, role, name and colour in one write. */
 async function finish(r: Run, p: RestoreProgress): Promise<RestoreOutcome> {
   const { ports } = r;
   const snap: Snapshot | null = r.fathom.snapshot();
@@ -710,8 +756,7 @@ async function finish(r: Run, p: RestoreProgress): Promise<RestoreOutcome> {
   if (!snap || !record) return halt('no-family-record');
   const person = r.row.person;
   if (recordRole(record, person) !== 'guardian') return halt('not-a-member');
-  // spec 02 §2: a restore is refused while the record lists another live device of the person (the add-a-device flow, 01 §6, is used instead).
-  if (otherLiveDevices(snap, person, [p.from, r.device.pubkey]).length > 0) return halt('other-device');
+  // Another live device of the person is asked about before the recovery, once the relays are read (`recoverRestored`, spec 02 §2): this file may be older than its removal.
   const label = r.hooks.deviceLabel ?? 'This device';
   const platform = r.hooks.platform ?? 'web';
   // The recovery is noted BEFORE the setup is `done`, so a crash between the two leaves a restore to finish, never a done profile that forgot its recovery.
@@ -744,7 +789,7 @@ async function finish(r: Run, p: RestoreProgress): Promise<RestoreOutcome> {
 export type AbandonRestoreResult = { ok: true; /** Null when Fathom cannot say which connection is left: the generic reminder. */ disconnect: Disconnect | null } | { ok: false; reason: 'no-profile' | 'not-restoring' | 'too-late' | 'open-elsewhere' };
 
 /**
- * Gives up a restore that stopped on `other-device` (or any restore that has authored nothing yet), also from the finishing-restore banner of the open profile once its session is closed: the profile's keys, database and row go, and the person is told to disconnect
+ * Gives up a restore that asks about another device of the person (or any restore that has authored nothing yet), also from the finishing-restore banner of the open profile once its session is closed: the profile's keys, database and row go, and the person is told to disconnect
  * Fathom in My Signet (17 S10). Refused once the profile has done anything in the family's name (`too-late`), and for a profile whose setup is not "used before: yes".
  * Spec 01 §4 says a setup that has had family data brought in "can only be continued"; this is the one way out of a restore that can never go on (02 §2: the record lists another
  * live device), and it touches nothing the family can see.
@@ -753,8 +798,8 @@ export async function abandonRestore(ports: Pick<RestorePorts, 'db' | 'locks' | 
   const row = await ports.db.profile(profileId);
   if (!row) return { ok: false, reason: 'no-profile' };
   if (hasDeviceSetupReservation(row)) return { ok: false, reason: 'not-restoring' };
-  // A restore is under way while the setup is `usedBefore`, and while a finished one still has its recovery to run (the note `restoreRecoverKey`): spec 01 §4, a refusal at the
-  // other-device check just before recovery offers giving up. The recovery's own work is the line (`too-late` below): nothing authored, nothing queued, no recovery state.
+  // A restore is under way while the setup is `usedBefore`, and while a finished one still has its recovery to run (the note `restoreRecoverKey`): spec 01 §4, the
+  // question about another device just before recovery offers giving up. The recovery's own work is the line (`too-late` below): nothing authored, nothing queued, no recovery state.
   const state = readSetup(row)?.state;
   const finishing = state === 'done' && (await ports.db.setting(restoreRecoverKey(profileId))) !== null;
   if ((state !== 'usedBefore' && !finishing) || rekeyOf(row) !== null) return { ok: false, reason: 'not-restoring' };
@@ -785,6 +830,8 @@ export async function abandonRestore(ports: Pick<RestorePorts, 'db' | 'locks' | 
 export interface RecoveryPorts {
   db: DeviceDb;
   clock: Clock;
+  /** For the next root of the person's own vault, where the restore makes it itself (`nextRootFirst`). */
+  rng?: Rng;
   checkpoint?(point: string): void | Promise<void>;
   onError?(error: unknown): void;
 }
@@ -793,6 +840,23 @@ export interface RecoverNote {
   from: string;
   label: string;
   platform: string;
+  /** What the person agreed to go on without (spec 02 §2 "The relays are read before the cut"), optional and only on this device: the relays (their addresses, or `inbox` for the messages to
+   * their identity), how many missing items they were told of, that a record or an unlisted device was missing, and that what still arrives may be cut. Kept, so closing the app doesn't undo it. */
+  without?: string[];
+  missing?: number;
+  unsure?: true;
+  later?: true;
+  /** The root of their own vault that nobody has shown to have, which the person agreed to go on without (04 §6). */
+  keys?: string;
+  /** The person's other devices they said they no longer have: the recovery removes them too. */
+  gone?: string[];
+  /** What stays removed through this recovery, and how many items the old device wrote after its own removal, as the person was told (stays-removed.ts). Kept, since once they are signed the ledger
+   * doesn't show any longer that they would come back. */
+  stay?: { device: string; person: string; cut: string }[];
+  hidden?: number;
+  /** The children's devices that a replaced device had set up: those the child still uses, and those that go with it, as the person said or was told (spec 02 §2). */
+  kidsKept?: string[];
+  kidsGone?: string[];
 }
 
 /** The recovery's to-do note as saved (`restoreRecoverKey`): null when there is none, `'corrupt'` when there is one that is not what `finish` wrote (never read as "no recovery to do"). */
@@ -801,10 +865,178 @@ export function readRecoverNote(raw: string | null): RecoverNote | 'corrupt' | n
   try {
     const n = JSON.parse(raw) as unknown;
     if (!isObject(n) || typeof n['from'] !== 'string' || !HEX64.test(n['from']) || typeof n['label'] !== 'string' || typeof n['platform'] !== 'string') return 'corrupt';
-    return { from: n['from'], label: n['label'], platform: n['platform'] };
+    const without = Array.isArray(n['without']) ? n['without'].filter((x): x is string => typeof x === 'string') : [];
+    const missing = typeof n['missing'] === 'number' && Number.isSafeInteger(n['missing']) && n['missing'] > 0 ? n['missing'] : 0;
+    const keys = (x: unknown): string[] => (Array.isArray(x) ? x.filter((d): d is string => typeof d === 'string' && HEX64.test(d)) : []);
+    const gone = keys(n['gone']), kidsKept = keys(n['kidsKept']), kidsGone = keys(n['kidsGone']);
+    const stay = readStanding(n['stay']), hidden = typeof n['hidden'] === 'number' && Number.isSafeInteger(n['hidden']) && n['hidden'] > 0 ? n['hidden'] : 0;
+    return { from: n['from'], label: n['label'], platform: n['platform'], ...(gone.length > 0 ? { gone } : {}), ...(kidsKept.length > 0 ? { kidsKept } : {}), ...(kidsGone.length > 0 ? { kidsGone } : {}), ...(stay.length > 0 ? { stay } : {}), ...(hidden > 0 ? { hidden } : {}), ...(without.length > 0 ? { without } : {}), ...(missing > 0 ? { missing } : {}),
+      ...(n['unsure'] === true ? { unsure: true as const } : {}), ...(n['later'] === true ? { later: true as const } : {}), ...(typeof n['keys'] === 'string' && HEX64.test(n['keys']) ? { keys: n['keys'] } : {}) };
   } catch {
     return 'corrupt';
   }
+}
+
+
+/** Spec 02 §2: after this long with no catch-up pass ended (a silent relay, no network, another window holding it), the wait is said and going on is offered. */
+const READING_SAID_AFTER_SEC = 120;
+/** Passes read back to back before a relay with ever more pages is named as not finished; it is read on all the same. */
+const READING_PASSES = 20;
+/** How often the cut is moved on for what arrived while the signer was asked, before the person is asked. */
+const MOVES_BEFORE_ASKING = 5;
+
+const refusedFor = (wait: RestoreWait): PendingOutcome => ({ status: 'refused', detail: WAIT_PREFIX + JSON.stringify(wait) });
+/** Whether the record lists a device beside this one and the old one that isn't removed here: a phone that may still hold what a relay lost. */
+export const othersListed = (snap: Snapshot, except: readonly string[]): boolean => Object.values(snap.records.at(-1)?.devices ?? {}).some((list) => list.some((d) => !except.includes(d) && !removedHere(snap.ledger, d)));
+
+/** The devices of the person this recovery removes: the exporting one, and those the person said they no longer have. */
+const lostDevices = (note: RecoverNote): string[] => [...new Set([note.from, ...(note.gone ?? [])])];
+/** The children's devices those had set up, by what the person has said (spec 02 §2); `more`: devices of the person that go too. */
+async function childrenOf(db: DeviceDb, snap: Snapshot, person: string, note: RecoverNote, more: readonly string[] = []): Promise<ChildrenLeft & { own: string[] }> {
+  const own = [...new Set([...lostDevices(note), ...more])].filter((d) => snap.ledger.devices.get(d)?.person === person);
+  return { own, ...childrenLeft(snap, person, own, new Set((await db.profiles()).map((p) => p.device)), { kept: note.kidsKept, gone: note.kidsGone }, UNLISTED_NAMED) };
+}
+/** A child's device as the person is told of it: what it was called when it was set up, and whose it is. */
+export function namedKid(snap: Snapshot, device: string): { name: string; device: string; child: string } {
+  const person = snap.ledger.devices.get(device)?.person ?? '';
+  return { name: addedAs(snap, person, device), device, child: snap.records.at(-1)?.children.find((c) => c.pubkey === person)?.name ?? '' };
+}
+/** Those told of before the first signature: the last eight by name, or every profile that lived on the old device. */
+export const kidsNamed = (snap: Snapshot, tell: readonly string[], lived: boolean): KidsNamed => ({ named: (lived ? tell : tell.slice(0, UNLISTED_NAMED)).map((d) => namedKid(snap, d)), more: lived ? [] : tell.slice(UNLISTED_NAMED), lived });
+
+/**
+ * Signs that something the old devices saved isn't here (spec 02 §2). A device counts its facts from 1 without gaps (03 §3), so a counter below the highest one held, or named by a batch of its
+ * own, that is neither a fact nor a deleted row is a missing item. What was dropped from the end leaves no sign. `unsure`: a family record later than the accepted ones is held without the one
+ * before it, or an old device isn't listed, so no relay is asked for it (05 §6).
+ */
+export async function missingFrom(host: Pick<SessionHost, 'store'>, snap: Snapshot, devices: readonly string[]): Promise<{ count: number; unsure: boolean }> {
+  const all = await host.store.readAll(), deleted = await host.store.deletedRows();
+  const counters = new Map(devices.map((d) => [d, new Set<number>()])), top = new Map(devices.map((d) => [d, 0]));
+  const note = (d: string, c: number | null | undefined): void => { if (c != null) { counters.get(d)?.add(c); if (counters.has(d)) top.set(d, Math.max(top.get(d)!, c)); } };
+  for (const row of all.events) note(row.author, row.c);
+  // A parked fact (say, one this device has no key for yet) is held and counted too: its counter is in its clear tags.
+  for (const row of all.parked) if (counters.has(row.author)) { const event = verifySignedEvent(JSON.parse(row.wire) as unknown); note(row.author, event && readFactTags(event)?.counter); }
+  for (const row of deleted) if (row.type === 'event' && row.author) note(row.author, row.c);
+  const head = snap.records.at(-1)!;
+  let unsure = false;
+  for (const content of snap.ledger.openedContent.values()) {
+    if (content.type !== 'batch' && content.type !== 'family') continue;
+    const wire = content.set?.[content.type === 'batch' ? 'batch' : 'record'];
+    const event = wire === undefined ? null : verifySignedEvent(wire);
+    if (event === null) continue;
+    if (content.type === 'batch') { const b = parseBatch(event); if (b && counters.has(b.device)) top.set(b.device, Math.max(top.get(b.device)!, b.range[1])); }
+    else { const later = parseFamilyRecord(event); if (later && later.familyId === head.familyId && later.version > head.version) unsure = true; }
+  }
+  let count = 0;
+  for (const d of devices) count += top.get(d)! - counters.get(d)!.size;
+  const listed = new Set(Object.values(head.devices).flat());
+  return { count, unsure: unsure || devices.some((d) => !listed.has(d)) };
+}
+
+/**
+ * Whether something that was read can't be opened for want of a root this person's own messages would carry (04 §3): the accepted record or a vault's note names one this device lacks, or an old
+ * device wrote under one. The other guardian's entries don't count: their key comes to this device from the other phone once the record lists it (05 §6), never in a message to the person.
+ */
+async function rootNeeded(host: Pick<SessionHost, 'fathom' | 'profile' | 'device' | 'store'>, snap: Snapshot, devices: readonly string[]): Promise<boolean> {
+  const f = host.fathom(), record = snap.ledger.record;
+  if (await rootsMissing(f, snap, host.device.pubkey)) return true;
+  const mine = new Set(record.vaults.filter((v) => holdsRootOf(record, v, host.profile.person)).flatMap((v) => Object.values(v.tiers)));
+  return (await host.store.readAll()).parked.some((row) => {
+    if (!devices.includes(row.author) || row.reason !== 'no-key') return false;
+    const event = verifySignedEvent(JSON.parse(row.wire) as unknown), tier = event && readFactTags(event)?.tierId;
+    return !!tier && mine.has(tier);
+  });
+}
+
+/**
+ * The current root of the person's own vault where it isn't here and nobody who counts stands behind it, with the epoch the recovery is stored under instead: the newest of the newest root here (spec 04 §6 "A
+ * root nobody stands behind"). The devices this restore replaces don't count. A device in use that wrote under the root does, also where that can't be opened here: then it has the root, and it is waited for.
+ */
+async function nobodysRoot(host: SessionHost, snap: Snapshot, note: RecoverNote): Promise<{ root: string; under: string } | null> {
+  const f = host.fathom(), { person } = host.profile, { ledger } = snap, entry = snap.records.at(-1)?.vaults.find((v) => v.pubkey === person), tier = entry?.tiers['family'];
+  if (!entry || tier === undefined) return null;
+  const root = currentRootOf(snap, entry), replaced = lostDevices(note), tiers = new Set(Object.values(entry.tiers)), listed = new Set(Object.values(ledger.record.devices).flat());
+  if (await f.holdsRoot(entry.vaultId, root, true)) return null;
+  const inUse = (d: string): boolean => !replaced.includes(d) && (ledger.devices.has(d) || listed.has(d)) && !removedHere(ledger, d);
+  const wroteUnder = async (fp: string): Promise<boolean> => {
+    const { events, parked } = await host.store.readAll();
+    return [...events, ...parked].some((row) => {
+      const event = inUse(row.author) ? verifySignedEvent(JSON.parse(row.wire) as unknown) : null, tags = event && readFactTags(event);
+      return tags !== null && tiers.has(tags.tierId) && readFactHeader(event!.content).epochId.endsWith(`-${fp.slice(0, 8)}`);
+    });
+  };
+  const on = await groundOf(f, snap, entry, { replaced, wroteUnder });
+  return on === null || on === 'wait' ? null : { root, under: newestEpochOf(snap, entry, tier, on.fp) };
+}
+
+/** What a device was called when it was added, also where nothing binds it here; `''` for no name. */
+export function addedAs(snap: Snapshot, person: string, device: string): string {
+  const row = devices(snap, person).find((d) => d.device === device);
+  if (row) return row.label ?? '';
+  for (const c of snap.ledger.openedContent.values()) if (c.type === 'device' && c.op === 'create' && c.item === deviceItemId(device) && typeof c.set?.['label'] === 'string') return c.set['label'];
+  return '';
+}
+
+/** The question about another device of the person (spec 02 §2): what it is called, and the children whose devices it set up, which the recovery removes with it. */
+async function askedAbout(db: DeviceDb, snap: Snapshot, person: string, me: string, { device, listed }: OtherDevice, except: readonly string[]): Promise<RestoreWait> {
+  const record = snap.records.at(-1)!, here = new Set((await db.profiles()).map((p) => p.device)), theirs = new Set((record.storage.mode === 2 ? [] : childDevicesBoundBy(snap, [device], here)).map((d) => snap.ledger.devices.get(d)!.person));
+  // A child without a link to this guardian is asked about on its own afterwards (child-devices.ts). With relays each child's device has its own question.
+  const children = record.children.filter((c) => theirs.has(c.pubkey) && c.links.some((l) => l.guardian === person)).map((c) => c.name);
+  return { kind: 'device', device, label: addedAs(snap, person, device), children, ...(listed ? {} : { unconfirmed: true as const }), ...(boundItself(snap, me) ? { again: true as const } : {}), others: othersListed(snap, except) };
+}
+
+/**
+ * Before a restored device's recovery (spec 02 §2, mode 2): null once the relays are read through, or the person has agreed to go on without what is named; else what it waits for. `nobodys`, for a restore
+ * alone (04 §6): the newest root of the person's own vault where nobody stands behind it. A new sign-in reads the same way and doesn't ask about it.
+ */
+export async function readBeforeCut(session: Pick<ProfileSession, 'restoreReading'>, host: Pick<SessionHost, 'fathom' | 'profile' | 'device' | 'store'>, ports: Pick<RecoveryPorts, 'db'>, note: RecoverNote, waited: { sec: number; passes: number }, nobodys?: (snap: Snapshot) => Promise<{ root: string } | null>): Promise<PendingOutcome | null> {
+  const f = host.fathom(), snap = f.snapshot(), person = host.profile.person, record = snap?.records.at(-1);
+  if (!snap || !record || record.storage.mode !== 2 || snap.ledger.devices.get(host.device.pubkey)?.person === person || boundItself(snap, host.device.pubkey)) return null;
+  const others = othersListed(snap, [...lostDevices(note), host.device.pubkey]);
+  const { configuration } = await f.outbox().read();
+  const agreed = new Set(note.without ?? []), reading = session.restoreReading();
+  const wanted = [...configuration.relays.map((x) => x.id), ...configuration.invalid.filter((x) => x.role === 'relay').map((x) => x.raw)];
+  const left = wanted.filter((x) => !agreed.has(x) && !(reading?.through.includes(x) ?? false));
+  // A child's device counts here once the person has said that it goes: until then nothing of it is cut.
+  const { own, goes } = await childrenOf(ports.db, snap, person, note), devices = [...own, ...goes.filter((d) => note.kidsGone?.includes(d))];
+  // The messages to the person's identity bring one thing the recovery needs: a root. They are waited for only when what was read can't be opened without one.
+  const hidden = left.length === 0 && !wanted.every((x) => agreed.has(x)) && await rootNeeded(host, snap, devices) ? (reading?.hidden ?? []).filter((x) => !agreed.has(x)) : null;
+  const signer = hidden !== null && hidden.length === 0 && reading?.inbox !== true && !agreed.has('inbox');
+  if (left.length > 0 || hidden !== null && hidden.length > 0 || signer) {
+    const long = waited.sec >= READING_SAID_AFTER_SEC;
+    if (reading === null ? !long : reading.more && waited.passes < READING_PASSES) return { status: 'waiting', cause: 'working' };
+    if (signer && !long) return { status: 'waiting', cause: 'signer' };
+    // Another phone's repair can't help where the relay has it all and can't give it.
+    const part = left.length > 0 && left.every((x) => reading?.part.includes(x));
+    return refusedFor({ kind: 'relays', relays: left.length > 0 ? left : signer ? ['inbox'] : hidden!, managing: record.managing === person, others: others && !part, ...(part ? { part } : {}) });
+  }
+  const missing = devices.length === 0 ? { count: 0, unsure: false } : await missingFrom(host, snap, devices);
+  if (missing.count > (note.missing ?? 0) || (missing.unsure && note.unsure !== true)) return refusedFor({ kind: 'missing', ...missing, others });
+  // The root may still be in the messages to the person where a relay that gives the facts keeps those back: then it is waited for. A relay that couldn't be read at all, which they agreed to do without, isn't.
+  if (nobodys === undefined || reading?.inbox !== true || reading.through.length === 0 || reading.hidden.some((x) => reading.through.includes(x) || !agreed.has(x))) return null;
+  const none = await nobodys(snap);
+  return none === null || none.root === note.keys ? null : refusedFor({ kind: 'keys', root: none.root, others: false });
+}
+
+/**
+ * The person's clear yes to going on without what the banner named (`wait`, as it was shown; spec 02 §2). Saved in the recovery note, so it outlives the app; it covers only that: another relay,
+ * or more missing items, is asked about again. For a child's device it is the answer: it stays, or goes where the wait says `remove`. Returns whether it was saved.
+ */
+export async function goOnWithRestore(session: ProfileSession, ports: Pick<RecoveryPorts, 'db'>, wait: RestoreWait): Promise<boolean> {
+  if (session.closed || session.profile.role === 'child') return false;
+  const key = restoreRecoverKey(session.profile.id), note = readRecoverNote(await ports.db.setting(key));
+  if (note === null || note === 'corrupt') return false;
+  const next: RecoverNote = { ...note };
+  if (wait.kind === 'relays') next.without = [...new Set([...(note.without ?? []), ...wait.relays])];
+  else if (wait.kind === 'missing') { next.missing = Math.max(note.missing ?? 0, wait.count); if (wait.unsure) next.unsure = true; }
+  else if (wait.kind === 'device') next.gone = [...new Set([...(note.gone ?? []), wait.device])];
+  else if (wait.kind === 'stay') { next.stay = wait.stay; next.hidden = wait.hidden; if (wait.more) next.gone = [...new Set([...(note.gone ?? []), ...wait.more])]; if (wait.kids) next.kidsGone = [...new Set([...(note.kidsGone ?? []), ...wait.kids.named.map((d) => d.device), ...wait.kids.more])]; }
+  else if (wait.kind === 'child') { const at = wait.remove ? 'kidsGone' : 'kidsKept'; next[at] = [...new Set([...(note[at] ?? []), wait.device])]; }
+  else if (wait.kind === 'keys') next.keys = wait.root;
+  else next.later = true;
+  await ports.db.putSetting(key, JSON.stringify(next));
+  session.retry();
+  return true;
 }
 
 /** The pending id of the recovery in the scheduler (it shows in `scheduler.waiting` while it waits for the signer). */
@@ -839,15 +1071,45 @@ export async function resumeRecovery(session: ProfileSession, ports: RecoveryPor
     }, { needsSigner: false }); // looking at the ledger and the note needs no signer
     return true;
   }
+  const begun = ports.clock.nowSeconds(), waited = { sec: 0, passes: 0 };
+  let moves = 0;
+  // Each pass of the catch-up is looked at as it ends, also while the wait is on the screen: a relay that comes back needs no press.
+  const off = session.subscribeRestoreReading(() => { waited.passes++; if (!session.closed) session.recheckPending(RECOVERY_ID); });
   session.addHostPending(RECOVERY_ID, async (host, signal) => {
-    const outcome = await recoverRestored(host, ports, note, signal);
+    // Read again each round: the person may have agreed to go on without something.
+    const saved = readRecoverNote(await ports.db.setting(restoreRecoverKey(session.profile.id))), now = saved === null || saved === 'corrupt' ? note : saved;
+    waited.sec = ports.clock.nowSeconds() - begun;
+    const wait = await readBeforeCut(session, host, ports, now, waited, (snap) => nobodysRoot(host, snap, now));
+    if (wait !== null) return wait;
+    if (moves >= MOVES_BEFORE_ASKING && now.later !== true) {
+      moves = 0; // Try again looks again as often.
+      const snap = host.fathom().snapshot();
+      return refusedFor({ kind: 'later', others: snap !== null && othersListed(snap, [...lostDevices(now), host.device.pubkey]) });
+    }
+    const outcome = await recoverRestored(host, ports, now, signal, () => { moves++; });
     if (outcome.status === 'done') {
+      off();
       session.setFinishingRestore(false);
       onDone?.();
     }
     return outcome;
   });
   return true;
+}
+
+/**
+ * Spec 02 §2 "After the recovery": this device bound itself, and counts for nobody while the record lists another device of the person that the identity hasn't removed (the managing guardian said yes to
+ * it meanwhile), whether that one counts here or not. The recovery is then taken up again: it asks about that device, and removes it. `watchAfterRecovery` looks whenever this device counts for nobody. Returns whether it was.
+ */
+export async function recoverAgain(session: ProfileSession, ports: RecoveryPorts): Promise<boolean> {
+  const snap = session.closed || session.profile.role === 'child' ? null : session.snapshot(), { person, device: me, id } = session.profile;
+  if (snap === null || snap.ledger.devices.has(me) || snap.ledger.conflicts.has(me) || !boundItself(snap, me) || !otherLiveDevices(snap, person, [me]).some((d) => d.listed)) return false;
+  if ((await ports.db.setting(restoreRecoverKey(id))) !== null || session.closed) return false;
+  // The device it replaced: only a recovery has the identity remove one.
+  const old = [...snap.ledger.devices].find(([, b]) => b.person === person && b.by === 'identity');
+  if (old === undefined) return false;
+  await ports.db.putSetting(restoreRecoverKey(id), JSON.stringify({ from: old[0], label: 'This device', platform: 'web' }));
+  return resumeRecovery(session, ports);
 }
 
 /** The exporting device's key out of a note that is otherwise unreadable, when that part of it can still be read. */
@@ -869,15 +1131,9 @@ export function corruptNoteMoot(host: SessionHost, raw: string): boolean {
   const snap = host.fathom().snapshot();
   const person = host.profile.person;
   if (!snap || snap.ledger.devices.get(host.device.pubkey)?.person !== person) return false;
-  const others = otherLiveDevices(snap, person, [host.device.pubkey]);
-  const from = corruptFrom(raw);
-  if (from === null) {
-    // Nothing names the file's device, so no device of the person may be live: the record's list is not enough, the ledger may bind one the record does not list yet.
-    const ledgerLive = [...snap.ledger.devices].some(([d, e]) => d !== host.device.pubkey && e.person === person && e.by == null);
-    return others.length === 0 && !ledgerLive;
-  }
-  const entry = snap.ledger.devices.get(from);
-  return !others.includes(from) && !(entry?.person === person && entry.by == null);
+  const from = corruptFrom(raw), live = [...otherLiveDevices(snap, person, []).map((d) => d.device), ...liveDevices(snap, person)].filter((d) => d !== host.device.pubkey);
+  // Where nothing names the file's device, no other device of the person may be live, listed or not.
+  return from === null ? live.length === 0 : !live.includes(from);
 }
 
 /**
@@ -894,11 +1150,15 @@ export async function stopFinishingRestore(session: ProfileSession, ports: Pick<
   return true;
 }
 
+/** What the recovery waits for, or stops at, while a removal that has to stay isn't signed or saved. */
+const unsignedStaying = (why: NonNullable<Awaited<ReturnType<typeof signStaying>>>): PendingOutcome => why === 'waiting-for-signer' ? { status: 'waiting', cause: 'signer' } : why === 'not-writer' ? { status: 'waiting', cause: 'working' }
+  : { status: 'refused', detail: why === 'signer-refused' ? why : 'removal-not-signed' };
+
 /**
  * One try at the recovery of a restored profile (02 §2: closing batch over the exporting device's remaining facts, the identity's removal of that key, self-binding), then, for
  * the managing guardian, the record version that lists the new device. Done clears the note. `waiting` while the signer is asleep, `refused` for a refusal shown once.
  */
-export async function recoverRestored(host: SessionHost, ports: RecoveryPorts, note: RecoverNote, signal: AbortSignal): Promise<PendingOutcome> {
+export async function recoverRestored(host: SessionHost, ports: RecoveryPorts, note: RecoverNote, signal: AbortSignal, onMoved?: () => void): Promise<PendingOutcome> {
   try {
     const f = host.fathom();
     if (signal.aborted) return { status: 'waiting', cause: 'working' };
@@ -906,22 +1166,63 @@ export async function recoverRestored(host: SessionHost, ports: RecoveryPorts, n
     const snap = f.snapshot();
     if (!snap || snap.records.length === 0) return { status: 'refused', detail: 'no-family-record' };
     if (snap.ledger.devices.get(host.device.pubkey)?.person !== person) {
-      // spec 02 §2: a restore is refused while the record lists another live device of the person, and again right before the recovery (01 §4 "Resuming, in detail"): the record
-      // may have changed since the restore finished, and core's recovery removes every live device the record lists for the person, which would cut that phone.
-      if (otherLiveDevices(snap, person, [note.from, host.device.pubkey]).length > 0) return { status: 'refused', detail: 'other-device' };
+      // spec 02 §2 "Another device": core's recovery removes every live device of the person, which would cut a phone still in use. So each one beside the exporting device is asked about first,
+      // here, on what the relays hold by now, one at a time: the person still has it (this restore is given up), or doesn't, and it goes with the recovery. The listed ones come first, then the last
+      // ones added, up to `UNLISTED_NAMED`; of the rest the number is told, before the first signature.
+      const me = host.device.pubkey, inRecord = (at: Snapshot): readonly string[] => at.records.at(-1)!.devices[person] ?? [];
+      const askNext = async (at: Snapshot, others: readonly OtherDevice[]): Promise<PendingOutcome | null> => {
+        const next = others.find((d) => d.listed) ?? (agreed(at) < UNLISTED_NAMED ? others[0] : undefined);
+        return next === undefined ? null : refusedFor(await askedAbout(ports.db, at, person, me, next, [...lostDevices(note), next.device, me]));
+      };
+      /** The unlisted ones the person has agreed to so far: more than are named once the number of the rest was told. */
+      const agreed = (at: Snapshot): number => (note.gone ?? []).filter((d) => !inRecord(at).includes(d)).length;
+      // Once the person has agreed that what still arrives may be cut, core says below which of the unlisted ones would count all the same.
+      const others = otherLiveDevices(snap, person, [...lostDevices(note), me]).filter((d) => d.listed || note.later !== true), asking = await askNext(snap, others);
+      if (asking !== null) return asking;
+      if (others.length > 0 && agreed(snap) > UNLISTED_NAMED) await ports.db.putSetting(restoreRecoverKey(host.profile.id), JSON.stringify(note = { ...note, gone: [...(note.gone ?? []), ...others.splice(0).map((d) => d.device)] }));
+      const rest = others.map((d) => d.device);
       // spec 02 §2 "Recovery also removes the key it replaces": the key must be this person's own (core refuses another's as `invalid-replaces`).
-      const own = snap.ledger.devices.get(note.from)?.person === person ? [note.from] : [];
-      // spec 02 §2 "A guardian's recovery also removes the child devices the replaced device set up": the child profiles that lived on the exporting device. Core removes those this
-      // guardian has a link for, in this recovery; the others are left (reported as `willCut`) and removed after the person confirms (child-devices.ts, Settings → Devices).
-      const here = new Set((await ports.db.profiles()).map((p) => p.device));
-      const replaces = [...own, ...childDevicesBoundBy(snap, own, here)];
-      let r = await abortable(f.recover(host.signer, { label: note.label, platform: note.platform, replaces }), signal);
+      const own = lostDevices(note).filter((d) => snap.ledger.devices.get(d)?.person === person);
+      // spec 02 §4: what the replaced devices had removed stays removed. The person is told first, then it is signed and kept before the recovery asks for anything, so none of it counts in between.
+      // spec 02 §2 "A guardian's recovery also removes the child devices the replaced device set up": with relays the person is asked about each child's device, which can be the child's own phone; what goes
+      // without a question is told at the stop below. Once what still arrives may be cut, core says which of the unconfirmed ones would count all the same.
+      const kids = await childrenOf(ports.db, snap, person, note, rest), asksKid = (at: Snapshot, device: string): PendingOutcome => { const { name: label, child: name } = namedKid(at, device); return refusedFor({ kind: 'child', device, label, name, others: false }); };
+      if (kids.ask[0] !== undefined) return asksKid(snap, kids.ask[0]);
+      const tell = note.later === true && !kids.lived ? [] : kids.tell, goes = kids.goes.filter((d) => tell.includes(d) || !kids.tell.includes(d));
+      const { now, question } = stayingRemoved(snap, [...kids.own, ...goes], person, me, { stay: note.stay ?? [], hidden: note.hidden ?? 0 });
+      if (question !== null || rest.length > 0 || tell.length > 0) return refusedFor({ kind: 'stay', names: [], ...now, ...question, ...(rest.length > 0 ? { more: rest } : {}), ...(tell.length > 0 ? { kids: kidsNamed(snap, tell, kids.lived) } : {}), others: false });
+      if (JSON.stringify(now.stay) !== JSON.stringify(note.stay ?? [])) await ports.db.putSetting(restoreRecoverKey(host.profile.id), JSON.stringify(note = { ...note, stay: now.stay }));
+      const unsigned = await abortable(signStaying(f, now.stay, person, host.signer, false), signal);
+      if (unsigned !== null) return unsignedStaying(unsigned);
+      if (now.stay.length > 0) await ports.checkpoint?.('after-effect:staying-signed');
+      // Looked at again after the signer's answer. Core removes those this guardian has a link for, in this recovery; the others are left (reported as `willCut`) and removed after the person confirms
+      // (child-devices.ts, Settings → Devices). One that nobody has been asked about or told of, core names (`unasked`).
+      const again = f.snapshot() ?? snap, replaces = (await childrenOf(ports.db, again, person, note)).own, leaves = kids.all.filter((d) => !kids.goes.includes(d));
+      replaces.push(...childDevicesBoundBy(again, replaces, new Set()).filter((d) => goes.includes(d)));
+      // Worked out anew each time: a device in use can have shown since that it has that root, and the root can have come.
+      const none = note.keys === undefined ? null : await nobodysRoot(host, again, note), under = none?.root === note.keys ? none?.under : undefined;
+      let r = await abortable(f.recover(host.signer, { label: note.label, platform: note.platform, replaces, asked: lostDevices(note), leaves, ...(now.stay.length > 0 ? { stay: now.stay.map((d) => d.device) } : {}), ...(note.later === true ? { dropLater: true } : {}), ...(under === undefined ? {} : { under }) }), signal);
       // Nothing to remove and nothing listed: this is the person's first device (02 §2 case 1), which binds itself.
       if (!r.ok && r.reason === 'nothing-to-recover') {
         const s = await abortable(f.selfBind({ label: note.label, platform: note.platform }), signal);
         r = s.ok || s.reason === 'already-bound' ? { ok: true, removed: [] } : { ok: false, reason: s.reason, ...(s.final === true ? { final: true as const } : {}) };
       }
       if (!r.ok) {
+        // One that turned up since the look above: asked about before anything more is signed.
+        const at = f.snapshot() ?? snap;
+        const child = (d: string): boolean => (at.ledger.devices.get(d)?.person ?? person) !== person && !inRecord(at).includes(d), theirs = (r.unasked ?? []).filter(child), mine = (r.unasked ?? []).filter((d) => !child(d));
+        if (mine.length > 0) {
+          const asked = await askNext(at, mine.map((device) => ({ device, listed: inRecord(at).includes(device) })));
+          if (asked !== null || agreed(at) <= UNLISTED_NAMED) return asked ?? refusedFor({ kind: 'stay', names: [], ...now, more: mine, others: false });
+          await ports.db.putSetting(restoreRecoverKey(host.profile.id), JSON.stringify(note = { ...note, gone: [...(note.gone ?? []), ...mine] }));
+        }
+        if (theirs.length > 0) {
+          const late = await childrenOf(ports.db, at, person, note), ask = late.ask.find((d) => theirs.includes(d)), told = late.tell.filter((d) => theirs.includes(d));
+          if (ask !== undefined) return asksKid(at, ask);
+          if (told.length > 0) return refusedFor({ kind: 'stay', names: [], ...now, kids: kidsNamed(at, told, late.lived), others: false });
+          await ports.db.putSetting(restoreRecoverKey(host.profile.id), JSON.stringify({ ...note, kidsGone: [...(note.kidsGone ?? []), ...theirs] }));
+        }
+        if (r.moved === true) { onMoved?.(); return { status: 'waiting', cause: 'working' }; }
         if (r.reason === 'waiting-for-signer') return { status: 'waiting', cause: 'signer' };
         if (r.reason === 'not-writer') return { status: 'waiting', cause: 'working' };
         // spec 02 §2 "never looping silently": a `final` reason (`stuck:*`, `cut-mismatch`, `child-tier-missing`) is a refusal shown once and asked again only by the person (the scheduler
@@ -930,13 +1231,19 @@ export async function recoverRestored(host: SessionHost, ports: RecoveryPorts, n
       }
       // spec 02 §2 "listed or not": the exporting device's key is checked to be removed by the identity (it is never assumed from the new device being bound). A key the ledger does
       // not bind to the person cannot be removed (core refuses it), so there is nothing to check for one.
-      if (own.length > 0 && f.snapshot()?.ledger.devices.get(note.from)?.by !== 'identity') return { status: 'refused', detail: 'old-not-removed' };
+      if (own.some((d) => f.snapshot()?.ledger.devices.get(d)?.by !== 'identity')) return { status: 'refused', detail: 'old-not-removed' };
       await ports.checkpoint?.('after-effect:recovered');
     }
     const after = f.snapshot();
     if (after?.ledger.devices.get(host.device.pubkey)?.person !== person) return { status: 'refused', detail: 'not-bound' };
+    // This device can save in the vaults now, so those removals are stored where every phone can read them.
+    const unsaved = await abortable(signStaying(f, note.stay ?? [], person, host.signer, true), signal);
+    if (unsaved !== null) return unsignedStaying(unsaved);
     const outcome = await listNewDevice(host, ports, note, signal);
     if (outcome !== null) return outcome;
+    // A child's phone that was removed on the person's word doesn't learn of it, so they are told to say so (settings/CutsBanner.svelte), until they have seen it.
+    const tell = toTell(f.snapshot(), note.kidsGone ?? []), key = restoreTellKey(host.profile.id);
+    if (tell.length > 0) await ports.db.putSetting(key, JSON.stringify([...new Set([...readTell(await ports.db.setting(key)), ...tell])]));
     await ports.db.putSetting(restoreRecoverKey(host.profile.id), null);
     await ports.checkpoint?.('after-effect:recovery-done');
     return { status: 'done' };
@@ -968,6 +1275,9 @@ async function listNewDevice(host: SessionHost, ports: RecoveryPorts, note: Reco
     await host.keyStore.delete(REKEY_LIST_NAME);
     return null;
   }
+  // That version is written in this person's own vault: where its newest root is one they went on without, the next one comes first.
+  const first = note.keys === undefined || ports.rng === undefined ? null : await nextRootFirst(host, { clock: ports.clock, rng: ports.rng, ...(ports.onError ? { onError: ports.onError } : {}) }, signal);
+  if (first !== null) return first;
   const slot = await sealedSlot(host.keyStore, REKEY_LIST_NAME);
   const keep = host.fathom().snapshot()?.ledger.devices.get(note.from)?.person === person ? [note.from] : [];
   await signAndSaveVersion(host, ports, signal, slot, (prev, rec) => listingContent(prev, rec, person, host.device.pubkey, keep), 'restore-list');

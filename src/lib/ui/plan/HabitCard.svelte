@@ -1,17 +1,19 @@
 <script lang="ts">
   import { type Clock, habitGrid, habitRecent, type HabitRow, localParts } from '$lib/views';
-  import { cryptoRng } from '../../core';
+  import { tick as drawn, untrack } from 'svelte';
+  import { cryptoRng, type Snapshot } from '../../core';
   import { getLocale } from '../../paraglide/runtime.js';
   import ConfirmDialog from '../log/ConfirmDialog.svelte';
   import { clockLabel, longDate } from '../log/format';
   import { deleteCopiesNote } from '../shell/delete-copies';
   import { shell } from '../shell/shell.svelte';
   import { t } from '../t';
-  import { type PlanActions, holdEditingWhile } from './actions.svelte';
+  import { type HabitForm, type PlanActions, holdEditingWhile } from './actions.svelte';
   import { bestText, frequencyText, streakText, totalText } from './habit-format';
   import { deleteHabitRequest, editHabitRequest, HABIT_TITLE_MAX, habitCheckRequests, habitStatusRequest } from './habit-requests';
   import LengthAndStart from './LengthAndStart.svelte';
   import { lengthText } from './length-format';
+  import { rowTargets, settleFocus } from './refocus';
 
   // One habit (spec 08 §7). Today's tick for its owner; on the Habits page also the last seven days, each a button (a day can be filled in
   // afterwards), the matrix of the last weeks, and Edit, Stop and Delete where the authority rules allow (06 §4). `compact` is the Today row:
@@ -22,19 +24,30 @@
   /** The owner's default for a habit with no length of its own (spec 08 §7). */
   const USUAL_MINUTES = 15;
 
-  let editing = $state(false);
+  // A form in progress is picked up again when the card is drawn anew: in the other list, or on its own once the habit is deleted elsewhere.
+  const resumed = untrack(() => actions.habitForms.get(row.id));
+  let editing = $state(resumed !== undefined);
   let confirming = $state(false);
   let saving = $state(false);
-  let title = $state('');
-  let perWeek = $state(7);
-  let minutes = $state(USUAL_MINUTES);
-  let start = $state('');
+  let title = $state(resumed?.title ?? '');
+  let perWeek = $state(resumed?.perWeek ?? 7);
+  let minutes = $state(resumed?.minutes ?? USUAL_MINUTES);
+  let start = $state(resumed?.start ?? '');
   let titleInput = $state<HTMLInputElement>();
+  // What the form opened with (not reactive): a save writes only what the person changed from it, so an edit made on another device meanwhile stays.
+  let opened: HabitForm['opened'] | undefined = resumed?.opened;
   let editButton = $state<HTMLButtonElement>();
+  let deleteButton = $state<HTMLButtonElement>();
+  let item = $state<HTMLLIElement>();
 
   holdEditingWhile(() => editing);
+  // Not while a save is out, so that stopping the habit can take the form with it.
+  $effect(() => {
+    if (editing && !saving && opened !== undefined) actions.habitForms.set(row.id, { row, title, perWeek, minutes, start, opened });
+  });
   $effect(() => (editing ? actions.beginItemEdit() : undefined));
 
+  const childName = $derived(row.owner === shell.snap?.profile?.person ? null : (shell.snap?.people?.find((m) => m.pubkey === row.owner)?.name ?? null));
   const today = $derived(localParts(clock.nowSec, clock.tz).date);
   const canTick = $derived(row.can.tick && !readOnly);
   const recent = $derived(habitRecent(row.days, today));
@@ -70,6 +83,7 @@
     perWeek = row.perWeek;
     minutes = row.minutes ?? USUAL_MINUTES;
     start = row.start ?? '';
+    opened = { title, perWeek, minutes, start };
     actions.error = null;
     editing = true;
     queueMicrotask(() => titleInput?.focus());
@@ -77,6 +91,7 @@
 
   function stopEdit(): void {
     editing = false;
+    actions.closeForm(row.id);
     queueMicrotask(() => editButton?.focus());
   }
 
@@ -84,31 +99,52 @@
     event.preventDefault();
     if (saving || title.trim() === '') return;
     saving = true;
-    const ok = await actions.run((snap) => [editHabitRequest(snap, row.owner, row.id, { title, perWeek, start, ...(minutes === (row.minutes ?? USUAL_MINUTES) ? {} : { minutes }) })]);
+    const ok = await actions.editing(row.owner, row.id, 'habit', (snap) => [editHabitRequest(snap, row.owner, row.id, { title, perWeek, minutes, start }, opened)]);
     saving = false;
     if (ok) stopEdit();
   }
 
-  async function setStatus(status: 'active' | 'archived'): Promise<void> {
+  async function setStatus(status: 'active' | 'archived', pressed: HTMLElement): Promise<void> {
+    if (saving) return;
     saving = true;
-    const ok = await actions.run((snap) => [habitStatusRequest(snap, row.owner, row.id, status)]);
+    const heading = [document.querySelector<HTMLElement>('main h1'), document.getElementById('main')];
+    const { owner, id, title: name } = row;
+    // The form leaves `habitForms` before the save (the card drawn anew in the other list opens as a card) and comes back if it fails.
+    const form = actions.habitForms.get(row.id);
+    actions.habitForms.delete(row.id);
+    const build = (snap: Snapshot) => [habitStatusRequest(snap, row.owner, row.id, status)];
+    const ok = status === 'archived' ? await actions.editing(row.owner, row.id, 'habit', build) : await actions.run(build);
     saving = false;
-    if (ok) editing = false;
+    if (ok) {
+      editing = false;
+      if (status === 'archived') actions.show({ kind: 'stopped', owner, id, title: name });
+    } else if (form !== undefined) {
+      actions.habitForms.set(row.id, form);
+      actions.formsVersion += 1;
+    }
+    if (!ok) return;
+    await drawn();
+    settleFocus(pressed, heading);
   }
 
   async function remove(): Promise<void> {
     saving = true;
-    await actions.run((snap) => [deleteHabitRequest(snap, row.owner, row.id)]);
+    const { owner, id, title: name } = row;
+    const pressed = deleteButton;
+    const after = rowTargets(item);
+    if (await actions.run((snap) => [deleteHabitRequest(snap, owner, id)])) actions.show({ kind: 'deleted', owner, id, title: name });
     saving = false;
     confirming = false;
+    await drawn();
+    settleFocus(pressed, [pressed, ...after]);
   }
 </script>
 
-<li class="habit" class:compact class:stopped={!active}>
+<li class="habit" class:compact class:stopped={!active} bind:this={item} data-row={row.id}>
   {#if editing}
     <form class="plan-form edit" onsubmit={save} aria-label={t('habits.editLabel', { title: row.title })}>
       <div class="plan-field">
-        <label for={`h-${row.id}-title`}>{t('habits.name')}</label>
+        <label for={`h-${row.id}-title`}>{childName === null ? t('habits.name') : t('habits.nameFor', { name: childName })}</label>
         <input id={`h-${row.id}-title`} type="text" bind:this={titleInput} bind:value={title} maxlength={HABIT_TITLE_MAX} required />
       </div>
       <div class="plan-field">
@@ -124,23 +160,23 @@
         <button type="button" onclick={stopEdit}>{t('common.cancel')}</button>
       </div>
       <div class="plan-actions">
-        <button type="button" disabled={saving} onclick={() => void setStatus('archived')}>{t('habits.stop')}</button>
+        <button type="button" aria-disabled={saving} onclick={(e) => void setStatus('archived', e.currentTarget)}>{t('habits.stop')}</button>
         <span class="hint">{t('habits.stopHint')}</span>
       </div>
     </form>
   {:else}
     <div class="line">
       {#if canTick}
-        <input id={`habit-${row.id}`} class="tick" type="checkbox" checked={row.doneToday} onchange={onTick} />
+        <input id={`habit-${row.id}`} class="tick" type="checkbox" checked={row.doneToday} data-tick={row.id} onchange={onTick} />
         <label class="title" for={`habit-${row.id}`}>{row.title}</label>
       {:else}
         <span class="title">{row.title}</span>
       {/if}
       {#if !compact && !readOnly}
         <span class="buttons">
-          {#if !active && row.can.edit}<button type="button" disabled={saving} onclick={() => void setStatus('active')}>{t('habits.startAgain')}</button>{/if}
+          {#if !active && row.can.edit}<button type="button" aria-disabled={saving} onclick={(e) => void setStatus('active', e.currentTarget)}>{t('habits.startAgain')}</button>{/if}
           {#if active && row.can.edit}<button type="button" bind:this={editButton} onclick={startEdit} aria-label={t('habits.editLabel', { title: row.title })}>{t('common.edit')}</button>{/if}
-          {#if row.can.delete}<button type="button" onclick={() => (confirming = true)} aria-label={t('habits.deleteLabel', { title: row.title })}>{t('common.delete')}</button>{/if}
+          {#if row.can.delete}<button type="button" bind:this={deleteButton} onclick={() => (confirming = true)} aria-label={t('habits.deleteLabel', { title: row.title })}>{t('common.delete')}</button>{/if}
         </span>
       {/if}
     </div>
@@ -153,7 +189,7 @@
       {#if !compact && best}<span>{best}</span>{/if}
       {#if !compact && row.days.length > 0}<span>{totalText(row.days.length)}</span>{/if}
       {#if row.addedBy}<span>{t('habits.setBy', { name: row.addedBy.name })}</span>{/if}
-      {#if !compact && row.confirmation === 'not-yet-confirmed'}<span>{t('sync.notConfirmed')}</span>{/if}
+      {#if !compact && row.confirmation === 'not-yet-confirmed'}<span class="unconfirmed-mark" role="img" aria-label={t('sync.notConfirmed')} title={t('sync.notConfirmed')}></span>{/if}
     </p>
     {#if !compact}
       <div class="week" role="group" aria-label={t('habits.lastSevenDays', { title: row.title })}>
@@ -173,7 +209,7 @@
     {/if}
   {/if}
   {#if confirming}
-    <ConfirmDialog message={t('habits.deleteConfirm')} note={deleteCopiesNote(shell.snap.session, shell.snap.profile?.role === 'adult')} confirmLabel={t('common.delete')} busy={saving} onconfirm={() => void remove()} oncancel={() => (confirming = false)} />
+    <ConfirmDialog message={t('habits.deleteConfirm', { title: row.title })} note={deleteCopiesNote(shell.snap.session, shell.snap.profile?.role === 'adult')} confirmLabel={t('common.delete')} busy={saving} onconfirm={() => void remove()} oncancel={() => (confirming = false)} />
   {/if}
 </li>
 
@@ -188,6 +224,7 @@
   }
   .line {
     display: flex;
+    flex-wrap: wrap;
     gap: 0.75rem;
     align-items: center;
     min-height: var(--target);
@@ -229,7 +266,7 @@
     }
   }
   .title {
-    flex: 1;
+    flex: 1 1 min(10rem, calc(100% - 3rem));
     min-width: 0;
     margin: 0;
     font-weight: 600;
@@ -243,7 +280,7 @@
     display: flex;
     flex-wrap: wrap;
     gap: 0.25rem;
-    flex: none;
+    min-width: 0;
   }
   .meta {
     display: flex;

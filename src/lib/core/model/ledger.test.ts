@@ -23,6 +23,16 @@ describe('buildLedger', () => {
     expect(buildLedger(s.input()).facts.get(entry.id)?.batchN).toBe(1);
   });
 
+  it('refuses a habit check signed outside the dates there are, and still judges the rest', () => {
+    const s = scenario();
+    s.standardFamily();
+    const good = s.fact('samPhone', 'sam', 'own', { type: 'entry', item: '0a'.repeat(16), op: 'create', set: { date: '2026-01-01', mode: 'write', text: 'Built a den' } });
+    const bad = s.fx.sealWith(s.fx.devices.samPhone, 'sam', 'own', { l: '50', type: 'habit.check', item: '0b'.repeat(16), op: 'create', set: { habit_id: '0c'.repeat(16), date: '2026-01-01' } }, 2, 1e15);
+    const l = buildLedger(s.input([...s.events, bad]));
+    expect(statusOf(l, bad.id)).toEqual({ kind: 'refused', reason: 'bad-fields' });
+    expect(statusOf(l, good.id)).toEqual({ kind: 'accepted' });
+  });
+
   it('facts of an unconfirmed self-bound device are parked', () => {
     const s = scenario();
     const mum = s.fx.devices.mumPhone.pubkey;

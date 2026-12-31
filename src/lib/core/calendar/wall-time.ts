@@ -52,6 +52,11 @@ export function addDays(date: string, days: number): string {
   return dateFromNumber(dateNumber(date) + days * DAY_MS);
 }
 
+/** The day after `date`, or `date` itself on the last supported one: an exclusive end past 9999-12-31 cannot be written. */
+export function dayAfter(date: string): string {
+  return date === '9999-12-31' ? date : addDays(date, 1);
+}
+
 export function daysBetween(from: string, to: string): number {
   return (dateNumber(to) - dateNumber(from)) / DAY_MS;
 }

@@ -1,4 +1,4 @@
-import { type FamilyRecord, HEX64, type KeyStore, parseWire, verifySignedEvent } from '../core';
+import { type FamilyRecord, HEX64, type KeyStore, parseWire, syncBefore, verifySignedEvent } from '../core';
 import type { EndpointCodec } from '../core/sync/outbox';
 import {
   ask,
@@ -69,7 +69,7 @@ export function normalizeStorage(codec: EndpointCodec, input: StorageModeInput):
 
 // ---- sealed progress --------------------------------------------------------------------------------------------------------------------------
 
-/** The storage of the record a change replaces, kept for the old-relay repair (mode 3 is never replaced from here). */
+/** The storage a change leaves, kept for the old-relay repair (mode 3 is never replaced from here). */
 export interface PreviousStorage { mode: 1 | 2; relays: string[]; media: string[] }
 
 /** Sealed progress, so a lock, reload or signer timeout repeats the same signed template and a seeding stopped half-way is finished. */
@@ -80,7 +80,7 @@ export interface StorageModeProgress {
   media: string[];
   /** The accepted record the approved template was built on; null until the person has confirmed. */
   base: string | null;
-  /** What that record held, for the transition note. */
+  /** What that record held, for the transition note; when it had sync off, what the last version with sync on held. */
   previous: PreviousStorage | null;
   record: RecordSlot | null;
 }
@@ -137,7 +137,12 @@ function holds(rec: FamilyRecord, p: Pick<StorageModeProgress, 'mode' | 'relays'
   return s.mode === 2 && same(s.relays, p.relays) && same(s.media, p.media);
 }
 
-const previousOf = (rec: FamilyRecord): PreviousStorage | null => (rec.storage.mode === 1 ? { mode: 1, relays: [], media: [] } : rec.storage.mode === 2 ? { mode: 2, relays: [...rec.storage.relays], media: [...rec.storage.media] } : null);
+/** Turning sync on again leaves the relays of the last version that had it on: the family's other phones look there (spec 05 §1). */
+const previousOf = (records: readonly FamilyRecord[]): PreviousStorage | null => {
+  const rec = records.at(-1)!, before = syncBefore(records);
+  return before ? { mode: 2, relays: [...before.relays], media: [...before.media] } : heldBy(rec);
+};
+const heldBy = (rec: FamilyRecord): PreviousStorage | null => (rec.storage.mode === 1 ? { mode: 1, relays: [], media: [] } : rec.storage.mode === 2 ? { mode: 2, relays: [...rec.storage.relays], media: [...rec.storage.media] } : null);
 
 export type BeginStorageModeResult =
   | { ok: true; changed: boolean }
@@ -203,7 +208,7 @@ export async function peekStorageTransitions(ks: KeyStore, nowSeconds: number): 
 }
 
 /**
- * Notes that the record `record` replaced mode-2 storage, once (a repeat of the same record adds nothing). Older notes past 30 days are dropped. An unreadable note is
+ * Notes that the record `record` left mode-2 storage (its predecessor's, or the last one before sync was off), once (a repeat of the same record adds nothing). Older notes past 30 days are dropped. An unreadable note is
  * replaced by this one: it is housekeeping for the old-relay repair, never a reason for the switch to stick.
  */
 async function noteTransition(ks: KeyStore, record: string, at: number, previous: PreviousStorage | null): Promise<void> {
@@ -266,14 +271,14 @@ export function runStorageMode(host: SessionHost, ports: Pick<ChildPorts, 'clock
     if (!holds(rec, p)) {
       // A record that moved on needs a fresh confirmation, with what it now holds shown.
       if (p.record === null || p.record.version !== rec.version + 1 || p.base !== rec.eventId) {
-        if (!(await ask(ports.confirm({ kind: 'storage-mode', from: rec.storage.mode, mode: p.mode, relays: p.relays, media: p.media }, s), s))) {
+        if (!(await ask(ports.confirm({ kind: 'storage-mode', from: rec.storage.mode, mode: p.mode, relays: p.relays, media: p.media, ...(syncBefore(liveFathom(host, s).snapshot()!.records) ? { again: true as const } : {}) }, s), s))) {
           if (s.aborted) return { status: 'waiting', cause: 'working' };
           await host.keyStore.delete(STORAGE_MODE_NAME);
           return { status: 'done' };
         }
         // The snapshot may have changed while the dialog was open. Never apply an unseen change to another record version.
         if (liveFathom(host, s).snapshot()?.records.at(-1)?.eventId !== rec.eventId) return { status: 'waiting', cause: 'working' };
-        p = { ...p, base: rec.eventId, previous: previousOf(rec), record: null };
+        p = { ...p, base: rec.eventId, previous: previousOf(liveFathom(host, s).snapshot()!.records), record: null };
       }
       const signed = await signAndSaveVersion(host, ports, s, {
         get: () => p!.record,

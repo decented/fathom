@@ -37,8 +37,8 @@ for (const scheme of ['light', 'dark'] as const) {
       await page.locator('a[href="/settings/device-setup"]').first().click();
       await expect(page.getByRole('heading', { level: 1, name: 'Add another device' })).toBeVisible();
       // Without network sync there is nothing to set up over, and the page says so; the code and the words are checked in device-add.spec.ts.
-      await expect(page.getByRole('alert')).toHaveText('Setup has paused. Nothing is lost. Press Back, then start this step again.');
-      await expectNoSeriousViolations(page, `Settings, add another device, paused (${scheme})`);
+      await expect(page.getByText('Turn on sync first, in Settings, Storage. A new device gets your data through sync.', { exact: true })).toBeVisible();
+      await expectNoSeriousViolations(page, `Settings, add another device, sync off (${scheme})`);
       await page.goto('/settings/this-device/connect');
       await expect(page.getByRole('heading', { level: 1, name: 'Connect to Signet again' })).toBeVisible();
       await expectNoSeriousViolations(page, `Settings/this-device/connect (${scheme})`);

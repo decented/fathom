@@ -43,6 +43,12 @@ public final class FathomWebViewClient extends BridgeWebViewClient {
         super.onPageStarted(view, url, favicon);
         android.app.Activity activity = bridge.getActivity();
         if (activity != null) SecureWindow.set(activity.getWindow(), false);
+        // Nor does it have a save in flight (FathomFilesPlugin).
+        com.getcapacitor.PluginHandle files = bridge.getPlugin("FathomFiles");
+        if (files != null && files.getInstance() instanceof FathomFilesPlugin) ((FathomFilesPlugin) files.getInstance()).pageStarted();
+        // Nor a photo: one still being taken is for a page that has gone, and the originals already read or left behind are deleted (FathomCameraPlugin).
+        com.getcapacitor.PluginHandle camera = bridge.getPlugin("FathomCamera");
+        if (camera != null && camera.getInstance() instanceof FathomCameraPlugin) ((FathomCameraPlugin) camera.getInstance()).pageStarted();
         // Nor does it hold Back: until the new page says a screen with a parent is showing, Back is Android's (FathomBackPlugin).
         com.getcapacitor.PluginHandle back = bridge.getPlugin("FathomBack");
         if (back != null && back.getInstance() instanceof FathomBackPlugin) ((FathomBackPlugin) back.getInstance()).reset();

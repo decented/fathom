@@ -8,6 +8,7 @@ import {
   type Fathom,
   fromUtf8,
   inProcessLocks,
+  KIND_FACT,
   type KeyStore,
   memoryKeyStore,
   memoryStore,
@@ -15,16 +16,20 @@ import {
   newId,
   openFathom,
   readFactHeader,
+  readFactTags,
   type SaveRequest,
   type Snapshot,
   tierKey,
   toBase64,
   toHex,
-  type VerifiedEvent,
-} from '../core';
+  type VerifiedEvent, itemKey } from '../core';
 import { insecureSeededRng } from '../core/ports';
+import { decryptWithFactKey } from '../core/crypto/fact-cipher';
+import { fromHex } from '../core/bytes';
 import { collectProof } from '../core/proof/collect';
 import { verifyProof } from '../core/proof/verify';
+import { proofEarlier } from '../core/proof/versions';
+import { earlierWords } from '../ui/proof/form.svelte';
 import { fakeSigner } from '../../../test/fake-signer';
 import { signDeterministic } from '../../../test/deterministic-sign';
 import { makeProof, unconfirmedChosen } from './proof-export';
@@ -188,7 +193,10 @@ describe('evidence bundle export (spec 10 §4)', () => {
     const edit = { ...base, id: 'e1'.repeat(32), author: stray, batchN: null, l: '999', content: { ...base.content, l: '999', set: { text: 'From a device no one confirmed.' } } };
     const only = { ...base, id: 'e2'.repeat(32), author: stray, batchN: null, content: { ...base.content, item: lone, op: 'create' as const, set: { date: '2026-11-01', mode: 'write', text: 'Alone.' } } };
     const facts = new Map([...snap.ledger.facts, [edit.id, edit], [only.id, only]]);
-    const doctored = { ...snap, ledger: Object.assign(Object.create(snap.ledger) as Snapshot['ledger'], { facts }) };
+    const items = new Map(snap.model.items), cKey = itemKey(h.adult, h.c, 'entry'), c = items.get(cKey)!;
+    items.set(cKey, { ...c, result: { ...c.result, state: { ...c.result.state!, factIds: [...c.result.state!.factIds, edit.id] } } });
+    items.set(itemKey(h.adult, lone, 'entry'), { ...c, key: itemKey(h.adult, lone, 'entry'), item: lone, result: { ...c.result, state: { ...c.result.state!, item: lone, factIds: [only.id] } } });
+    const doctored = { ...snap, model: { ...snap.model, items }, ledger: Object.assign(Object.create(snap.ledger) as Snapshot['ledger'], { facts }) };
     const chosen = [{ item: h.c, type: 'entry' as const, showText: true, includeMedia: false }, { item: lone, type: 'entry' as const, showText: true, includeMedia: false }];
     expect(unconfirmedChosen(doctored, h.adult, chosen)).toEqual({ unconfirmed: 0, leftOut: 2 });
     const rows = (await h.store.readAll()).events;
@@ -204,6 +212,61 @@ describe('evidence bundle export (spec 10 §4)', () => {
     expect(verifyProof(r.text).problems).toEqual([]);
     // Every chosen version left out this way: refused as having no batches.
     expect(await collectProof(src, { person: h.adult, name: 'Alex', items: [{ item: lone, type: 'entry', showText: false, includeMedia: false }] })).toEqual({ ok: false, reason: 'no-batches' });
+    await h.fathom.close();
+  });
+});
+
+// Every version is in the file by the format (spec 10 §4), so what a person took out of an item goes with it. What the file opens is read from the file made here, and the screen says as much and no more.
+describe('what an evidence file gives of an item\'s earlier versions, and what the screen says of it', () => {
+  const PUT = 'My doctor says it is serious.';
+  async function changed() {
+    const h = await adultWithEntries(), rng = insecureSeededRng('earlier-versions'), taken = rng.bytes(300), kept = rng.bytes(200), gone = encryptMedia(taken, rng), stays = encryptMedia(kept, rng);
+    const ref = (m: typeof gone) => ({ media_id: newId(rng), type: 'photo', mime: 'image/png', size: m.ciphertext.length, sha256: m.sha256Hex, key: m.keyHex }), still = ref(stays);
+    const put = async (item: string, op: 'create' | 'edit', set: Record<string, unknown>, blobs: SaveRequest['blobs'] = []) => {
+      const r = await h.fathom.save({ vaultOwner: h.adult, tierName: 'private', content: { type: 'entry', item, op, set }, blobs }); if (!r.ok) throw new Error(r.reason);
+    };
+    const [both, words] = [id32(9), id32(10)], first = { date: '2026-11-01', mode: 'write', title: 'Pond', text: `Frogspawn today. ${PUT}` };
+    await put(both, 'create', { ...first, media: [ref(gone), still] }, [gone, stays].map((m) => ({ sha256: m.sha256Hex, bytes: m.ciphertext })));
+    await put(both, 'edit', { text: 'Frogspawn today.', media: [still] });
+    await put(words, 'create', { ...first, media: [still] }); await put(words, 'edit', { text: 'Frogspawn today.' });
+    /** What anybody who has the file can open in it, and what the screen says at the item. */
+    const made = async (item: string, showText: boolean, includeMedia: boolean) => {
+      const r = await makeProof(h.fathom, { person: h.adult, name: 'Alex', items: [{ item, type: 'entry', showText, includeMedia }] }); if (!r.ok) throw new Error(r.reason);
+      const shown = verifyProof(r.bytes).items[0]!, opened = shown.versions.map((v) => v.shown?.text);
+      const facts = (JSON.parse(fromUtf8(r.bytes)) as { items: { facts: { event: VerifiedEvent; key?: string }[] }[] }).items[0]!.facts;
+      // What a version says is opened with the key that stands beside it: also the photo's own key, with which the copy on a relay opens.
+      const inside = facts.flatMap(({ event, key }) => (key === undefined ? [] : [decryptWithFactKey(event.content, fromHex(key, 32), { kind: KIND_FACT, tierId: readFactTags(event)!.tierId, epochId: readFactHeader(event.content).epochId, devicePubkey: event.pubkey })]));
+      return { said: earlierWords(proofEarlier(h.fathom.snapshot()!, h.adult, item, 'entry'), showText, includeMedia), versions: shown.versions.length, words: opened.some((x) => x?.includes(PUT)),
+        named: inside.some((x) => x.includes(gone.keyHex)), photo: shown.media.some((m) => m.sha256 === gone.sha256Hex && m.opens) };
+    };
+    return { h, both, words, made };
+  }
+
+  it('its text shown: the words and the photo that were taken out are in it, and both are said', async () => {
+    const { h, both, made } = await changed();
+    expect(await made(both, true, false)).toEqual({ said: ['proof.earlier', 'proof.earlierMedia'], versions: 2, words: true, named: true, photo: false });
+    expect(await made(both, true, true)).toEqual({ said: ['proof.earlier', 'proof.earlierMedia'], versions: 2, words: true, named: true, photo: true });
+    await h.fathom.close();
+  });
+  it('its text withheld and its photos included: the photo that was taken out goes in and opens, and that alone is said', async () => {
+    const { h, both, words, made } = await changed();
+    expect(await made(both, false, true)).toEqual({ said: ['proof.earlierMediaOnly'], versions: 2, words: false, named: false, photo: true });
+    expect(await made(words, false, true)).toEqual({ said: [], versions: 2, words: false, named: false, photo: false });
+    expect(await made(both, false, false)).toEqual({ said: [], versions: 2, words: false, named: false, photo: false });
+    await h.fathom.close();
+  });
+  it('no photo was taken out: nothing is said of photos; one version only: nothing at all', async () => {
+    const { h, words, made } = await changed();
+    expect(await made(words, true, true)).toEqual({ said: ['proof.earlier'], versions: 2, words: true, named: false, photo: false });
+    expect(await made(h.a, true, true)).toEqual({ said: [], versions: 1, words: false, named: false, photo: false });
+    await h.fathom.close();
+  });
+  it('a to-do that was only ticked has no earlier version', async () => {
+    const h = await adultWithEntries(), todo = id32(11), put = async (op: 'create' | 'edit' | 'tick', set?: Record<string, unknown>) => {
+      const r = await h.fathom.save({ vaultOwner: h.adult, tierName: 'private', content: { type: 'todo', item: todo, op, ...(set ? { set } : {}) } }); if (!r.ok) throw new Error(r.reason);
+    }, said = () => proofEarlier(h.fathom.snapshot()!, h.adult, todo, 'todo');
+    await put('create', { owner: h.adult, deadline: { kind: 'none' }, title: 'Feed the fish' }); await put('tick'); expect(said()).toEqual({ versions: false, media: false });
+    await put('edit', { title: 'Feed them' }); expect(said()).toEqual({ versions: true, media: false });
     await h.fathom.close();
   });
 });

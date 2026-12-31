@@ -26,7 +26,7 @@ describe('today (spec 15 §2)', () => {
     expect(t.firstEntryAt).not.toBeNull();
   });
 
-  it('shows the latest entry’s first written line, and places marks by the actual day of writing', () => {
+  it('shows the latest entry’s title, or its first written line, and places marks by the actual day of writing', () => {
     const s = scenario();
     s.standardFamily();
     const mum = s.fx.people.mum.pubkey;
@@ -35,7 +35,9 @@ describe('today (spec 15 §2)', () => {
     const latest = s.fact('mumPhone', 'mum', 'private', { type: 'entry', item: itemId(31), op: 'create', set: { date: '2026-10-15', mode: 'write', title: 'A different title', text: 'First line\nSecond line' } });
     const snap = withCreatedAt(snapshotOf(s), { [previous.id]: clock.nowSec - 3600, [latest.id]: clock.nowSec - 60 });
     const view = today(snap, mum, clock, mum);
-    expect(view.latestEntry).toEqual({ id: itemId(31), line: 'First line', createdAt: clock.nowSec - 60 });
+    expect(view.latestEntry).toEqual({ id: itemId(31), line: 'A different title', createdAt: clock.nowSec - 60 });
+    const untitled = s.fact('mumPhone', 'mum', 'private', { type: 'entry', item: itemId(32), op: 'create', set: { date: '2026-10-15', mode: 'write', text: 'First line\nSecond line' } });
+    expect(today(withCreatedAt(snapshotOf(s), { [previous.id]: clock.nowSec - 3600, [latest.id]: clock.nowSec - 60, [untitled.id]: clock.nowSec - 30 }), mum, clock, mum).latestEntry?.line).toBe('First line');
     expect([...view.writtenToday].sort((a, b) => a - b)).toEqual([clock.nowSec - 3600, clock.nowSec - 60]);
     expect(view.loggedToday).toBe(1);
   });

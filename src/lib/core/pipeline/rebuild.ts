@@ -1,3 +1,4 @@
+import { devicesPassedOver, type KeptRemoval } from '../bindings/kept-removals';
 import { deepFreeze, utf8 } from '../bytes';
 import { type VerifiedEvent, type VerifyCache, pickEvent, verifySignedEvent } from '../events/event';
 import { KIND_FACT, readFactTags } from '../events/fact-event';
@@ -9,6 +10,7 @@ import type { KeyRing } from '../keys/keyring';
 import { buildLedger, type ErasedFact, type FactStatus, type Ledger } from '../model/ledger';
 import { buildModel, type FamilyModel } from '../model/model';
 import type { EventRow, ParkedRow, Write } from '../store/store';
+import { helloKeysNow, type HelloKeys } from '../sync/hello-keys';
 
 /** An immutable view of the family at one moment: the accepted record chain, the ledger, the model (spec 05 §6, M1c decision 6). */
 export interface Snapshot {
@@ -16,6 +18,8 @@ export interface Snapshot {
   ledger: Ledger;
   model: FamilyModel;
   highWater: string;
+  /** The devices only a version of the record that lost names (`devicesPassedOver`), as far as this snapshot was made from what the device holds. */
+  passedOver?: readonly string[];
 }
 
 export interface RebuildInput {
@@ -28,11 +32,19 @@ export interface RebuildInput {
   /** The device's trust anchor (spec 01 §3) and the family it belongs to. */
   anchor: string;
   familyId: string;
-  keys: (record: FamilyRecord, chain: readonly FamilyRecord[]) => Promise<Pick<KeyRing, 'keyFor' | 'tierIndex'>>;
+  keys: (record: FamilyRecord, chain: readonly FamilyRecord[]) => Promise<Pick<KeyRing, 'keyFor' | 'tierIndex'> & Partial<Pick<KeyRing, 'ownKeys' | 'ownRootKeys'>>>;
+  /** This device: its own facts are also tried with the keys kept for them (`LedgerInput.own`). */
+  self?: string;
   /** `unreadable` is shared by the chain rounds and the ledger, so a row no key opens is decoded at most once per rebuild (and not again while it stays unreadable). */
   caches: { verify: VerifyCache; open: Map<string, OpenResult>; unreadable?: UnreadableMemo };
+  /** The identity removals this device keeps (`LedgerInput.removals`). */
+  removals: readonly KeptRemoval[];
+  /** The devices an unfinished removal here says stay removed (`LedgerInput.heldBack`). */
+  heldBack?: ReadonlySet<string>;
   /** Erased facts from the `deleted` rows that record `c` and `l`: sequence predecessors only (spec 05 §7). */
   erased?: readonly ErasedFact[];
+  /** As in `LedgerOptions`. */
+  onError?: (error: Error) => void;
 }
 
 const chainKey = (chain: readonly FamilyRecord[]): string => chain.map((r) => r.eventId).join(',');
@@ -92,14 +104,15 @@ export async function rebuild(input: RebuildInput): Promise<Snapshot | null> {
 
   // spec 05 §6 steps 2-6 over the settled chain; spec 05 §3: the ledger settles bindings, cuts and sequences together (02 §4 rule 6).
   const ledger = buildLedger(
-    { events: input.events, keyFor: keys.keyFor, tierIndex: keys.tierIndex, records: chain, ...(input.erased ? { erased: input.erased } : {}) },
-    { verifyCache: caches.verify, openCache: caches.open, unreadable: caches.unreadable },
+    { events: input.events, keyFor: keys.keyFor, tierIndex: keys.tierIndex, records: chain, removals: input.removals, ...(input.heldBack ? { heldBack: input.heldBack } : {}), ...(input.erased ? { erased: input.erased } : {}),
+      ...(input.self !== undefined && keys.ownKeys ? { own: { device: input.self, keys: keys.ownKeys, ...(keys.ownRootKeys ? { roots: keys.ownRootKeys } : {}) } } : {}) },
+    { verifyCache: caches.verify, openCache: caches.open, unreadable: caches.unreadable, ...(input.onError ? { onError: input.onError } : {}) },
   );
   const model = buildModel(ledger);
   // spec 05 §3: the high-water mark is recomputed from the facts that are folded.
   let highWater = '0';
   for (const f of ledger.facts.values()) highWater = maxL(highWater, f.l);
-  return { records: chain, ledger, model, highWater };
+  return { records: chain, ledger, model, highWater, passedOver: devicesPassedOver(all.values(), chain) };
 }
 
 export interface Reconcile {
@@ -134,10 +147,11 @@ const byParkedAge = (a: ParkedRow, b: ParkedRow): number => a.since - b.since ||
 const byId = (a: { id: string }, b: { id: string }): number => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 /**
- * Who catch-up reads on this device: the devices the accepted record lists for its members, and the keys this device's own accepted `device` facts bound. The same people as the
+ * Who catch-up reads on this device: the devices the accepted record lists for its members, the keys this device's own accepted `device` facts bound, and the keys it follows because of a waiting
+ * hello (`hellos`, spec 02 §2). The same people as the
  * finite receive's policy (`finite-receive.ts`, which also refuses an ambiguous list), so a row of one of them that is dropped here comes back on the next comparison.
  */
-export function catchUpAuthors(snapshot: Snapshot, self: string): ReadonlySet<string> {
+export function catchUpAuthors(snapshot: Snapshot, self: string, hellos?: HelloKeys): ReadonlySet<string> {
   const { record, facts } = snapshot.ledger;
   const members = new Set([...record.guardians, ...record.children].map((member) => member.pubkey));
   const authors = new Set<string>();
@@ -147,6 +161,7 @@ export function catchUpAuthors(snapshot: Snapshot, self: string): ReadonlySet<st
     const key = fact.content.set?.device;
     if (typeof key === 'string' && members.has(fact.vaultOwner)) authors.add(key);
   }
+  if (hellos) for (const { device } of helloKeysNow(snapshot, hellos, authors)) authors.add(device);
   return authors;
 }
 
@@ -155,7 +170,7 @@ export function catchUpAuthors(snapshot: Snapshot, self: string): ReadonlySet<st
  * step 7 and the "re-fold" rule). Pure: `now` is the clock seam, in seconds. Rows the ledger has no status for (not
  * 4460 facts) stay where they are. Dropped parked rows do not join `deleted`, and nothing remembers them.
  */
-export function reconcile(args: { snapshot: Snapshot; rows: { events: EventRow[]; parked: ParkedRow[] }; self: string; now: number }): Write {
+export function reconcile(args: { snapshot: Snapshot; rows: { events: EventRow[]; parked: ParkedRow[] }; self: string; hellos?: HelloKeys; now: number }): Write {
   const { snapshot, rows, self, now } = args;
   const status = snapshot.ledger.status;
 
@@ -228,7 +243,7 @@ export function reconcile(args: { snapshot: Snapshot; rows: { events: EventRow[]
   within.slice(0, over).forEach(drop);
   // spec 05 §6 step 3: then 8 MiB in all, by the bytes of the wire, for authors outside the catch-up policy. A stranger has no relay route (only the exchange and the set-up packet),
   // and a listed device's backlog must not push out the row that binds it, which may be the only way a delivery can prove its sender: those keep the row caps alone.
-  const remaining = within.slice(over), followed = remaining.length > 0 ? catchUpAuthors(snapshot, self) : null;
+  const remaining = within.slice(over), followed = remaining.length > 0 ? catchUpAuthors(snapshot, self, args.hellos) : null;
   const left = remaining.filter((r) => !followed!.has(r.author)).map((r) => ({ r, bytes: utf8(r.wire).length }));
   let bytes = left.reduce((sum, value) => sum + value.bytes, 0);
   for (const { r, bytes: size } of left) {

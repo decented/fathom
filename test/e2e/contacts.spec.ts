@@ -19,7 +19,7 @@ import { createRelay, type RelayFixture, type RelayOptions } from './fixtures/re
 import { buildWithRealSigner } from './fixtures/real-signer-build';
 import { makeChildFamilyFixture, makeSyncFamilyFixture } from './fixtures/sync-family';
 import { authRelay, cameraShowing, createHarness, type EmulatedSigner, emulateSigner } from './fixtures/two-device';
-import { firstRunAnswers, nav, png } from './helpers';
+import { firstRunAnswers, nav, png, pressRestoreIt, restoreOver } from './helpers';
 
 // Spec 14 §10, 05 §1, 16 §27 "Contacts" (M5 task 10a part 8): with the network recorded, each build contacts only what 14 §10 lists. The web build with the real signer (the build a recipient gets, target web) is run in Chromium with
 // its network recorded at the browser boundary (fixtures/contacts.ts): a proxy of ours that every non-local connection must pass, a resolver that refuses every name but localhost, and the browser's own net-log as a witness.
@@ -128,6 +128,7 @@ async function restoreMode2(page: Page, signer: EmulatedSigner, family: Family, 
   const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: 'Choose your file' }).click()]);
   await chooser.setFiles(path);
   await page.getByRole('button', { name: 'Restore', exact: true }).click();
+  await pressRestoreIt(page); // how old the backup is (05 §9)
   await expect(page.getByRole('heading', TODAY)).toBeVisible({ timeout: 120_000 });
   await expect.poll(() => family.relays.every((relay) => relay.events().some((event) => event.kind === 4460 && event.tags[0]?.[1] === privateTier)), { timeout: 60_000 }).toBe(true);
 }
@@ -703,7 +704,7 @@ test('fallback: a relay that drops and then refuses, and a media server that fai
   rec.proxy.set(new URL(chosenRelays()[0]!).hostname, 'drop');
   rec.proxy.set(new URL(chosenMedia()[0]!).hostname, 'refuse');
   const { page, signer } = await openDevice(rec, 'A');
-  // The restore needs no relay; the device then syncs through the one that works.
+  // One relay of the two can't be read, so the restore waits and goes on only after a yes (02 §2). The device then syncs through the one that works.
   await signIn(page, signer);
   await page.getByRole('button', { name: 'Yes, I have' }).click();
   const dir = tempDir('contacts-fallback'); mkdirSync(dir, { recursive: true });
@@ -711,7 +712,12 @@ test('fallback: a relay that drops and then refuses, and a media server that fai
   const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: 'Choose your file' }).click()]);
   await chooser.setFiles(path);
   await page.getByRole('button', { name: 'Restore', exact: true }).click();
+  await pressRestoreIt(page); // how old the backup is (05 §9)
   await expect(page.getByRole('heading', TODAY)).toBeVisible({ timeout: 120_000 });
+  await expect(page.getByText(/hasn't finished reading what your old device sent to/)).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('button', { name: 'Go on without it', exact: true }).click();
+  await page.getByRole('button', { name: 'Yes, go on without it', exact: true }).click();
+  await expect(page.getByText(/until the restore is done|until it is done/)).toHaveCount(0, { timeout: 60_000 });
   await expect.poll(() => family.relays[1]!.events().length, { timeout: 60_000 }).toBeGreaterThan(0);
   await writePhotoEntry(page, 'Photo, media server down');
   await expect.poll(() => rec.proxy.contacts.filter((c) => c.host === mediaHost).length, { timeout: 90_000 }).toBeGreaterThan(0);
@@ -813,8 +819,9 @@ test('a child\'s profile on a device a guardian set up opens no signer connectio
   const [chooser] = await Promise.all([a.waitForEvent('filechooser'), a.getByRole('button', { name: 'Choose your file' }).click()]);
   await chooser.setFiles(fixture.path);
   await a.getByRole('button', { name: 'Restore', exact: true }).click();
+  await pressRestoreIt(a); // how old the backup is (05 §9)
   await expect(a.getByRole('heading', TODAY)).toBeVisible({ timeout: 120_000 });
-  await expect(a.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0, { timeout: 60_000 });
+  await restoreOver(a);
 
   // The guardian shows Sam's code; the child's own device scans it. B has no sign-in: it is a child's device.
   await nav(a, '/settings');

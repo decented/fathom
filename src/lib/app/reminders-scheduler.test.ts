@@ -10,11 +10,11 @@ function world() {
   const s = scenario(); s.standardFamily(); const mum = s.fx.people.mum.pubkey;
   s.fact('mumPhone', 'mum', 'private', { type: 'todo', item: itemId(1), op: 'create', set: { title: 'Current private task', owner: mum, deadline: { kind: 'soft', date: '2026-10-15' } } });
   let snap = snapshotOf(s); let active = true; let nowSec = utc(2026, 10, 15, 8, 59); let permission: ReminderPermission = 'granted';
-  const callbacks: (() => void)[] = []; const shown: ReminderNotification[] = []; const closed: string[] = []; const errors: unknown[] = [];
+  const callbacks: (() => void)[] = []; const shown: ReminderNotification[] = []; const closed: string[] = []; const errors: unknown[] = []; const opened: string[] = [];
   const db = memoryDeviceDb(); let permissionRequests = 0;
   const context: ReminderContext = { profileId: 'profile-a', person: mum, active: () => active, snapshot: () => snap, clock: () => ({ nowSec, tz: 'UTC' }), access: () => ({ canReadAudience: () => false }), idKey: () => new Uint8Array(32).fill(7) };
-  const scheduler = createReminderScheduler({ settings: db, timers: { schedule: (_ms, fn) => { callbacks.push(fn); return () => undefined; } }, notifications: { permission: () => permission, requestPermission: async () => { permissionRequests++; return permission; }, show: (notification) => { shown.push(notification); return () => { closed.push(notification.id); }; } }, text: (item) => ({ title: 'Reminder', body: item.summary }), navigate: () => undefined, onError: (error) => { errors.push(error); } });
-  return { s, db, context, scheduler, callbacks, shown, closed, errors, enabled: { ...DEFAULT_REMINDER_PREFERENCES, enabled: true }, now: (sec: number) => { nowSec = sec; }, active: (value: boolean) => { active = value; }, permission: (value: ReminderPermission) => { permission = value; }, snapshot: () => { snap = snapshotOf(s); }, permissionRequests: () => permissionRequests };
+  const scheduler = createReminderScheduler({ settings: db, timers: { schedule: (_ms, fn) => { callbacks.push(fn); return () => undefined; } }, notifications: { permission: () => permission, requestPermission: async () => { permissionRequests++; return permission; }, show: (notification) => { shown.push(notification); return () => { closed.push(notification.id); }; } }, text: (item) => ({ title: 'Reminder', body: item.summary }), navigate: (href) => { opened.push(href); }, onError: (error) => { errors.push(error); } });
+  return { s, db, context, scheduler, callbacks, shown, closed, errors, opened, enabled: { ...DEFAULT_REMINDER_PREFERENCES, enabled: true }, now: (sec: number) => { nowSec = sec; }, active: (value: boolean) => { active = value; }, permission: (value: ReminderPermission) => { permission = value; }, snapshot: () => { snap = snapshotOf(s); }, permissionRequests: () => permissionRequests };
 }
 
 describe('open-profile reminder scheduler', () => {
@@ -59,6 +59,34 @@ describe('open-profile reminder scheduler', () => {
     for (let n = 0; n < 20; n++) await Promise.resolve();
     w.active(false); w.scheduler.stop(); release(); await w.scheduler.settled();
     expect(w.shown).toEqual([]);
+  });
+
+  it('leaves a shown reminder up through a routine refresh, still opening its item, and closes it on stop', async () => {
+    const w = world(); w.scheduler.update(w.context, w.enabled); w.now(utc(2026, 10, 15, 9)); w.callbacks[0]!(); await w.scheduler.settled();
+    w.now(utc(2026, 10, 15, 9, 5)); w.scheduler.update(w.context, w.enabled); w.scheduler.update(w.context, w.enabled);
+    expect(w.closed).toEqual([]);
+    w.shown[0]!.onclick();
+    expect(w.opened).toHaveLength(1);
+    w.scheduler.stop();
+    expect(w.closed).toEqual([]); // a clicked reminder is already gone
+    const other = world(); other.scheduler.update(other.context, other.enabled); other.now(utc(2026, 10, 15, 9)); other.callbacks[0]!(); await other.scheduler.settled();
+    other.scheduler.update(other.context, other.enabled); other.scheduler.stop();
+    expect(other.closed).toEqual([other.shown[0]!.id]);
+    other.shown[0]!.onclick();
+    expect(other.opened).toEqual([]);
+  });
+
+  it.each([
+    ['another context', (w: ReturnType<typeof world>) => { w.scheduler.update({ ...w.context }, w.enabled); }],
+    ['consent withdrawn', (w: ReturnType<typeof world>) => { w.scheduler.update(w.context, { ...w.enabled, enabled: false }); }],
+    ['permission withdrawn', (w: ReturnType<typeof world>) => { w.permission('denied'); w.scheduler.update(w.context, w.enabled); }],
+    ['a session no longer active', (w: ReturnType<typeof world>) => { w.active(false); w.scheduler.update(w.context, w.enabled); }],
+  ])('closes a shown reminder on an update with %s, and its click then does nothing', async (_, change) => {
+    const w = world(); w.scheduler.update(w.context, w.enabled); w.now(utc(2026, 10, 15, 9)); w.callbacks[0]!(); await w.scheduler.settled();
+    change(w);
+    expect(w.closed).toEqual([w.shown[0]!.id]);
+    w.shown[0]!.onclick();
+    expect(w.opened).toEqual([]);
   });
 
   it('closes an already displayed notification on lock/stop and refuses permission revoked at timer time', async () => {

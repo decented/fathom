@@ -4,7 +4,7 @@
   import type { LeftRelay } from '../../app/runtime';
   import { SIGNER_RELAYS } from '../../app/signer-relays';
   import { getLocale } from '../../paraglide/runtime.js';
-  import type { StorageView } from '../../views/storage';
+  import { relaysToLookAt, type StorageView } from '../../views/storage';
   import TrialNotice from '../android/TrialNotice.svelte';
   import { shell } from '../shell/shell.svelte';
   import { t } from '../t';
@@ -42,6 +42,7 @@
   const live = localSettingsState();
   const ai = $derived(!!shell.snap.profile && aiConfigured(live.snapshot, shell.snap.profile.person));
   const child = $derived(shell.snap.profile?.role === 'child');
+  const lookAt = $derived(live.snapshot && shell.snap.profile ? relaysToLookAt(live.snapshot, shell.snap.profile.person, shell.snap.profile.device) : []);
   // Spec 14 §10: the block explorers the Check evidence page may ask when the person presses "Check online", and the timestamp calendars a person who turns timestamping on may contact. Both lists are the shipped
   // file `proof-endpoints.json` (no host is written into the code or the messages); a calendar's submit pool and the upgrade hosts it names are all contacts.
   const explorers = proofEndpoints.explorers.map((e) => e.host);
@@ -71,10 +72,15 @@
     {:else}
       <p>{t(personal('where.mode1.farewell', 'solo.where.mode1.farewell'))}</p>
     {/if}
+    {#if lookAt.length > 0}
+      <!-- Spec 05 §1: with sync off, "Look for it now" is the one other thing that reaches those relays, and only when it is pressed. -->
+      <p>{t('where.mode1.look')}</p>
+      <ul class="plain">{#each lookAt as relay (relay)}<li><code dir="ltr">{serverText(relay)}</code></li>{/each}</ul>
+    {/if}
   {:else if storage?.mode === 2}
     <!-- Spec 05 §10: what relays and media servers see. With no media server named, no photo or recording is sent, so none is said to be. -->
     <p>{t(storage.media.length > 0 ? personal('where.mode2', 'solo.where.mode2') : personal('where.mode2.relaysOnly', 'solo.where.mode2.relaysOnly'))}</p>
-    <p>{t(shell.snap.profile?.role === 'child' ? 'where.modeTwoChildReaders' : personal('where.mode2.see', 'solo.where.mode2.see'))}{#if storage.media.length > 0} {t('where.mode2.seeMedia')}{/if}</p>
+    <p>{t(shell.snap.profile?.role === 'child' ? 'where.modeTwoChildReaders' : personal('where.mode2.see', 'solo.where.mode2.see'))}{#if storage.media.length > 0}{' '}{t('where.mode2.seeMedia')}{/if}</p>
     {#if listed}
       <p>{t(storage.media.length > 0 ? 'where.mode2.listed' : 'where.mode2.listedRelays')}</p>
     {:else}

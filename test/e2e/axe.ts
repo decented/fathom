@@ -13,9 +13,10 @@ import { expect, test } from './base';
 // contrast finding. NOT modelled, so not verified: the opacity of the element or an ancestor, a url() background image, a pseudo-element's background, text-shadow, and anything stacked
 // other than along the ancestor chain (an absolutely placed sibling, an image behind the text). Text in such a case is measured as if the case were absent.
 
-interface Unresolved { target: string; ratio: number; need: number; text: string }
+interface Unresolved { target: string; ratio: number; need: number; text: string; gone: boolean }
 
-/** In the page: for each element the selector matches, the contrast of its text colour over the worst background the stacked backgrounds can make (the texture's stripes included). */
+/** In the page: for each element the selector matches, the contrast of its text colour over the worst background the stacked backgrounds can make (the texture's stripes included).
+ * `gone`: the element left the page before it was measured, so it has no computed colours and its ratio means nothing. */
 async function measureUnresolved(page: Page, target: string, need: number): Promise<Unresolved[]> {
   return page.locator(target).evaluateAll((elements, wanted) => {
     type Rgba = [number, number, number, number];
@@ -70,13 +71,20 @@ async function measureUnresolved(page: Page, target: string, need: number): Prom
       while (layers.length > 0) base = over(layers.pop()!, base);
       const candidates: Rgba[] = [base, ...stripes.map((stripe) => over(stripe, base))];
       const worst = Math.min(...candidates.map((bg) => ratio(over(ink, bg), bg)));
-      return { target: el.tagName.toLowerCase() + (el.id ? `#${el.id}` : '') + (el.getAttribute('class') ? `.${el.getAttribute('class')!.split(' ')[0]}` : ''), ratio: Math.round(worst * 100) / 100, need: wanted, text: (el.textContent ?? '').trim().slice(0, 40) };
+      return { target: el.tagName.toLowerCase() + (el.id ? `#${el.id}` : '') + (el.getAttribute('class') ? `.${el.getAttribute('class')!.split(' ')[0]}` : ''), ratio: Math.round(worst * 100) / 100, need: wanted, text: (el.textContent ?? '').trim().slice(0, 40), gone: !el.isConnected };
     });
   }, need);
 }
 
-/** Fails on a serious or critical finding on the page as it now is; `label` names the screen and its state in the failure and in the test output. */
+/** Fails on a serious or critical finding on the page as it now is; `label` names the screen and its state in the failure and in the test output. Where something axe listed has left
+ * the page before its contrast could be measured, the page is checked again, so that what took its place is measured too; three times at most, and a page that still changes fails. */
 export async function expectNoSeriousViolations(page: Page, label: string): Promise<void> {
+  for (let check = 1; check <= 3; check++) if (await checkedWhole(page, label)) return;
+  throw new Error(`${label}: the page kept changing while its contrast was measured`);
+}
+
+/** One check. False, with nothing said about the contrast, if an element to be measured was no longer in the page. */
+async function checkedWhole(page: Page, label: string): Promise<boolean> {
   await expect(page.locator('main, [role="main"]').first()).toBeVisible();
   const results = await new AxeBuilder({ page }).options({ rules: { 'target-size': { enabled: true } } }).analyze();
   expect(results.passes.length, `${label}: axe checked something`).toBeGreaterThan(10);
@@ -92,11 +100,14 @@ export async function expectNoSeriousViolations(page: Page, label: string): Prom
     const need = Number.parseFloat(data?.expectedContrastRatio ?? '4.5');
     // Only elements axe can address with one selector; one inside a frame is not measured (the app has none).
     if (node.target.length !== 1 || typeof node.target[0] !== 'string') continue;
-    for (const m of await measureUnresolved(page, node.target[0], need)) {
+    const measured = await measureUnresolved(page, node.target[0], need);
+    if (measured.length === 0 || measured.some((m) => m.gone)) return false;
+    for (const m of measured) {
       if (m.ratio < m.need) findings.push(`serious color-contrast (measured, ${data?.messageKey ?? 'unresolved'}): ${m.ratio}:1 where ${m.need}:1 is needed -> ${m.target} "${m.text}"`);
     }
   }
   expect(findings, `${label}: serious or critical axe violations`).toEqual([]);
+  return true;
 }
 
 /**

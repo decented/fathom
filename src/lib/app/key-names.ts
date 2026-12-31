@@ -33,6 +33,8 @@ export const EDIT_MEMBER_NAME = 'editmember';
 export const STORAGE_MODE_NAME = 'storagemode';
 /** The relays a storage change left, and when: sealed in the managing guardian's KeyStore so the old relays can be repaired for 30 days (spec 05 §1). */
 export const STORAGE_TRANSITION_NAME = 'storagetransition';
+/** The version that turned sync on again for which what was written while it was off has been queued (spec 05 §1). Sealed. */
+export const SYNC_AGAIN_NAME = 'syncagain';
 /** Removing one of this person's own devices (spec 02 §4, 04 §6): the device, the cut, each re-rooted vault's new fingerprint and step, and the record template. Sealed. */
 export const DEVICE_REMOVAL_NAME = 'deviceremoval';
 /** Sealed progress for registering a fixed calendar audience and provisioning local readers. */
@@ -41,10 +43,14 @@ export const CALENDAR_AUDIENCE_NAME = 'calendaraudience';
 export const childProfileProgressName = (childProfileId: string): string => `childprofile:${childProfileId}`;
 /** Removing a child profile: its progress, in the guardian's KeyStore (plan Task 9). */
 export const removeChildName = (childProfileId: string): string => `removechild:${childProfileId}`;
+/** Removing a child's own device (spec 02 §4): the person's yes, in the guardian's KeyStore, until the family has the removal. Sealed. */
+export const removeChildDeviceName = (device: string): string => `removechilddevice:${device}`;
 /** A re-key's record version that lists the new device (managing guardian, spec 02 §2), in the NEW profile's KeyStore: the signed template and signature, sealed (family data). */
 export const REKEY_LIST_NAME = 'rekeylist';
 /** The record version that lists one member device, in the managing guardian's KeyStore (spec 02 §2 list-device): the signed template and signature, sealed. */
 export const listDeviceName = (device: string): string => `listdevice:${device}`;
+/** The `devices` hellos the person said no to, by the id of their inner event (spec 02 §2; list-device.ts). */
+export const DECLINED_HELLOS_NAME = 'devicesdeclined';
 /** The identity inbox's saved progress (spec 05 §6): per relay, where the next read of identity-addressed wraps starts, and the wraps already settled. */
 export const IDENTITY_INBOX_NAME = 'identityinbox';
 /** The paged catch-up's saved cursors (spec 05 §6, M4 task 12a): per relay, where the next paged read of family facts and of this device's gift wraps starts. */

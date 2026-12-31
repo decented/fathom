@@ -91,7 +91,7 @@ export async function sealValue(key: CryptoKey, profileId: string, name: string,
   return row;
 }
 
-/** Opens a row; a wrong key, a changed byte, or a different profile or name (AAD) all throw an error named `Corrupt` (14 §3). */
+/** Opens a row; a wrong key, a changed byte, or a different profile or name (AAD) all throw an error named `Corrupt` (14 §3). WebCrypto says `OperationError` for those; any other error is a passing failure and is thrown as it is. */
 export async function openValue(key: CryptoKey, profileId: string, name: string, row: Uint8Array): Promise<Uint8Array> {
   if (row.length < NONCE_BYTES + TAG_BYTES) throw named('Corrupt', 'sealed value is too short');
   try {
@@ -101,7 +101,8 @@ export async function openValue(key: CryptoKey, profileId: string, name: string,
       row.slice(NONCE_BYTES),
     );
     return new Uint8Array(plain);
-  } catch {
+  } catch (error) {
+    if ((error as { name?: unknown } | null)?.name !== 'OperationError') throw error;
     throw named('Corrupt', 'sealed value does not open under this profile key, profile and name');
   }
 }
@@ -154,9 +155,10 @@ export interface ProfileKeyStore extends KeyStore {
    * a profile that is entirely new (no key, no row, no PIN) is false, so a crashed removal that destroyed a child's namespace is never quietly
    * re-made empty (M2 Task 9 review). It
    *  - copies the bytes (the caller keeps and zeroes its own array) and never keeps the caller's array;
-   *  - checks the key against a sealed row of the profile before using it: the first row opens under it (AES-GCM, bound to the profile and name),
-   *    else it is false. A profile with no sealed row has nothing to check against: in grace mode the key must equal the grace key; a PIN-protected
-   *    or lost profile with no row is false;
+   *  - checks the key against the profile's sealed rows before using it: one that opens under it (AES-GCM, bound to the profile and name) is enough, so
+   *    a damaged value does not condemn a right key; when the cipher refuses it for every row it is false. A profile with no sealed row long enough to test
+   *    has nothing to check against: in grace mode the key must equal the grace key; a PIN-protected or lost profile is false with no row at all, and
+   *    throws `KeyLost` when it has rows and every one is cut short. A passing failure of the cipher or the database is thrown, never a false;
    *  - changes nothing else: an existing grace key, PIN wrap or biometric wrap is left exactly as it is (it never rewraps), so a right key opens
    *    a PIN-locked child without the PIN and `lock()` closes it again;
    *  - keeps the lock-epoch check: a `lock()` at any point since the call fails it with `Locked` (a zeroed copy, nothing held).
@@ -443,7 +445,7 @@ export function profileKeyStore(args: {
       return await exclusive(async () => {
         const { givenKey } = await import('./keystore-given-key');
         const accepted = await givenKey(copy, create, {
-          profileId, openDb, probe, keystore, openValue,
+          profileId, openDb, probe, keystore, openValue, testable: row => row.length >= NONCE_BYTES + TAG_BYTES,
           check() { sameIncarnation(); if (epoch !== startEpoch || destroyed) throw named('Locked', 'the profile was locked while it was being unlocked'); },
           fresh: () => incarnation === null,
           adopt(sealing, bytes) { key = sealing; raw?.fill(0); raw = bytes; kept = true; },

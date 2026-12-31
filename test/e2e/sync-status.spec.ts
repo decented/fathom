@@ -75,6 +75,10 @@ for (const scheme of ['light', 'dark'] as const) {
     test('restored mode2 publishes on its own; once stopped it shows configured targets and honest quorum/refusal metadata without transport or retry mutation', async ({ page }) => {
       await watchNetwork(page);
       const file = await makeStatusFixture(tempDir('sync-status-mode2'), 'mode2'); await restoreFile(page, file);
+      // None of its relays answers, so the restore waits, and goes on only after a yes (02 §2).
+      await page.getByRole('button', { name: 'Go on without it', exact: true }).click({ timeout: 60_000 });
+      await page.getByRole('button', { name: 'Yes, go on without it', exact: true }).click();
+      await expect(page.getByText(/until the restore is done|until it is done/)).toHaveCount(0, { timeout: 60_000 });
       await expect(page.getByText('A signature confirms a change. Check uploads in Sync details.', { exact: true })).toBeVisible();
       await openSection(page, 'storage');
       await expect(page.getByText('Public relays and media servers', { exact: true })).toBeVisible();
@@ -85,13 +89,16 @@ for (const scheme of ['light', 'dark'] as const) {
       await openSection(page, 'sync'); await expect(page.getByRole('heading', { name: 'Network sync', exact: true })).toBeVisible();
       await expect(page.getByText(stopped, { exact: true })).toHaveCount(0);
       for (const name of ['Send encrypted changes', 'Receive one page', 'Compare changes', 'Prepare saved changes', 'Review repair']) await expect(page.getByRole('button', { name, exact: true })).toHaveCount(0);
+      // No relay answers, so this device hasn't read what its other devices wrote and its own keys wait (04 §5). Waited for before the press: a pause ahead of the first look leaves that unsaid.
+      await expect(page.getByText('Reading what your other devices have sent, then sending this device’s keys.', { exact: true })).toBeVisible({ timeout: 60_000 });
       await page.getByRole('button', { name: 'Pause uploads', exact: true }).click(); await expect(page.getByText(stopped, { exact: true }).first()).toBeVisible();
       await expect(page.getByRole('button', { name: 'Pause uploads', exact: true })).toBeDisabled(); await expect(page.getByRole('button', { name: 'Sync now', exact: true })).toBeEnabled();
       // Stop sending holds only the publish lane; the live lane keeps each relay's own state on the panel.
       await expect(page.getByText(/^(Waiting to connect|Could not be reached; trying again|Connected and receiving changes|Refused this device)$/).first()).toBeVisible();
       const network = await page.evaluate(() => (globalThis as unknown as StatusGlobal).__statusNetwork);
-      await expect(page.getByRole('banner').getByRole('link', { name: 'Up to date on this device', exact: true })).toBeVisible();
-      await expect(page.getByRole('banner').getByRole('link', { name: 'Synced', exact: true })).toHaveCount(0);
+      // While they wait no screen says "up to date" (04 §5).
+      await expect(page.getByRole('banner').getByRole('link', { name: 'Working on this device', exact: true })).toBeVisible();
+      await expect(page.getByRole('banner').getByRole('link', { name: /^(Up to date on this device|Synced)$/ })).toHaveCount(0);
       await seedReceipts(page);
       const before = await queueBytes(page), signed = await signatureCount(page);
       await axe(page);

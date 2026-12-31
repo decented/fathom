@@ -31,18 +31,21 @@ export function newHabitRequest(snap: Snapshot, owner: string, id: string, v: Ha
   return { vaultOwner: owner, tierName: habitTier(snap, owner), content: { type: 'habit', item: id, op: 'create', set: { title: v.title.trim(), owner, per_week: perWeekOf(v.perWeek), status: 'active', ...(minutesOf(v.minutes) === null ? {} : { minutes: minutesOf(v.minutes) }), ...(startOf(v.start) === null ? {} : { start: startOf(v.start) }) } } };
 }
 
-/** Edits a habit: only the changed keys go in `set`. Null when it is unknown or nothing changed. */
-export function editHabitRequest(snap: Snapshot, owner: string, id: string, v: HabitValues): SaveRequest | null {
+/**
+ * Edits a habit: only the changed keys go in `set`. Null when it is unknown or nothing changed. With `base` (the values the form opened with) a
+ * field counts as changed only when it differs from `base` as well as from the habit now, so a change made elsewhere meanwhile is not put back.
+ */
+export function editHabitRequest(snap: Snapshot, owner: string, id: string, v: HabitValues, base?: HabitValues): SaveRequest | null {
   const tier = tierOf(snap, owner, id, 'habit');
   const fields = snap.model.items.get(itemKey(owner, id, 'habit'))?.result.state?.fields;
   if (tier === null || !fields) return null;
   const set: Record<string, unknown> = {};
   const title = v.title.trim();
-  if (title !== '' && title !== fields.title) set.title = title;
-  if (perWeekOf(v.perWeek) !== fields.per_week) set.per_week = perWeekOf(v.perWeek);
+  if (title !== '' && title !== fields.title && title !== base?.title.trim()) set.title = title;
+  if (perWeekOf(v.perWeek) !== fields.per_week && (!base || perWeekOf(v.perWeek) !== perWeekOf(base.perWeek))) set.per_week = perWeekOf(v.perWeek);
   // Left out of the values: untouched. Null: cleared.
-  if (v.minutes !== undefined && minutesOf(v.minutes) !== (fields.minutes ?? null)) set.minutes = minutesOf(v.minutes);
-  if (v.start !== undefined && startOf(v.start) !== (fields.start ?? null)) set.start = startOf(v.start);
+  if (v.minutes !== undefined && minutesOf(v.minutes) !== (fields.minutes ?? null) && (!base || minutesOf(v.minutes) !== minutesOf(base.minutes))) set.minutes = minutesOf(v.minutes);
+  if (v.start !== undefined && startOf(v.start) !== (fields.start ?? null) && (!base || startOf(v.start) !== startOf(base.start))) set.start = startOf(v.start);
   return Object.keys(set).length === 0 ? null : { vaultOwner: owner, tierName: tier, content: { type: 'habit', item: id, op: 'edit', set } };
 }
 

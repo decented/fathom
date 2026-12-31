@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { itemKey, cryptoRng, newId, type SaveRequest, type Snapshot } from '../../core';
   import { SYSTEM_OCR, SYSTEM_OCR_ENDPOINT, type Execution, type Service } from '../../core/facts/connection';
   import {
@@ -23,13 +23,15 @@
   import { journalPayload } from '../../ai/journal';
   import { isStyle } from '../style';
   import { settingsItem } from './requests';
-  import { childAssignment } from './child-models';
+  import { childAssignment, copyRemovals, copyUpdates, saveWithCopies, type CopyChange } from './child-models';
+  import { canWriteOwn } from './child-vault';
+  import { personNames } from '../person-names';
   import { childPolicy } from '../../ai/child-policy';
   import { childRoute, childWithheld, checkedHere, describe, mayConnect, modelSettings, refKey, selectionRequest, withheldSentences } from './model-access';
   import { checkTextModel, modelJob, testCard } from './model-client';
   import { localSettingsState } from './local-state.svelte';
   import { shell } from '../shell/shell.svelte';
-  import { focusOnMount } from '../setup/focus';
+  import { focusOnMount, focusWhen } from '../setup/focus';
   import { t, type MessageId } from '../t';
   const live = localSettingsState();
   const session = $derived(shell.snap.session);
@@ -52,9 +54,13 @@
   let auth = $state(false),
     editing = $state<Account | null>(null),
     form = $state(false);
+  let nameField = $state<HTMLInputElement>(),
+    addCancelled = $state(false);
   let busy = $state(false),
     status = $state<MessageId | null>(null),
-    removing = $state('');
+    removing = $state(''),
+    missed = $state('');
+  const holders = $derived(removing && live.snapshot ? copyRemovals(live.snapshot, owner, removing) : []);
   let catalogues = $state.raw<Record<string, { revision: string; models: Model[] }>>({});
   let selectedAccount = $state(''),
     modelIndex = $state(''),
@@ -137,6 +143,7 @@
     if (busy || !session || shell.editsHeld || !settings.guardian) return;
     busy = true;
     status = null;
+    missed = '';
     try {
       await fn();
     } catch {
@@ -152,8 +159,6 @@
       (v) => v.vaultOwner === owner && v.type === req.content.type && v.item === req.content.item,
     );
     const factIds = existing?.result.state?.factIds ?? null;
-    if (editing && req.content.type === 'connection' && req.content.op === 'edit' && editing.revision !== factIds?.at(-1))
-      throw new Error('Connection changed');
     const result = await session
       .fathom()
       .saveMany([req], {
@@ -162,6 +167,29 @@
       });
     if (!result.ok) throw new Error('Save failed');
     status = 'models.saved';
+  }
+  const guards = (snap: Snapshot, requests: readonly SaveRequest[]) =>
+    requests.map(({ content, vaultOwner }) => ({
+      vaultOwner, item: content.item, type: content.type,
+      factIds: snap.model.items.get(itemKey(vaultOwner, content.item, content.type))?.result.state?.factIds ?? null,
+    }));
+  /** A change to a connection reaches the copies children hold of it, in the same save. A child it can't reach is named, never dropped. */
+  async function saveConnection(own: SaveRequest, changes: CopyChange[], snap: Snapshot, kept: MessageId) {
+    const current = session;
+    if (!current || current.closed || !settings.guardian || shell.editsHeld) throw new Error('Closed');
+    const core = current.fathom();
+    const result = await saveWithCopies(own, changes, (id) => canWriteOwn(core, snap, id), (requests) =>
+      core.saveMany(requests, { expectedRecord: snap.ledger.record.eventId, expectedItems: guards(snap, requests) }));
+    if (!result.ok) throw new Error('Save failed');
+    status = 'models.saved';
+    if (result.missed.length) missed = t(kept, { names: personNames(result.missed) });
+  }
+  async function removeAccount(a: Account) {
+    const snap = live.snapshot;
+    if (!snap) throw new Error('Closed');
+    await saveConnection({ vaultOwner: owner, tierName: 'private', content: { type: 'connection', op: 'tombstone', item: a.id } },
+      copyRemovals(snap, owner, a.id), snap, 'models.copyNotRemoved');
+    removing = '';
   }
   function open(a?: Account) {
     form = true;
@@ -173,11 +201,22 @@
     kind = a?.service.kind ?? 'cloud';
     provider = a?.service.provider ?? 'openai';
     address = a?.service.endpoint ?? '';
+    addCancelled = false;
+    void tick().then(() => nameField?.focus());
   }
   function close() {
     form = false;
     token = '';
     editing = null;
+  }
+  /** Cancel gives the focus back to the button that opened the form: that connection's Edit, or Add connection. */
+  async function cancelForm() {
+    const edited = editing?.id;
+    addCancelled = !edited;
+    close();
+    if (!edited) return;
+    await tick();
+    document.querySelector<HTMLElement>(`[data-edit="${edited}"]`)?.focus();
   }
   function changeLocation(next: Execution) {
     kind = next;
@@ -202,12 +241,13 @@
       status = 'models.invalid';
       return;
     }
-    const item = editing?.id ?? newId(cryptoRng);
-    await save({
-      vaultOwner: owner,
-      tierName: 'private',
-      content: { type: 'connection', item, op: editing ? 'edit' : 'create', set: { label: label.trim(), service } },
-    });
+    const item = editing?.id ?? newId(cryptoRng), set = { label: label.trim(), service };
+    const request: SaveRequest = { vaultOwner: owner, tierName: 'private', content: { type: 'connection', item, op: editing ? 'edit' : 'create', set } };
+    if (editing) {
+      const snap = session.snapshot();
+      if (!snap || modelSettings(snap, owner).accounts.find((a) => a.id === item)?.revision !== editing.revision) throw new Error('Connection changed');
+      await saveConnection(request, copyUpdates(snap, owner, item, set), snap, 'models.copyNotUpdated');
+    } else await save(request);
     selectedAccount = item;
     close();
   }
@@ -238,9 +278,7 @@
   }
   async function applyChild(snap: Snapshot, requests: SaveRequest[], source?:Account) {
     if (!session || !child || shell.editsHeld || session.closed) throw new Error('Closed');
-    const result=await session.fathom().saveMany(requests,{expectedRecord:snap.ledger.record.eventId,expectedItems:[...(source ? [{vaultOwner:owner,item:source.id,type:'connection' as const,factIds:snap.model.items.get(itemKey(owner,source.id,'connection'))?.result.state?.factIds ?? null}] : []),...requests.map(({content,vaultOwner})=>({
-      vaultOwner,item:content.item,type:content.type,factIds:snap.model.items.get(itemKey(vaultOwner,content.item,content.type))?.result.state?.factIds ?? null,
-    }))]});
+    const result=await session.fathom().saveMany(requests,{expectedRecord:snap.ledger.record.eventId,expectedItems:[...(source ? [{vaultOwner:owner,item:source.id,type:'connection' as const,factIds:snap.model.items.get(itemKey(owner,source.id,'connection'))?.result.state?.factIds ?? null}] : []),...guards(snap,requests)]});
     if(!result.ok) throw new Error('Policy changed');
     status='models.saved';
   }
@@ -315,20 +353,21 @@
       {#if permitted(a.service,settings.family,settings.guardian)}
         <button type="button" onclick={()=>void act(()=>loadModels(a))}>{t('models.load',{name:a.label})}</button>
       {:else}{#each accountWhy(a) as sentence}<p>{sentence}</p>{/each}{/if}
-      <button type="button" onclick={()=>open(a)}>{t('common.edit')}</button>
+      <button type="button" data-edit={a.id} onclick={()=>open(a)}>{t('common.edit')}</button>
       <button type="button" onclick={()=>removing=a.id}>{t('common.remove')}</button>
       {#if removing===a.id}
         <p>{t('models.removeNote',{name:a.label})}</p>
-        <button type="button" onclick={()=>void act(async()=>{await save({vaultOwner:owner,tierName:'private',content:{type:'connection',op:'tombstone',item:a.id}}); removing='';})}>{t('models.confirmRemove')}</button>
+        {#if holders.length}<p>{t('models.removeCopies',{names:personNames(holders)})}</p>{/if}
+        <button type="button" onclick={()=>void act(()=>removeAccount(a))}>{t('models.confirmRemove')}</button>
         <button type="button" onclick={()=>removing=''}>{t('common.cancel')}</button>
       {/if}
     </div>
   {/each}
   {#each settings.legacy as name}<p>{t('models.legacy',{name})}</p>{/each}
-  {#if !form}<button type="button" onclick={()=>open()}>{t('models.add')}</button>
+  {#if !form}<button type="button" use:focusWhen={addCancelled} onclick={()=>open()}>{t('models.add')}</button>
   {:else}
     <form onsubmit={(e)=>{e.preventDefault(); void act(saveAccount);}}>
-      <label>{t('models.name')}<input required maxlength="80" bind:value={label}/></label>
+      <label>{t('models.name')}<input required maxlength="80" bind:this={nameField} bind:value={label}/></label>
       <label>{t('models.location')}<select aria-label={t('models.location')} value={kind} disabled={!!editing} onchange={(e)=>changeLocation(e.currentTarget.value as Execution)}>
         <option value="cloud">{t('models.cloud')}</option><option value="lan">{t('models.lan')}</option><option value="device">{t('models.device')}</option>
       </select></label>
@@ -354,7 +393,7 @@
         {#if kind!=='device'}<label><input type="checkbox" bind:checked={auth}/>{t('models.auth')}</label>{/if}
       {/if}
       {#if needsKey}<label>{t(editing?.service.token ? 'models.replaceKey' : 'models.key')}<input type="password" autocomplete="off" maxlength="8192" required={!editing?.service.token} bind:value={token}/></label>{/if}
-      <button type="submit">{t('common.save')}</button><button type="button" onclick={close}>{t('common.cancel')}</button>
+      <button type="submit">{t('common.save')}</button><button type="button" onclick={() => void cancelForm()}>{t('common.cancel')}</button>
     </form>
   {/if}
 </fieldset>
@@ -408,7 +447,7 @@
     </form>
   {/key}
 {/if}
-<p role="status" aria-live="polite">{busy ? t('common.loading') : status ? t(status) : ''}</p>
+<p role="status" aria-live="polite">{busy ? t('common.loading') : status ? t(status) : ''}{#if missed && !busy}{' '}{missed}{/if}</p>
 {/if}
 <style>
   fieldset { min-width:0; }

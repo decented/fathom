@@ -16,6 +16,8 @@ export interface RuntimeMissingFactsPorts extends Omit<RuntimeFactComparisonPort
   load(attachment: OutboxTransportAttachment): Promise<RuntimeMissingFactsTransport>;
   /** Internal automatic sync (spec 05 §6): which configured relay; omitted, the canonical first. */
   relayIndex?: number;
+  /** The catch-up's own read (spec 05 §6), as in runtime-finite-receive.ts. */
+  reading?: true;
 }
 function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (cause: unknown) => void;
@@ -146,7 +148,7 @@ export function createRuntimeMissingFacts(ports: RuntimeMissingFactsPorts, optio
         const endpoint = input.endpoint; if (!authLive(owned) || endpoint !== capability!.query.endpoint) return { kind: 'unavailable', reason: 'cancelled' };
         const challenge = input.challenge; if (!authLive(owned)) return { kind: 'unavailable', reason: 'cancelled' };
         const method = core!.authenticateRelay; if (!authLive(owned)) return { kind: 'unavailable', reason: 'cancelled' };
-        const result = await method.call(core, { endpoint, challenge }, owned);
+        const result = await method.call(core, { endpoint, challenge, ...(ports.reading ? { reading: true as const } : {}) }, owned);
         return authLive(owned) ? result : { kind: 'unavailable', reason: 'cancelled' };
       } finally { cleanup(remove); authControllers.delete(controller); }
     });

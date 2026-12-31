@@ -22,8 +22,10 @@ export interface RuntimeFiniteReceivePorts {
   /** Spec 05 §6 paged catch-up (M4 task 12a): the window of this one receive (relay, `since`, `until`, `limit`), and a look at each wire the Core has taken, one
    * ingest at a time: the page's ids and times count only what was ingested, including in the batch that reached the limit, which replies `unavailable` and leaves
    * the wires after the limit untaken. Neither widens the Core-owned query. */
-  options?: Pick<OpenFiniteFactReceiveOptions, 'relayIndex' | 'since' | 'until' | 'limit'>;
+  options?: Pick<OpenFiniteFactReceiveOptions, 'relayIndex' | 'since' | 'until' | 'limit' | 'authors'>;
   observe?(wires: readonly string[]): void;
+  /** The catch-up's own read: the one an unbound device may answer AUTH for while a restore is finishing (spec 05 §6). */
+  reading?: true;
 }
 function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (error: unknown) => void;
@@ -194,7 +196,7 @@ export function createRuntimeFiniteReceive(ports: RuntimeFiniteReceivePorts) {
         authenticate(input, signal) {
           if (signal.aborted || !eligible()) return Promise.resolve({ kind: 'unavailable', reason: 'cancelled' });
           const method = owned.authenticateRelay;
-          return !signal.aborted && eligible() ? method.call(owned, input, signal) : Promise.resolve({ kind: 'unavailable', reason: 'cancelled' });
+          return !signal.aborted && eligible() ? method.call(owned, ports.reading ? { ...input, reading: true } : input, signal) : Promise.resolve({ kind: 'unavailable', reason: 'cancelled' });
         } });
       if (!eligible()) { respond(refused('cancelled')); return; }
       actual = controller.start(ports.options ? { ...ports.options } : {});

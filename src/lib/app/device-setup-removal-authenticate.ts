@@ -1,7 +1,7 @@
 import { parseBatch, positionOf, verifyChain, type Batch } from '../core/batches/batch';
 import { carriedIdentityRemoval, parseRemovalEvent } from '../core/bindings/bindings';
 import { deepFreeze, equalBytes, toHex } from '../core/bytes';
-import { verifySignedEvent, type VerifiedEvent } from '../core/events/event';
+import { verifySignedEvent, type VerifiedEvent, type VerifyCache } from '../core/events/event';
 import { readFactTags } from '../core/events/fact-event';
 import { openFact, type KeyLookup, type OpenResult, type OpenedFact } from '../core/events/seal';
 import { wireJson } from '../core/events/wire';
@@ -18,8 +18,8 @@ import { OpeningScope } from '../core/opening';
 import type { Snapshot } from '../core/pipeline/rebuild';
 import type { DeletedRow } from '../core/store/store';
 import { extendDeviceSetupChain, verifyDeviceSetupChain, type DeviceSetupChain } from '../core/sync/device-setup-chain';
-import { DeviceSetupHistoryWork } from '../core/sync/device-setup-config-claims';
-import { closeDeviceSetupHistory } from '../core/sync/device-setup-history-closure';
+import { DEVICE_SETUP_TARGET_HISTORY_WORK, DeviceSetupHistoryWork } from '../core/sync/device-setup-config-claims';
+import { closeDeviceSetupHistory, onlyIdentityRemoval } from '../core/sync/device-setup-history-closure';
 import type { DeviceSetupRemovalCapture } from './device-setup-removal-capture';
 import { withDeviceSetupRemovalRows, withDeviceSetupIngressRows, type DeviceSetupRemovalRows } from './device-setup-removal-rows';
 import type { DeviceSetupIngressProposal } from '../platform/idb/device-setup-ingress-image';
@@ -115,7 +115,7 @@ async function authenticateOwned(capture: DeviceSetupRemovalCapture, rows: Devic
       if (!allowed.has(place.vault) || !validateFactFields(result.fact.content, { owner: place.owner, child: view.children.has(place.owner) }, result.fact.createdAt)) held('invalid-fact');
     }
     const tierIndex = (tier: string) => { const place = places.get(tier); return place ? { vaultOwner: place.owner, tierName: place.tier } : null; };
-    const empty = buildLedger({ events: [], records: chain.records, tierIndex, keyFor: () => null });
+    const empty = buildLedger({ events: [], removals: [], records: chain.records, tierIndex, keyFor: () => null });
     const snapshot: Snapshot = { records: chain.records, ledger: empty, model: buildModel(empty), highWater: '0' };
     // A cache view MUST omit unreadable predecessors and MUST compare actual keys. A
     // 32-byte wrong key cannot authorize a cached plaintext under another trial basis.
@@ -131,10 +131,10 @@ async function authenticateOwned(capture: DeviceSetupRemovalCapture, rows: Devic
       }
       current(); return result;
     };
-    const work = new DeviceSetupHistoryWork(current);
+    const work = new DeviceSetupHistoryWork(current, DEVICE_SETUP_TARGET_HISTORY_WORK);
     const close = async (barriers: readonly DeletedRow[]) => {
       current(); const history = await closeDeviceSetupHistory({ snapshot, person, events: rows.facts, barriers, tierIndex, negativeKeyFor: () => null,
-        openedForBasis, scope: resources, work, check: current, async rootFor(vault, fp) {
+        openedForBasis, scope: resources, work, verify: capture.verified, check: current, async rootFor(vault, fp) {
           await capture.visit(); current(); const root = roots.get(vault + ':' + fp); if (!root) return null;
           capture.charge(64); const bytes = new Uint8Array(32); owned.add(bytes); Uint8Array.prototype.set.call(bytes, root.bytes); current(); return bytes;
         } }); current();
@@ -160,7 +160,7 @@ async function authenticateOwned(capture: DeviceSetupRemovalCapture, rows: Devic
     }
     const final = rows.barriers.length ? await close(rows.barriers) : first;
     for (const barrier of rows.barriers) if (!barrier.cause || final.ledger.status.get(barrier.cause)?.kind !== 'accepted') held('unproved-barrier');
-    const ownership = historicalOwners(decoded, places, chain, final.ledger, current, work);
+    const ownership = historicalOwners(decoded, places, chain, final.ledger, current, work, capture.verified);
     const creates = [...decoded.values()].flatMap(result => result.ok && result.fact.content.type === 'device' && result.fact.content.op === 'create' ? [result.fact] : []);
     const expectedSource = installing?.basis.sourceBinding;
     const sourceBinding = expectedSource ? creates.find(fact => fact.id === expectedSource) : creates.filter(fact => fact.content.set?.device === pending.qr.device)
@@ -178,8 +178,7 @@ async function authenticateOwned(capture: DeviceSetupRemovalCapture, rows: Devic
       if (ownership.has(fact.author)) continue;
       // A bare identity-removal certificate is negative knowledge even when carried by
       // an unbound device. No unrelated edit may borrow that certificate's association.
-      const negative = carriedIdentityRemoval(fact.content, parseRemovalEvent), set = fact.content.set;
-      if (!negative || !allowedSigners(head, place.owner).has(negative.signer) || !set || Object.keys(set).length !== 1 || !Object.hasOwn(set, 'removal')) held('unproved-device');
+      if (!onlyIdentityRemoval(fact.content, allowedSigners(head, place.owner))) held('unproved-device');
     }
     const frontier = new Set(roots.keys());
     if (installing && (installing.frontier.length !== roots.size || installing.frontier.some(root => !frontier.has(rootId(root))))) held('root-frontier');
@@ -210,7 +209,7 @@ async function authenticateOwned(capture: DeviceSetupRemovalCapture, rows: Devic
  * qualifying same-family device creates; applying cuts do not erase that ownership evidence.
  * These associations NEVER supply root-configuration authority, ordinary bindings,
  * readiness or publication. Root claims above retain the full negative ledger trial. */
-function historicalOwners(decoded: ReadonlyMap<string, OpenResult>, places: ReadonlyMap<string, Place>, chain: DeviceSetupChain, ledger: Ledger, check: () => void, work: DeviceSetupHistoryWork): ReadonlyMap<string, string> {
+function historicalOwners(decoded: ReadonlyMap<string, OpenResult>, places: ReadonlyMap<string, Place>, chain: DeviceSetupChain, ledger: Ledger, check: () => void, work: DeviceSetupHistoryWork, verified: VerifyCache): ReadonlyMap<string, string> {
   const head = chain.records.at(-1)!, view = familyViewOf(head), candidates = new Map<string, Set<string>>(), batches = new Map<string, Batch[]>(), bindingL = new Map<string, string>();
   const visit = (): void => { work.visit(); check(); };
   const add = (device: string, person: string, l: string): boolean => {
@@ -227,7 +226,7 @@ function historicalOwners(decoded: ReadonlyMap<string, OpenResult>, places: Read
   }
   for (const [device, binding] of ledger.devices) { visit(); if (ledger.conflicts.has(device)) held('ambiguous-device'); add(device, binding.person, binding.bindingL); }
   for (const fact of facts) {
-    visit(); if (fact.content.type !== 'batch') continue; const event = verifySignedEvent(fact.content.set?.batch), batch = event ? parseBatch(event) : null, place = places.get(fact.tierId)!;
+    visit(); if (fact.content.type !== 'batch') continue; const event = verifySignedEvent(fact.content.set?.batch, verified), batch = event ? parseBatch(event) : null, place = places.get(fact.tierId)!;
     if (!batch || batch.device !== fact.author || place.tier !== (view.children.has(place.owner) ? 'own' : 'family') || !allowedSigners(head, place.owner).has(batch.signer)) continue;
     const id = fact.author + ':' + place.owner, list = batches.get(id) ?? []; list.push(batch); batches.set(id, list);
   }

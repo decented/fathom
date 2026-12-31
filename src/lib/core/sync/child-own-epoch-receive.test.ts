@@ -1,7 +1,7 @@
 import * as nip44 from 'nostr-tools/nip44';
 import { afterEach, describe, expect, it } from 'vitest';
 import { signDeterministic } from '../../../../test/deterministic-sign';
-import { scenario } from '../../../../test/fixtures/scenario';
+import { listDevices, scenario } from '../../../../test/fixtures/scenario';
 import { sealedMeta } from '../../../../test/sealed-meta';
 import { browserEndpointCodec } from '../../platform/browser/sync-endpoint';
 import { toHex } from '../bytes';
@@ -32,7 +32,7 @@ const DAD_TABLET = newDeviceKey(insecureSeededRng('dad-tablet'));
 async function harness(options: { recipient?: Who; noDadLink?: boolean; cutDad?: boolean; cutMum?: boolean; pendingMum?: boolean; noMumFamily?: boolean; childAudience?: boolean } = {}) {
   const s = scenario({ dadTablet: { key: DAD_TABLET, owner: 'dad' } }, options.noDadLink ? { noLink: [['sam', 'dad']] } : {});
   s.standardFamily();
-  s.bindChild('dadPhone', DAD_TABLET); s.batch('dadPhone');
+  listDevices(s, 'dad', DAD_TABLET); s.bindChild('dadPhone', DAD_TABLET); s.batch('dadPhone');
   // Mum's vault also has an audience tier (09 §3), `a:<id>` in the record. `childAudience`: so does Sam's vault (no guardian's vault, so no audience of a guardian).
   const last = s.fx.recordEvents.at(-1)!, body = JSON.parse(last.content) as { version: number; vaults: { pubkey: string; tiers: Record<string, string> }[] };
   body.version += 1;
@@ -107,7 +107,7 @@ describe('a child\'s own tier from a guardian\'s device (M4 task 10)', () => {
     const unlinked = await harness({ noDadLink: true });
     expect(await unlinked.accept(unlinked.wrap([2], 'dadPhone', 'dad'))).toEqual({ kind: 'refused', reason: 'sender-not-bound' });
     const cut = await harness({ cutDad: true });
-    expect(await cut.accept(cut.wrap([2], 'dadPhone', 'dad'))).toEqual({ kind: 'refused', reason: 'sender-not-bound' });
+    expect(await cut.accept(cut.wrap([2], 'dadPhone', 'dad'))).toEqual({ kind: 'held', reason: 'sender-removed' });
     expect(cut.f.canReadEpoch(cut.own, epochId(2, cut.sam.root))).toBe(false);
   });
 
@@ -170,7 +170,7 @@ describe('a guardian\'s audience tier on another guardian\'s device (Ruling 6)',
     expect(await h.accept(h.wrap([1], 'mumPhone', 'forged', h.audience, newDeviceKey(insecureSeededRng('forger'))))).toEqual({ kind: 'refused', reason: 'invalid-envelope' });
     expect(h.f.canReadEpoch(AUDIENCE, first(h, 1))).toBe(false);
     const removed = await harness({ recipient: 'dadPhone', cutMum: true });
-    expect(await removed.accept(removed.wrap([1], 'mumPhone', 'removed-sender', removed.audience))).toEqual({ kind: 'refused', reason: 'sender-not-bound' });
+    expect(await removed.accept(removed.wrap([1], 'mumPhone', 'removed-sender', removed.audience))).toEqual({ kind: 'held', reason: 'sender-removed' });
     // A sender a pending removal names is not taken either.
     const pending = await harness({ recipient: 'dadPhone', pendingMum: true });
     expect(await pending.accept(pending.wrap([1], 'mumPhone', 'pending-sender', pending.audience))).toEqual({ kind: 'refused', reason: 'sender-not-bound' });

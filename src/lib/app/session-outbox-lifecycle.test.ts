@@ -7,7 +7,7 @@ import { fakeClock } from '../../../test/fake-signer';
 import { fakeEnv } from '../../../test/fakes/runtime-fakes';
 import { fromHex, toHex, inProcessLocks, memoryKeyStore, memoryStore, META, openFathom, readFactTags, rootFingerprint, rootKeyName, wireJson, type Fathom, type VerifiedEvent } from '../core';
 import { insecureSeededRng } from '../core/ports';
-import { dbName, outboxKeyOf } from '../core/store/store';
+import { dbName, mustReachDisk, outboxKeyOf, type Write } from '../core/store/store';
 import type { Storage } from '../core/family/record';
 import type { AttemptOutcome } from '../core/sync/outbox';
 import type { RelayAuthResult } from '../core/sync/device-auth';
@@ -28,12 +28,12 @@ async function until(check: () => boolean | Promise<boolean>) {
   for (let i = 0; i < 4000; i++) { if (await check()) return; if (i % 100 === 0) await setImmediate(); else await Promise.resolve(); }
   throw new Error('actual outbox work never entered');
 }
-async function harness(mode: 1 | 2 = 2, media = false, consent = media) {
+async function harness(mode: 1 | 2 = 2, media = false, consent = media, relays: string[] = [RELAY], servers: string[] = [MEDIA]) {
   const s = scenario(); s.standardFamily();
   const store = memoryStore(), keyStore = memoryKeyStore(), locks = inProcessLocks(), clock = fakeClock(NOW * 1000), env = fakeEnv();
   for (const vault of Object.values(s.fx.vaults)) await keyStore.put(rootKeyName(vault.vaultId, rootFingerprint(vault.root)), fromHex(vault.root, 32));
   let records = [...s.fx.recordEvents];
-  const storage = (value: 1 | 2): Storage => value === 1 ? { mode: 1 } : { mode: 2, relays: [RELAY], media: media ? [MEDIA] : [] };
+  const storage = (value: 1 | 2): Storage => value === 1 ? { mode: 1 } : { mode: 2, relays, media: media ? servers : [] };
   const nextRecord = (value: 1 | 2) => s.fx.signAs('mum', { kind: 4464, created_at: NOW, tags: [],
     content: JSON.stringify({ ...JSON.parse(records.at(-1)!.content), version: records.length + 1, storage: storage(value) }) });
   records.push(nextRecord(mode));
@@ -91,6 +91,18 @@ describe('explicit actual Core outbox lifetime', () => {
     const event = await h.save(); await h.owner.settled();
     expect(h.sends).toHaveLength(1); expect(h.sends[0]!.input.payload).toEqual({ kind: 'event', eventId: event.id, wire: wireJson(event) });
     expect((await h.store.outbox())[0]?.relays[RELAY]?.state).toBe('ok');
+  });
+
+  it('sends nothing of a save, and does not call it saved, before its commit is done, however long that takes', async () => {
+    const h = await harness(); h.owner.start(); await h.owner.settled(); expect(h.attachments).toHaveLength(1);
+    const commit = h.store.commit.bind(h.store), done = deferred<void>(), held: Write[] = []; closes.push(async () => { done.resolve(); });
+    h.store.commit = async (w, options) => { await commit(w, options); if (mustReachDisk(w)) { held.push(w); await done.promise; } };
+    let saved = false; const saving = h.save().then((event) => { saved = true; return event; });
+    await until(() => held.length === 1); await h.clock.advance(300_000); for (let i = 0; i < 100; i++) await setImmediate();
+    expect({ saved, sends: h.sends }).toEqual({ saved: false, sends: [] });
+    done.resolve(); const event = await saving; await h.owner.settled();
+    expect(held.map((w) => w.events!.put!.map((row) => row.id))).toEqual([[event.id]]);
+    expect(h.sends.map((x) => x.input.payload)).toEqual([{ kind: 'event', eventId: event.id, wire: wireJson(event) }]);
   });
 
   it.each(['hidden', 'offline'] as const)('keeps an explicit %s start inert until the real environment becomes eligible', async state => {
@@ -341,4 +353,133 @@ describe('the publish lane\'s transport pause around a gift wrap in flight (spec
     h.settle(); await setImmediate();
     expect(h.pool).not.toHaveBeenCalled();
   });
+});
+
+describe('the back-off of a copy that failed (spec 05 §5)', () => {
+  /** One saved fact whose send failed three times (5, 10 and 20 s): its next try is 20 s away, and the relay answers from here. */
+  async function failedThreeTimes(answer: AttemptOutcome = { kind: 'error', code: 'connection' }) {
+    const h = await harness(), event = await h.save();
+    h.setSend(async () => answer); h.owner.start(); await h.owner.settled();
+    for (const wait of [5_000, 10_000]) { await h.clock.advance(wait); await h.owner.settled(); }
+    const receipt = async () => (await h.store.outbox()).find(row => row.ref === event.id)!.relays[RELAY]!;
+    expect(h.sends).toHaveLength(3); expect(await receipt()).toMatchObject({ attempts: 3, nextAt: h.clock.nowSeconds() + 20 });
+    h.setSend(async () => ({ kind: 'accepted' }));
+    return { ...h, receipt };
+  }
+
+  it('starts again each time the app comes back, though each return makes a new driver', async () => {
+    const h = await failedThreeTimes();
+    h.env.set({ visible: false }); await h.owner.settled(); await h.clock.advance(1_000);
+    h.env.set({ visible: true }); await h.owner.settled();
+    expect(h.sends).toHaveLength(4); expect((await h.receipt()).state).toBe('ok');
+  });
+
+  it('starts again for a later owner over the same Core', async () => {
+    const h = await failedThreeTimes(); await h.owner.close();
+    const next = h.make(); next.start(); await next.settled();
+    expect(h.sends).toHaveLength(4); expect((await h.receipt()).state).toBe('ok');
+  });
+
+  it('stays as it is when a new family record makes the new driver: nobody came back', async () => {
+    const h = await failedThreeTimes(); await h.mode(2); await h.owner.settled();
+    expect(h.attachments).toHaveLength(2); expect(h.sends).toHaveLength(3); expect((await h.receipt()).attempts).toBe(3);
+  });
+
+  it('starts again on Sync now, but not where the relay asked for the wait', async () => {
+    const h = await failedThreeTimes(); h.owner.start(); await h.owner.settled();
+    expect(h.sends).toHaveLength(4); expect((await h.receipt()).state).toBe('ok');
+    const limited = await failedThreeTimes({ kind: 'refused', note: 'rate-limited: slow down' }); limited.owner.start(); await limited.owner.settled();
+    expect(limited.sends).toHaveLength(3); expect(await limited.receipt()).toMatchObject({ state: 'refused', attempts: 3 });
+  });
+
+  describe('where the relay asked for the wait', () => {
+    const limited = () => failedThreeTimes({ kind: 'refused', note: 'rate-limited: slow down' });
+    it('stands when sending is stopped and asked for again while the app stays on the screen', async () => {
+      const h = await limited(); await h.owner.close();
+      const next = h.make(); next.start(); await next.settled();
+      expect(h.sends).toHaveLength(3); expect(await h.receipt()).toMatchObject({ state: 'refused', attempts: 3 });
+    });
+    it('stands when the connection returns', async () => {
+      const h = await limited(); h.env.set({ online: false }); await h.owner.settled();
+      h.env.set({ online: true }); await h.owner.settled();
+      expect(h.sends).toHaveLength(3); expect(await h.receipt()).toMatchObject({ state: 'refused', attempts: 3 });
+    });
+    it('ends when the app comes back, also to an owner made while it was away', async () => {
+      const same = await limited(); same.env.set({ visible: false }); await same.owner.settled(); same.env.set({ visible: true }); await same.owner.settled();
+      expect(same.sends).toHaveLength(4);
+      const h = await limited(); h.env.set({ visible: false }); await h.owner.close();
+      const next = h.make(); next.start(); await next.settled(); expect(h.sends).toHaveLength(3);
+      h.env.set({ visible: true }); await next.settled(); expect(h.sends).toHaveLength(4);
+    });
+  });
+});
+
+it('an upload cut short on one media server is tried on the next one when the app comes back (spec 05 §5)', async () => {
+  const STALLED = 'https://a.media.example', GOOD = 'https://b.media.example';
+  const h = await harness(2, true, true, [RELAY], [STALLED, GOOD]), bytes = new Uint8Array(32).fill(19), hash = toHex(sha256(bytes));
+  const saved = await h.core.save({ vaultOwner: h.s.fx.people.mum.pubkey, tierName: 'private', content: { type: 'entry', item: '99'.repeat(16),
+    op: 'create', set: { date: '2026-01-01', mode: 'write', text: 'one photo', media: [{ media_id: 'bc'.repeat(16),
+      type: 'photo', mime: 'image/jpeg', size: bytes.length, sha256: hash, key: 'cd'.repeat(32) }] } }, blobs: [{ sha256: hash, bytes }] });
+  expect(saved.ok).toBe(true);
+  h.setSend((input, signal) => input.endpoint.id === STALLED
+    ? new Promise(resolve => { signal.addEventListener('abort', () => resolve({ kind: 'unavailable', reason: 'cancelled' }), { once: true }); }) : Promise.resolve({ kind: 'accepted' }));
+  h.owner.start(); await until(() => h.sends.length === 1); expect(h.sends[0]!.input.endpoint.id).toBe(STALLED);
+  h.env.set({ visible: false }); await h.owner.settled(); h.env.set({ visible: true }); await until(() => h.sends.length >= 2);
+  expect(h.sends[1]!.input.endpoint.id).toBe(GOOD);
+  await until(async () => (await h.store.outbox()).find(row => row.type === 'blob' && row.ref === hash)?.relays[GOOD]?.state === 'ok');
+});
+
+describe('a relay that never answers (spec 05 §5, facts first)', () => {
+  const DEAD = 'wss://silent.example', TIMEOUT_MS = 10_000;
+  type Sent = { endpoint: string; kind: 'fact' | 'wrap' | 'upload'; id: string; at: number };
+  /** The real Core, session, driver and wrap half over a transport on which DEAD takes `TIMEOUT_MS` of fake time per send and then times out. */
+  async function silent(media = false) {
+    const h = await harness(2, media, media, [RELAY, DEAD]), sent: Sent[] = [];
+    const answer = (endpoint: string, signal: AbortSignal): Promise<AttemptOutcome> => endpoint === DEAD
+      ? new Promise(resolve => { h.clock.schedule(TIMEOUT_MS, () => resolve({ kind: 'error', code: 'timeout' }));
+        signal.addEventListener('abort', () => resolve({ kind: 'unavailable', reason: 'cancelled' }), { once: true }); }) : Promise.resolve({ kind: 'accepted' });
+    const note = (kind: Sent['kind'], input: Parameters<OutboxTransport['send']>[0]): void => {
+      sent.push({ endpoint: input.endpoint.id, kind, id: input.payload.kind === 'event' ? input.payload.eventId : input.payload.sha256, at: h.clock.nowSeconds() }); };
+    h.setLoad(async attachment => {
+      h.attachments.push(attachment);
+      const publish = (input: Parameters<OutboxTransport['send']>[0], signal: AbortSignal) => { note('wrap', input); const result = answer(input.endpoint.id, signal); return { result, settled: result.then(() => {}) }; };
+      return Object.assign(h.transport(), { send(input: Parameters<OutboxTransport['send']>[0], signal: AbortSignal): Promise<AttemptOutcome> {
+        // A media server that takes the bytes and says nothing: only a stop ends the upload.
+        if (input.payload.kind === 'blob') { note('upload', input); return new Promise(resolve => { signal.addEventListener('abort', () => resolve({ kind: 'unavailable', reason: 'cancelled' }), { once: true }); }); }
+        note('fact', input); return answer(input.endpoint.id, signal); },
+        beginFactPublication: publish, beginIdentityPublication: publish });
+    });
+    /** Real reads, proofs and modules loaded on first use take turns, not fake time: they get them while the clock stands still. */
+    const turns = async (enough: () => boolean, most = 3_000): Promise<void> => { for (let n = 0; n < most && !enough(); n++) { await vi.dynamicImportSettled(); await setImmediate(); } };
+    const pass = async (seconds: number): Promise<void> => { for (let i = 0; i < seconds; i++) { await h.clock.advance(1_000); await turns(() => false, 12); } };
+    return { ...h, sent, pass, turns };
+  }
+
+  it('delays a staged gift wrap by at most the send in flight, however many facts that relay has not taken', async () => {
+    const h = await silent();
+    for (let i = 0; i < 70; i++) await h.save();
+    // The other relay has every fact already.
+    const rows = await h.store.outbox();
+    await h.store.commit({ outbox: { put: rows.map(row => ({ ...row, relays: { [RELAY]: { state: 'ok' as const, attempts: 0, nextAt: null } } })) } });
+    h.owner.start(); await h.turns(() => h.sent.length > 0);
+    const started = h.sent[0]!.at; expect(h.sent[0]).toMatchObject({ endpoint: DEAD, kind: 'fact' });
+    await h.pass(TIMEOUT_MS / 1000 + 1); await h.turns(() => h.sent.some(value => value.kind === 'wrap'));
+    const first = h.sent.find(value => value.kind === 'wrap');
+    expect(first?.endpoint).toBe(RELAY); expect(first!.at - started).toBeLessThanOrEqual(TIMEOUT_MS / 1000 + 1);
+    // Facts first on each relay still: nothing but facts goes where facts are due.
+    expect(h.sent.filter(value => value.kind === 'wrap' && value.endpoint === DEAD)).toEqual([]);
+  }, 60_000);
+
+  it('sends a staged gift wrap while an upload hangs on a media server', async () => {
+    const h = await silent(true), bytes = new Uint8Array(32).fill(23), hash = toHex(sha256(bytes));
+    expect((await h.core.save({ vaultOwner: h.s.fx.people.mum.pubkey, tierName: 'private', content: { type: 'entry', item: '98'.repeat(16),
+      op: 'create', set: { date: '2026-01-01', mode: 'write', text: 'one photo', media: [{ media_id: 'bd'.repeat(16),
+        type: 'photo', mime: 'image/jpeg', size: bytes.length, sha256: hash, key: 'cd'.repeat(32) }] } }, blobs: [{ sha256: hash, bytes }] })).ok).toBe(true);
+    h.owner.start(); await h.turns(() => h.sent.some(value => value.kind === 'upload'));
+    const started = h.sent[0]!.at; expect(h.sent.map(value => value.kind)).toEqual(['upload']);
+    await h.pass(3); await h.turns(() => h.sent.some(value => value.kind === 'wrap'));
+    const first = h.sent.find(value => value.kind === 'wrap');
+    expect(first).toBeDefined(); expect(first!.at - started).toBeLessThanOrEqual(3);
+    expect(h.sent.filter(value => value.kind === 'upload')).toHaveLength(1);
+  }, 60_000);
 });

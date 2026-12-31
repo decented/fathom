@@ -64,6 +64,13 @@ describe('the paused screen: a keychain that does not answer', () => {
     expect(html).not.toContain('Setup has paused'); expect(html).not.toContain('Nothing is lost');
     expect(buttons(html)).toContain('Continue');
   });
+  it('a family too large for this device: said in words, with no Continue, whichever step refused', () => {
+    const error = Object.assign(new Error('install'), { cause: Object.assign(new Error('scope-too-large'), { reason: 'scope-too-large' }) });
+    const state = { phase: 'held', route: 'incoming', error, input: null, knownRemoval: null, knownCleared: false, lapsed: null, lapseCheck: 'done' };
+    const html = pendingScreen({ state, stuck: false, initialState: null, inputAvailable: true, close: async () => {} });
+    expect(html).toContain('This family has too much history for this device to be set up this way'); expect(html).toContain('Nothing is lost');
+    expect(html).not.toContain('Setup has paused'); expect(buttons(html)).not.toContain('Continue');
+  });
   it('Remove: a removal that fails on the keychain says so, and where Remove is drawn', async () => {
     const { controller, reference } = await pendingTarget();
     const failure = await controller.remove(reference).then(() => null, (error: unknown) => error);

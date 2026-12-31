@@ -33,6 +33,7 @@
             <button type="button" onclick={() => void editor.pick('files')} disabled={editor.busy}>{t('media.addFile')}</button>
           </div>
         {/if}
+        {#if editor.starting}<p role="status" class="muted" id="recording-starting">{t('media.starting')}</p>{/if}
         {#if editor.busy}<p role="status" class="muted">{t('media.processing')}</p>{/if}
         {#if editor.media.length > 0}
           <ul class="attached">

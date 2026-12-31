@@ -23,7 +23,7 @@ const rowOf = (ev: VerifiedEvent): EventRow => {
 };
 
 function snapshotOf(s: Scenario, events: readonly VerifiedEvent[] = s.events): Promise<Snapshot | null> {
-  return rebuild({
+  return rebuild({ removals: [],
     events,
     seedRecords: s.fx.recordEvents,
     anchor: s.fx.people.mum.pubkey,

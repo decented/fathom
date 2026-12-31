@@ -13,6 +13,7 @@ import { fixedClock, inProcessLocks, insecureSeededRng, memoryKeyStore } from '.
 import { openFathom } from '../../core/session';
 import { memoryStore } from '../../core/store/memory';
 import { META } from '../../core/store/store';
+import { sealRemovalNotice } from '../../core/sync/removal-notice';
 import type { RelayBinding } from './relay-binding';
 import { createRelayBinding } from './relay-binding';
 import { nostrConnectionFactory } from './nostr-connection';
@@ -80,19 +81,51 @@ describe('ciphertext-only worker service', () => {
     await service.close();
   });
 
-  it('tells the first publication on a socket another operation opened, and closes sockets to relays no longer configured', async () => {
+  it('publishes this device\'s notice of a removal on the device connection, in its one shape only (spec 02 §4)', async () => {
+    const post = vi.fn(), binding = fakeBinding(), service = createSyncWorkerService({ build: scope.build, post, binding: () => binding }), { s } = signedFact(), device = s.fx.devices.mumPhone;
+    service.receive({ type: 'init', scope, relays: [ENDPOINT], media: [] }); await flush();
+    const removal = s.fx.signAs('mum', { kind: 4469, created_at: NOW, tags: [['p', s.fx.devices.samPhone.pubkey], ['cut', '0'], ['app', 'fathom']], content: '' }), notice = sealRemovalNotice(removal, s.fx.familyId, device, NOW, insecureSeededRng('worker notice'));
+    const { finalizeEvent } = await import('nostr-tools/pure'), again = (o: object) => finalizeEvent({ kind: 4470, created_at: NOW, tags: [], content: notice.content, ...o }, device.secretKey);
+    for (const [i, bad] of [again({ tags: [['p', s.fx.devices.samPhone.pubkey]] }), again({ content: notice.content.slice(4) }), again({ content: `${notice.content.slice(0, -1)} ` }), again({ kind: 4471 }), removal].entries()) {
+      service.receive({ type: 'publish', scope, request: `request-${i + 1}`, endpoint: ENDPOINT, eventId: bad.id, wire: wireJson(bad as never) }); await flush();
+      expect(post).toHaveBeenLastCalledWith({ type: 'result', scope, request: `request-${i + 1}`, outcome: { kind: 'error', code: 'protocol' } });
+    }
+    expect(binding.send).not.toHaveBeenCalled();
+    service.receive({ type: 'publish', scope, request: 'request-9', endpoint: ENDPOINT, eventId: notice.id, wire: wireJson(notice) }); await flush();
+    expect(binding.send).toHaveBeenCalledWith({ endpoint: ENDPOINT, eventId: notice.id, eventWire: wireJson(notice) }, expect.any(AbortSignal), expect.any(Function)); await service.close();
+  });
+
+  it('tells the page of a socket another operation opened, and the first publication on it again, and closes sockets to relays no longer configured', async () => {
     const post = vi.fn(); let connection!: (event: { endpoint: string; connectionId: string }) => void;
     const binding = { ...fakeBinding(), subscribeConnection: (fn: typeof connection) => { connection = fn; return () => {}; }, retain: vi.fn() };
     const service = createSyncWorkerService({ build: scope.build, post, binding: () => binding });
     const { event } = signedFact();
     service.receive({ type: 'init', scope, relays: [ENDPOINT], media: [] });
-    // A query or live subscription opened the socket: nothing to tell yet.
+    // A query or live subscription opened the socket: no publication rides it, so the notice names none.
     connection({ endpoint: ENDPOINT, connectionId: 'pool:1' });
-    expect(post.mock.calls.some(([message]) => message.type === 'connected')).toBe(false);
+    expect(post.mock.calls.map(([message]) => message).filter(message => message.type === 'connected' || message.type === 'opened')).toEqual([{ type: 'opened', scope, endpoint: ENDPOINT, connectionId: 'pool:1' }]);
+    // A view that attached since hears it with its own first publication.
     service.receive({ type: 'publish', scope, request: 'request-1', endpoint: ENDPOINT, eventId: event.id, wire: wireJson(event) }); await flush();
     expect(post).toHaveBeenCalledWith({ type: 'connected', scope, request: 'request-1', endpoint: ENDPOINT, connectionId: 'pool:1' });
     service.receive({ type: 'configure', scope, relays: [], media: [] });
     expect(binding.retain).toHaveBeenCalledWith(new Set());
+    await service.close();
+  });
+
+  it('keeps the notice while a gift wrap has the device socket, and gives it once that has settled', async () => {
+    const post = vi.fn(); let connection!: (event: { endpoint: string; connectionId: string }) => void;
+    const answer = deferred<{ kind: 'accepted' }>(), settled = deferred<void>();
+    const binding = { ...fakeBinding(), subscribeConnection: (fn: typeof connection) => { connection = fn; return () => {}; },
+      beginSend: vi.fn(() => ({ result: answer.promise, settled: settled.promise, cancel() {} })) } as unknown as ReturnType<typeof fakeBinding>;
+    const service = createSyncWorkerService({ build: scope.build, post, binding: () => binding }), { event } = signedFact();
+    const notices = () => post.mock.calls.map(([message]) => message).filter(message => message.type === 'connected' || message.type === 'opened');
+    service.receive({ type: 'init', scope, relays: [ENDPOINT], media: [] });
+    service.receive({ type: 'publish-owned', scope, request: 'request-1', endpoint: ENDPOINT, eventId: event.id, wire: wireJson(event) });
+    connection({ endpoint: ENDPOINT, connectionId: 'pool:1' }); await flush();
+    // Told now, the outbox would take the publication on this very socket for old work and discard its answer.
+    expect(notices()).toEqual([]);
+    answer.resolve({ kind: 'accepted' }); settled.resolve(); await flush();
+    expect(notices()).toEqual([{ type: 'opened', scope, endpoint: ENDPOINT, connectionId: 'pool:1' }]);
     await service.close();
   });
 
@@ -313,6 +346,13 @@ describe('worker finite-query IPC credit and lifecycle', () => {
   }
   const normal = (): import('../../app/finite-receive').FiniteFactReceiveSummary => ({ stop: { kind: 'eose', hints: { finish: false, more: false, auth: false } }, receivedEvents: 0, receivedBytes: 0, deliveredEvents: 0, relayComplete: 'unverified' });
 
+  it('has room for three live subscriptions on each of four relays (spec 05 §6), and no more', async () => {
+    const post = vi.fn(), binding = fakeBinding(), service = createSyncWorkerService({ build: scope.build, post, binding: () => binding }); binding.live = vi.fn(() => { const handle = queryHandle(); handle.handle.cancel.mockImplementation(() => { handle.result.resolve(normal()); handle.settled.resolve(); }); return handle.handle; });
+    service.receive({ type: 'init', scope, relays: [ENDPOINT], media: [] });
+    for (let n = 1; n <= 13; n++) service.receive({ type: 'live-start', scope, request: `live-${n}`, endpoint: ENDPOINT, filter: { kinds: [4470], authors: ['ef'.repeat(32)], limit: 32 } });
+    expect(binding.live).toHaveBeenCalledTimes(12); expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'query-result', request: 'live-13', result: expect.objectContaining({ stop: { kind: 'unavailable', reason: 'busy' } }) as unknown }));
+    await service.close();
+  });
   it('reserves one query, correlates one exact host batch credit, and posts result before settled', async () => {
     const post = vi.fn(), handle = queryHandle(), binding = fakeBinding(), { event } = signedFact();
     let batch!: Parameters<NonNullable<RelayBinding['query']>>[1]['batch'];

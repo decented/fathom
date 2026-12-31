@@ -3,10 +3,11 @@
 ## Built
 
 - Guardian-owned connections, with per-feature primary and fallback models for guided questions, summaries, voice transcription and calendar capture. A guardian can assign a connection to a child, who receives an encrypted copy. See `m6-poster-reading.md` for the reading flows.
+- Removing or editing a guardian's connection reaches the children's copies (spec 12 §2; `copyRemovals`, `copyUpdates` and `saveWithCopies` in `src/lib/ui/settings/child-models.ts`). Copies are found by `model_sources`; one that no source names but that carries the same account counts too, because two devices assigning at once can overwrite each other's `model_sources`. A feature that used the copy is turned off whole, even where its other model was on another connection. The save is all or nothing, so a child whose vault this device holds no current key for is left out beforehand and named.
 - Four prompt layers in `src/lib/ai/prompts/`: safety, age band and task, with the style voice from the message catalogue between them. Each file opens with its intent, the failure modes it prevents and the experience it creates, and a test checks that header.
 - Presets as data in `src/lib/ai/presets.json`. Each has `minors` and `under_13` in spec 12 §3's vocabulary. `permitted()` in `models.ts` (adults in a family with children) and `childRoute()` in `model-access.ts` (children) read those fields through `familyWhy()` and `childWhy()`.
 - A plain sentence for each reason a service is withheld (`models.why*`), shown beside the provider list and the model list.
-- A daily token budget (default 50,000 for a child, unlimited for adults) that rests AI until local midnight.
+- A daily token budget (default 50,000 for a child, unlimited for adults) that rests AI until local midnight. Each journal or transcription request is counted once from the moment it is handed to the worker (`countedRequest`), so one whose reply is dropped still counts. A dropped transcription counts as 1 token, because audio has no characters to estimate from.
 
 ## How the preset data maps to who may use what
 
@@ -34,5 +35,5 @@ A child also needs a route that names the processor: a direct route, or Hugging 
 - No per-preset steps for setting a spend limit at the provider; the setup says only to set one. No help on `OLLAMA_ORIGINS`.
 - A non-guardian adult cannot connect AI (`permitted()` needs a guardian), although spec 12 §1 makes AI opt-in for adults.
 - A guardian's "example request" for a child is an empty-session template, not the request for a live entry.
-- No streaming; a malformed reply shows the failure message instead of being dropped silently; the reply language is fixed to en-GB.
+- No streaming; the reply language is fixed to en-GB.
 - Spec 12 §5 asks the adult layer to keep every rule, including setting `concern`. The adult layer does not, and an adult's `concern` is discarded, because an adult has no guardian to tell.

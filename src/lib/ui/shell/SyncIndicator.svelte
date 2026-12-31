@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { unreadGuardians } from '../../app/unread-guardians';
   import { liveSnapshot } from '../log/live.svelte';
   import { t } from '../t';
   import { syncIndicator } from './indicator';
   import { SYNC_PANEL_HREF } from './nav';
+  import { waitsHere } from './waits-here';
   import { shell } from './shell.svelte';
 
   const live = liveSnapshot();
@@ -11,10 +13,17 @@
   const localOnly = $derived(profile?.role === 'adult' && record?.storage.mode === 1
     && record.devices[profile.person]?.length === 1 && record.devices[profile.person]?.[0] === profile.device);
 
-  const indicator = $derived(syncIndicator(record ? shell.snap.sessionState?.scheduler ?? null : null, shell.snap.sessionState?.signerNeedsTap === true, record?.storage.mode));
+  // A child has no sync page to open (spec 15 §5): the mark is words there, and says nothing until there is something to say.
+  const child = $derived(profile?.role === 'child');
+  // A restored device that can't read another guardian yet isn't up to date (05 §5): the sync panel says whom to ask.
+  const unread = $derived(live.value !== null && profile?.role === 'guardian' && unreadGuardians(live.value, profile.person, profile.device).length > 0);
+  const found = $derived(syncIndicator(record ? shell.snap.sessionState?.scheduler ?? null : null, shell.snap.sessionState?.signerNeedsTap === true, record?.storage.mode, shell.snap.sessionState?.keysPending === true || unread));
+  // Nor is one that waits for a yes: the frame's line says what it waits for.
+  const indicator = $derived(found.kind === 'synced' && waitsHere(live.value) ? { kind: 'unknown' as const } : found);
 </script>
 
-<a class="sync" data-kind={localOnly ? 'device' : indicator.kind} href={localOnly ? '/settings/this-device' : SYNC_PANEL_HREF}>
+{#if !(child && indicator.kind === 'unknown')}
+<svelte:element this={child ? 'span' : 'a'} class="sync" data-kind={localOnly ? 'device' : indicator.kind} href={child ? undefined : localOnly ? '/settings/this-device' : SYNC_PANEL_HREF}>
   <span class="glyph" aria-hidden="true"></span>
   <span class="label">
     {#if localOnly}
@@ -33,7 +42,8 @@
       {t('sync.problem')}
     {/if}
   </span>
-</a>
+</svelte:element>
+{/if}
 
 <style>
   .sync {
@@ -46,7 +56,7 @@
     text-decoration: none;
     font-size: 0.875rem;
   }
-  .sync:hover .label {
+  a.sync:hover .label {
     text-decoration: underline;
   }
   /* The state is also told by shape, never by colour alone (WCAG 1.4.1). */

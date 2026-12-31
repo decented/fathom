@@ -5,11 +5,15 @@
   import type { Clock } from '../../core/ports';
   import { focusOnMount } from './focus';
   import { watchHidden } from './hidden-pause';
+  import { screenAwake } from './screen-awake.svelte';
   import { latchedMessage } from './device-setup-held';
   import { heldMessage, removalPending, unreadWrap, type createDeviceSetupSourceDelivery } from './device-setup-source-delivery.svelte';
   let { controller, clock, timers }: { controller: ReturnType<typeof createDeviceSetupSourceDelivery>; clock: Clock; timers: Timers } = $props();
   let timedOut = $state(false);
   const view = $derived(controller.state);
+  // Spec 02 §3: while a step runs the display stays on, so a wait longer than the phone's screen time-out does not hide the page and end it. Where it can't be kept on, the person is asked to.
+  const awake = screenAwake(), running = $derived(!view.latched && (view.phase === 'idle' || view.phase === 'sending'));
+  $effect(() => { if (!running) return; return awake.hold(); });
   async function send(): Promise<void> { try { await controller.send(); } catch { /* controller retains the exact held outcome */ } }
   onMount(() => {
     const owned = controller;
@@ -24,6 +28,7 @@
 </script>
 <section class="setup-page" aria-labelledby="device-setup-source-delivery-title">
   <h1 id="device-setup-source-delivery-title" tabindex="-1" use:focusOnMount>{t('setup.device.source.title')}</h1>
+  {#if running && awake.unavailable}<p role="status">{t('setup.device.keepScreenOn')}</p>{/if}
   {#if view.latched}
     <!-- The transfer has latched (a refused key read): Send would only be refused and Back could only return the same rejection. The frame draws Reload in place of Back; whether anything was dispatched stays said.
          Tested ahead of the phase, as the new-device and paused screens test `stuck`: a latched delivery that was then closed (hidden past the limit, or closed some other way) is still latched, and "Press Back" or "closed" would be untrue. -->

@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fakeClock } from '../../../test/fake-signer/clock';
 import type { Fathom } from '../core';
-import type { AttemptOutcome, PlanRow } from '../core/sync/outbox';
-import type { PrepareRecordPublicationResult, RecordPublicationRelay, RecordPublicationToken } from '../core/sync/record-publication-capability-types';
+import { reduceEndpoint, type AttemptOutcome, type PlanRow } from '../core/sync/outbox';
+import type { PrepareRecordPublicationResult, RecordPublicationRelay, RecordPublicationToken, RecordRelayOutcome } from '../core/sync/record-publication-capability-types';
 import { createWrapPublisher, wrapRelay, type WrapTransport } from './wrap-publisher';
 
 const PERSON = 'a'.repeat(64), OTHER = 'b'.repeat(64), R1 = 'wss://one.example', R2 = 'wss://two.example';
@@ -12,10 +12,16 @@ const factRow = (ref: string, relays: PlanRow['row']['relays'] = {}): PlanRow =>
 const sent = { state: 'ok' as const, attempts: 1, nextAt: null };
 const flush = async () => { for (let i = 0; i < 60; i++) await Promise.resolve(); };
 
-type TestLane = 'record' | 'epoch' | 'reroot' | 'hello';
+type TestLane = 'record' | 'epoch' | 'reroot' | 'hello' | 'repair';
+/** What a proof answers; a test that doesn't say who the wrap is for leaves the recipient out. */
+type Prepared = Exclude<PrepareRecordPublicationResult, { kind: 'ready' }> | { kind: 'ready'; token: RecordPublicationToken; recipient?: string };
 
-function harness(options: { managing?: boolean; rows?: PlanRow[]; prepare?: (which: TestLane, wrapId: string, endpoint: string) => PrepareRecordPublicationResult;
+function harness(options: { managing?: boolean; rows?: PlanRow[]; prepare?: (which: TestLane, wrapId: string, endpoint: string) => Prepared;
   outcome?: AttemptOutcome; idle?: () => Promise<void>; stage?: () => unknown; deferred?: (revision: string) => { key: { type: 'event'; ref: string }; endpoint: string }[];
+  /** What a relay answers one wrap, merged into its receipt as the session does; over a relay list of its own when given. */
+  answer?: (wrapId: string, endpoint: string) => Promise<RecordRelayOutcome>; relays?: readonly string[];
+  /** The queued wraps that are root locks to a guardian's identity. */
+  locks?: readonly string[];
   /** Every wrap goes over the identity channel, which answers this per relay. */
   identity?: (endpoint: string) => AttemptOutcome;
   /** The head switched the family back to mode 1 (spec 05 §1, 2 -> 1): only the farewell to the old relays. */
@@ -26,17 +32,21 @@ function harness(options: { managing?: boolean; rows?: PlanRow[]; prepare?: (whi
   /** What the owner-family epoch fan-out answers. */
   epochs?: () => unknown;
   /** What the child and audience epoch fan-out answers. */
-  childEpochs?: () => unknown } = {}) {
+  childEpochs?: () => unknown;
+  /** Whether the family's facts have been read. */
+  factsRead?: () => boolean;
+  /** Whether a device's own facts are still being read. */
+  readingStill?: (device: string) => boolean } = {}) {
   const clock = fakeClock(), calls: string[] = [];
-  const record = { eventId: 'e'.repeat(64), managing: options.managing === false ? OTHER : PERSON, guardians: [{ pubkey: PERSON }, { pubkey: OTHER }], storage: { mode: options.farewell ? 1 : 2 }, vaults: [] };
+  const record = { eventId: 'e'.repeat(64), managing: options.managing === false ? OTHER : PERSON, guardians: [{ pubkey: PERSON }, { pubkey: OTHER }], storage: { mode: options.farewell ? 1 : 2 }, vaults: [], devices: { [PERSON]: ['d'.repeat(64)], [OTHER]: ['e'.repeat(64)] } };
   const records = options.farewell ? [{ storage: { mode: 2 } }, record] : [record];
   const devices = new Map([['d'.repeat(64), { device: 'd'.repeat(64), person: PERSON, bindingFactId: 'f'.repeat(64), cut: null as string | null, cuts: [] as unknown[] }]]);
-  const tokens = new Map<RecordPublicationToken, string>();
+  const tokens = new Map<RecordPublicationToken, string>(), attempts = new Map<RecordPublicationToken, { wrapId: string; endpoint: string }>();
   const prepare = (which: TestLane) => vi.fn(async (input: { wrapId: string; endpoint: string }): Promise<PrepareRecordPublicationResult> => {
     calls.push(`prepare-${which} ${input.wrapId.slice(0, 2)} ${input.endpoint}`);
     const result = options.prepare?.(which, input.wrapId, input.endpoint) ?? (which === 'record' ? { kind: 'ready', token: Object.freeze({}) as RecordPublicationToken } : { kind: 'refused', reason: 'unsupported-purpose' });
-    if (result.kind === 'ready') tokens.set(result.token, `${which} ${input.wrapId.slice(0, 2)} ${input.endpoint}`);
-    return result;
+    if (result.kind === 'ready') { tokens.set(result.token, `${which} ${input.wrapId.slice(0, 2)} ${input.endpoint}`); attempts.set(result.token, { wrapId: input.wrapId, endpoint: input.endpoint }); }
+    return result.kind === 'ready' ? { ...result, recipient: result.recipient ?? 'dd'.repeat(32) } : result;
   });
   const begin = (which: TestLane) => vi.fn((token: RecordPublicationToken, relay: RecordPublicationRelay) => {
     calls.push(`begin-${which} ${tokens.get(token)}`);
@@ -46,18 +56,28 @@ function harness(options: { managing?: boolean; rows?: PlanRow[]; prepare?: (whi
       const operation = relay.publishIdentity({ endpoint, eventId: '33'.repeat(32), eventWire: '{}' }, new AbortController().signal);
       return { result: operation.result.then(outcome => ({ kind: 'completed' as const, outcome, receipt: 'applied' as const })), settled: operation.settled };
     }
+    if (options.answer) {
+      const { wrapId, endpoint } = attempts.get(token)!;
+      const result = options.answer(wrapId, endpoint).then(outcome => {
+        const row = options.rows!.find(value => value.row.ref === wrapId)!.row;
+        if (outcome.kind !== 'unavailable') row.relays[endpoint] = reduceEndpoint(row.relays[endpoint], { kind: 'result', outcome, nowSec: clock.nowSeconds() });
+        return { kind: 'completed' as const, outcome: outcome as never, receipt: 'applied' as const };
+      });
+      return { result, settled: result.then(() => {}) };
+    }
     const outcome = options.outcome ?? { kind: 'accepted' };
     return { result: Promise.resolve({ kind: 'completed' as const, outcome: outcome as never, receipt: 'applied' as const }), settled: Promise.resolve() };
   });
   const port = { prepareRecordPublication: prepare('record'), prepareEpochPublication: prepare('epoch'), beginRecordPublication: begin('record'), beginEpochPublication: begin('epoch'),
     prepareRerootPublication: prepare('reroot'), beginRerootPublication: begin('reroot'),
+    ...(options.locks ? { prepareRootLockRepair: prepare('repair'), identityRootLocks: async () => options.locks! } : {}),
     ...(options.hellos ? { prepareHelloPublication: prepare('hello'), beginHelloPublication: begin('hello'), releaseHelloPublication: vi.fn() } : {}),
     releaseRecordPublication: vi.fn(), releaseEpochPublication: vi.fn(), releaseRerootPublication: vi.fn(),
     retireSuperseded: vi.fn(async () => { calls.push('retire'); return { kind: 'retired' as const, count: 0 }; }) };
   const staged = { kind: 'unchanged' as const, recordId: record.eventId, created: 0, existing: 0, remaining: 0, waitingForBindings: 0, dispatch: 'blocked' as const };
   const core = {
     person: PERSON, writable: true, keyAccessRevision: 'k1',
-    snapshot: () => ({ ledger: { record, devices }, model: { items: new Map() }, records }),
+    snapshot: () => ({ ledger: { record, devices, identityCuts: () => [] }, model: { items: new Map() }, records }),
     ensureRecordFanout: vi.fn(async () => { calls.push('stage-record'); return options.stage?.() ?? staged; }),
     ...(options.history ? { ensureRecordHistory: vi.fn(async () => options.history!()) } : {}),
     ensureFamilyEpochFanout: vi.fn(async () => { calls.push('stage-epochs'); return options.epochs?.() ?? staged; }),
@@ -65,17 +85,60 @@ function harness(options: { managing?: boolean; rows?: PlanRow[]; prepare?: (whi
     ...(options.hellos ? { ensureDevicesHellos: vi.fn(async () => { calls.push('stage-hellos'); return options.hellos!(); }) } : {}),
     outbox: () => ({ read: async () => ({ revision: 'r', configuration: options.farewell
       ? { mode: 1, revision: 'c', relays: [], media: [], invalid: [], farewell: true }
-      : { mode: 2, revision: 'c', relays: [R1, R2].map(id => ({ id, url: id, aliases: [id] })), media: [], invalid: [] },
+      : { mode: 2, revision: 'c', relays: (options.relays ?? [R1, R2]).map(id => ({ id, url: id, aliases: [id] })), media: [], invalid: [] },
       rows: options.rows ?? [wrapRow('11'.repeat(32))] }) }),
     wrapPublication: () => port,
   } as unknown as Fathom;
-  const synced = vi.fn(), onError = vi.fn(), blocked = vi.fn(), identityRefused = vi.fn(), farewellDone = vi.fn(), keysWaiting = vi.fn();
+  const synced = vi.fn(), onError = vi.fn(), blocked = vi.fn(), identityRefused = vi.fn(), farewellDone = vi.fn(), keysWaiting = vi.fn(), ownKeysWait = vi.fn(), keysLeftOut = vi.fn();
   const transport: WrapTransport = { beginFactPublication: vi.fn(),
     ...(options.identity ? { beginIdentityPublication: (input: { endpoint: { id: string } }) => ({ result: Promise.resolve(options.identity!(input.endpoint.id)), settled: Promise.resolve() }) } : {}) };
-  const publisher = createWrapPublisher({ core, live: () => true, transport, clock, timers: clock, synced, onError, blocked, keysWaiting, identityRefused, farewellDone, startDelayMs: 0, ...(options.idle ? { idle: options.idle } : {}),
+  const publisher = createWrapPublisher({ core, live: () => true, transport, clock, timers: clock, synced, onError, blocked, keysWaiting, ownKeysWait, keysLeftOut, identityRefused, farewellDone, startDelayMs: 0, ...(options.readingStill ? { readingStill: options.readingStill } : {}), ...(options.idle ? { idle: options.idle } : {}), ...(options.factsRead ? { factsRead: options.factsRead } : {}),
     ...(options.deferred ? { deferred: options.deferred } : {}) });
-  return { publisher, core, port, calls, clock, synced, onError, devices, blocked, keysWaiting, identityRefused, farewellDone };
+  return { publisher, core, port, calls, clock, synced, onError, devices, blocked, keysWaiting, ownKeysWait, keysLeftOut, identityRefused, farewellDone };
 }
+
+describe('until the family\'s facts are read (spec 04 §5, facts before sending)', () => {
+  const [RECORD, KEYS, ROOT] = ['11', '22', '33'].map((byte) => byte.repeat(32)) as [string, string, string];
+  const owner = { [RECORD]: 'record', [KEYS]: 'epoch', [ROOT]: 'reroot' } as Record<string, TestLane>;
+  const lanes = (which: TestLane, wrapId: string): Prepared => owner[wrapId] === which ? { kind: 'ready', token: Object.freeze({}) as RecordPublicationToken } : { kind: 'refused', reason: 'unsupported-purpose' };
+  const sent = (h: ReturnType<typeof harness>) => h.calls.filter((call) => call.startsWith('begin-')).map((call) => call.split(' ')[0]!.slice(6));
+  it('makes no keys ready and sends none, also none made ready before, while the record\'s copies go out; then all of them go at the next trigger', async () => {
+    let read = false;
+    const h = harness({ managing: true, relays: [R1], rows: [wrapRow(KEYS), wrapRow(ROOT), wrapRow(RECORD)], prepare: lanes, factsRead: () => read });
+    h.publisher.trigger(); await h.publisher.settled(); h.publisher.trigger(); await h.publisher.settled();
+    expect(new Set(sent(h))).toEqual(new Set(['record'])); expect(h.core.ensureRecordFanout).toHaveBeenCalled();
+    expect(h.core.ensureFamilyEpochFanout).not.toHaveBeenCalled(); expect(h.core.ensureChildEpochFanout).not.toHaveBeenCalled(); expect(h.keysWaiting).not.toHaveBeenCalled();
+    expect(h.ownKeysWait).toHaveBeenLastCalledWith(true);
+    read = true; h.publisher.trigger(); await h.publisher.settled(); expect(h.ownKeysWait).toHaveBeenLastCalledWith(false);
+    expect(sent(h)).toEqual(expect.arrayContaining(['epoch', 'reroot'])); expect(h.core.ensureFamilyEpochFanout).toHaveBeenCalled(); expect(h.core.ensureChildEpochFanout).toHaveBeenCalled(); expect(h.onError).not.toHaveBeenCalled();
+    h.publisher.stop(); await h.publisher.settled();
+  });
+  it('sends no keys and no roots to a device whose own facts are still being read, but the record, and everything to the others; its own go once they are read', async () => {
+    const [MORE, OLD, NEW] = ['44', 'a1', 'b2'].map((byte) => byte.repeat(32)) as [string, string, string]; let reading = true;
+    const to = { [RECORD]: OLD, [KEYS]: OLD, [ROOT]: OLD, [MORE]: NEW } as Record<string, string>;
+    const sentTo = () => [...new Set(h.calls.filter((call) => call.startsWith('begin-')).map((call) => call.split(' ')[2]))].sort();
+    const h = harness({ managing: true, relays: [R1], rows: [KEYS, ROOT, RECORD, MORE].map((id) => wrapRow(id)), readingStill: (device) => reading && device === OLD, factsRead: () => true,
+      prepare: (which, wrapId) => { const it: Prepared = wrapId === MORE ? lanes(which, which === 'epoch' ? KEYS : RECORD) : lanes(which, wrapId); return it.kind === 'ready' && !(wrapId === MORE && which !== 'epoch') ? { ...it, recipient: to[wrapId]! } : it.kind === 'ready' ? { kind: 'refused', reason: 'unsupported-purpose' } : it; } });
+    h.publisher.trigger(); await h.publisher.settled(); h.publisher.trigger(); await h.publisher.settled();
+    expect(sentTo()).toEqual(['11', '44']);
+    reading = false; await h.clock.advance(60_000); await h.publisher.settled();
+    expect(sentTo()).toEqual(['11', '22', '33', '44']);
+    h.publisher.stop(); await h.publisher.settled();
+  });
+  it('asks once more right before each key goes: what came while it was looked over holds it back', async () => {
+    let read = true; const h = harness({ managing: false, relays: [R1], rows: [wrapRow(KEYS), wrapRow(ROOT)], prepare: (which, wrapId) => { const it = lanes(which, wrapId); if (it.kind === 'ready') read = false; return it; }, factsRead: () => read });
+    h.publisher.trigger(); await h.publisher.settled(); expect(sent(h)).toEqual([]); expect(h.port.releaseEpochPublication).toHaveBeenCalledTimes(1);
+    read = true; h.publisher.trigger(); await h.publisher.settled(); expect(sent(h)).toEqual([]);
+    h.publisher.stop(); await h.publisher.settled();
+  });
+  it('looks again by itself within a minute', async () => {
+    let read = false;
+    const h = harness({ managing: false, relays: [R1], rows: [wrapRow(KEYS)], prepare: lanes, factsRead: () => read });
+    h.publisher.trigger(); await h.publisher.settled(); expect(sent(h)).toEqual([]); read = true;
+    await h.clock.advance(60_000); await h.publisher.settled(); expect(sent(h)).toEqual(['epoch']);
+    h.publisher.stop(); await h.publisher.settled();
+  });
+});
 
 describe('gift-wrap publisher (spec 05 §5–6)', () => {
   describe('a staging round the snapshot moved under (stale-record): the same record and basis, so nothing else would stage it again', () => {
@@ -268,6 +331,190 @@ describe('gift-wrap publisher (spec 05 §5–6)', () => {
     h.publisher.stop();
   });
 
+  it('counts a fact due on every relay, not only on the four the driver could send to at once', async () => {
+    const relays = Array.from({ length: 6 }, (_, i) => `wss://r${i}.example`);
+    const h = harness({ relays, rows: [wrapRow('11'.repeat(32)), factRow('22'.repeat(32))] });
+    h.publisher.trigger(); await h.publisher.settled();
+    expect(h.calls.filter(call => call.startsWith('begin'))).toEqual([]);
+    h.publisher.stop();
+  });
+
+  it('leaves the publication slots to facts while they are due on four relays or more', async () => {
+    const relays = Array.from({ length: 5 }, (_, i) => `wss://r${i}.example`);
+    const fact = factRow('22'.repeat(32), { [relays[4]!]: sent }), h = harness({ relays, rows: [wrapRow('11'.repeat(32)), fact] });
+    h.publisher.trigger(); await h.publisher.settled();
+    expect(h.calls.filter(call => call.startsWith('begin'))).toEqual([]);
+    for (const relay of relays) fact.row.relays[relay] = sent;
+    await h.clock.advance(5_000); await flush(); await h.publisher.settled();
+    expect(h.calls.filter(call => call.startsWith('begin'))).toHaveLength(5);
+    h.publisher.stop();
+  });
+
+  it('a relay a fact has just taken holds back only that relay\'s wraps, not the pass', async () => {
+    const h = harness({ rows: [wrapRow('11'.repeat(32)), wrapRow('22'.repeat(32))],
+      prepare: (which, _wrapId, endpoint) => endpoint === R1 ? { kind: 'refused', reason: 'attempt-in-flight' } : which === 'record' ? { kind: 'ready', token: Object.freeze({}) as RecordPublicationToken } : { kind: 'refused', reason: 'unsupported-purpose' } });
+    h.publisher.trigger(); await h.publisher.settled();
+    expect(h.calls.filter(call => call.startsWith('begin'))).toEqual([`begin-record record 11 ${R2}`, `begin-record record 22 ${R2}`]);
+    h.publisher.stop();
+  });
+
+  describe('repair of root locks (spec 05 §6)', () => {
+    const LOCK = '11'.repeat(32), RECORD = '22'.repeat(32);
+    const ready = (): Prepared => ({ kind: 'ready', token: Object.freeze({}) as RecordPublicationToken });
+    const repairs = (h: ReturnType<typeof harness>) => h.calls.filter(call => call.startsWith('begin'));
+
+    it('offers each lock again to each relay that took it, once, and no other wrap; without being asked it sends nothing', async () => {
+      const h = harness({ rows: [wrapRow(LOCK, { [R1]: sent, [R2]: sent }), wrapRow(RECORD, { [R1]: sent, [R2]: sent })], locks: [LOCK], prepare: ready, answer: async () => ({ kind: 'accepted' }) });
+      h.publisher.trigger(); await h.publisher.settled(); expect(repairs(h)).toEqual([]);
+      const answered = new Set<string>();
+      expect(await h.publisher.repairLocks(answered)).toBe(true); await h.publisher.settled();
+      expect(repairs(h)).toEqual([`begin-reroot repair 11 ${R1}`, `begin-reroot repair 11 ${R2}`]); expect(answered.size).toBe(2);
+      h.publisher.trigger(); await h.publisher.settled(); expect(repairs(h)).toHaveLength(2);
+      h.publisher.stop();
+    });
+
+    it('waits behind a fact due there, tries a relay that is down again later, and is done once every relay has answered, a refusal included', async () => {
+      let back = false;
+      const fact = factRow('33'.repeat(32), { [R2]: sent });
+      const h = harness({ rows: [wrapRow(LOCK, { [R1]: sent, [R2]: sent }), fact], locks: [LOCK], prepare: ready,
+        answer: async (_wrapId, endpoint) => endpoint === R1 ? { kind: 'refused', note: 'blocked: no' } : back ? { kind: 'accepted' } : { kind: 'error', code: 'timeout' } });
+      let done: boolean | null = null; void h.publisher.repairLocks(new Set()).then(all => { done = all; }); await flush(); await h.publisher.settled();
+      expect(repairs(h)).toEqual([`begin-reroot repair 11 ${R2}`]);
+      fact.row.relays[R1] = sent; await h.clock.advance(5_000); await flush(); await h.publisher.settled();
+      expect(repairs(h)).toEqual([`begin-reroot repair 11 ${R2}`, `begin-reroot repair 11 ${R1}`]); expect(done).toBeNull();
+      back = true; await h.clock.advance(30_000); await flush(); await h.publisher.settled();
+      expect(repairs(h)).toHaveLength(3); expect(done).toBe(true);
+      h.publisher.stop();
+    });
+
+    it('answers false when it stops first, and a later publisher goes on from what was answered', async () => {
+      const rows = [wrapRow(LOCK, { [R1]: sent, [R2]: sent })], answered = new Set<string>();
+      const first = harness({ rows, locks: [LOCK], prepare: ready, answer: async (_wrapId, endpoint) => endpoint === R1 ? { kind: 'accepted' } : { kind: 'error', code: 'connection' } });
+      const asked = first.publisher.repairLocks(answered); await flush(); await first.publisher.settled(); first.publisher.stop();
+      expect(await asked).toBe(false); expect(await first.publisher.repairLocks(answered)).toBe(false);
+      const next = harness({ rows, locks: [LOCK], prepare: ready, answer: async () => ({ kind: 'accepted' }) });
+      expect(await next.publisher.repairLocks(answered)).toBe(true); expect(repairs(next)).toEqual([`begin-reroot repair 11 ${R2}`]);
+      next.publisher.stop();
+    });
+  });
+
+  it('a storage error while the root locks are listed is reported, and the ordinary round keeps its next wake-up', async () => {
+    const LOCK = '11'.repeat(32), RECORD = '22'.repeat(32);
+    const h = harness({ rows: [wrapRow(LOCK, { [R1]: sent, [R2]: sent }), wrapRow(RECORD, { [R2]: sent })], locks: [LOCK],
+      prepare: () => ({ kind: 'ready', token: Object.freeze({}) as RecordPublicationToken }), answer: async (wrapId) => wrapId === RECORD ? { kind: 'refused', note: 'blocked: not yet' } : { kind: 'accepted' } });
+    const failure = new Error('storage'), record = () => h.calls.filter(call => call.startsWith('begin') && call.includes(' 22 '));
+    (h.port as unknown as { identityRootLocks: ReturnType<typeof vi.fn> }).identityRootLocks = vi.fn(async () => [LOCK]).mockRejectedValueOnce(failure);
+    const done = h.publisher.repairLocks(new Set()); await flush(); await h.publisher.settled();
+    expect(h.onError).toHaveBeenCalledWith(failure); expect(record()).toHaveLength(1);
+    await h.clock.advance(5_000); await flush(); await h.publisher.settled(); expect(record()).toHaveLength(2);
+    expect(await done).toBe(true); h.publisher.stop();
+  });
+
+  describe('repair of root locks and a relay that cannot take them (spec 05 §6)', () => {
+    const LOCKS = ['11', '22', '33'].map(value => value.repeat(32));
+    it.each([{ kind: 'unavailable', reason: 'authentication-required' }, { kind: 'error', code: 'timeout' }] as const)('asks it once a run ($kind), and gives up on it once it has failed three runs over an hour, so that the pass ends', async outcome => {
+      const h = harness({ rows: LOCKS.map(lock => wrapRow(lock, { [R1]: sent, [R2]: sent })), locks: LOCKS, prepare: () => ({ kind: 'ready', token: Object.freeze({}) as RecordPublicationToken }),
+        answer: async (_wrapId, endpoint) => endpoint === R1 ? outcome : { kind: 'accepted' } });
+      const begun = (endpoint: string) => h.calls.filter(call => call.startsWith('begin') && call.endsWith(endpoint));
+      let done: boolean | null = null; void h.publisher.repairLocks(new Set()).then(all => { done = all; }); await flush(); await h.publisher.settled();
+      expect(begun(R1)).toHaveLength(1); expect(begun(R2)).toHaveLength(3);
+      const pass = async (minutes: number) => { for (let i = 0; i < minutes * 6; i++) { await h.clock.advance(10_000); await flush(); await h.publisher.settled(); } };
+      // Offline for some minutes is no reason to leave it out until next week.
+      await pass(55); expect(done).toBeNull(); expect(begun(R1).length).toBeGreaterThan(3);
+      await pass(20); expect(done).toBe(true); expect(begun(R2)).toHaveLength(3);
+      const asked = begun(R1).length; await pass(30); expect(begun(R1)).toHaveLength(asked);
+      h.publisher.stop();
+    });
+
+    it('ends too while an ordinary gift wrap waits for that relay, which the ordinary round then tries first', async () => {
+      const waiting = wrapRow('44'.repeat(32), { [R2]: sent });
+      const h = harness({ rows: [wrapRow(LOCKS[0]!, { [R1]: sent, [R2]: sent }), waiting], locks: [LOCKS[0]!], prepare: () => ({ kind: 'ready', token: Object.freeze({}) as RecordPublicationToken }),
+        answer: async (_wrapId, endpoint) => endpoint === R1 ? { kind: 'error', code: 'connection' } : { kind: 'accepted' } });
+      let done: boolean | null = null; void h.publisher.repairLocks(new Set()).then(all => { done = all; });
+      for (let i = 0; i < 50; i++) { await h.clock.advance(60_000); await flush(); await h.publisher.settled(); }
+      expect(done).toBeNull();
+      for (let i = 0; i < 30; i++) { await h.clock.advance(60_000); await flush(); await h.publisher.settled(); }
+      expect(done).toBe(true); h.publisher.stop();
+    });
+
+    it('does not count an attempt this device could not make', async () => {
+      let local = true;
+      const h = harness({ rows: [wrapRow(LOCKS[0]!, { [R1]: sent, [R2]: sent })], locks: [LOCKS[0]!], prepare: () => ({ kind: 'ready', token: Object.freeze({}) as RecordPublicationToken }),
+        answer: async (_wrapId, endpoint) => endpoint === R1 && local ? { kind: 'unavailable', reason: 'cancelled' } : { kind: 'accepted' } });
+      let done: boolean | null = null; void h.publisher.repairLocks(new Set()).then(all => { done = all; });
+      for (let i = 0; i < 120; i++) { await h.clock.advance(60_000); await flush(); await h.publisher.settled(); }
+      expect(done).toBeNull();
+      local = false; for (let i = 0; i < 11; i++) { await h.clock.advance(60_000); await flush(); await h.publisher.settled(); }
+      expect(done).toBe(true); expect(h.calls.filter(call => call.startsWith('begin') && call.endsWith(R1)).length).toBeGreaterThan(1);
+      h.publisher.stop();
+    });
+
+    it('still gives that relay the other gift wraps in the same run', async () => {
+      const fresh = wrapRow('44'.repeat(32), { [R1]: sent, [R2]: sent }), rows = [wrapRow(LOCKS[0]!, { [R1]: sent, [R2]: sent }), fresh];
+      const h = harness({ rows, locks: [LOCKS[0]!], prepare: () => ({ kind: 'ready', token: Object.freeze({}) as RecordPublicationToken }),
+        answer: async (wrapId, endpoint) => {
+          if (wrapId !== LOCKS[0] || endpoint !== R1) return { kind: 'accepted' };
+          // Queued while the relay turns the lock down: it goes in the next round of this run.
+          delete (fresh.row.relays as Record<string, unknown>)[R1]; h.publisher.trigger();
+          return { kind: 'unavailable', reason: 'authentication-required' };
+        } });
+      void h.publisher.repairLocks(new Set()); await flush(); await h.publisher.settled();
+      expect(h.calls.some(call => call.startsWith('begin') && call.includes(' 44 ') && call.endsWith(R1))).toBe(true);
+      h.publisher.stop();
+    });
+  });
+
+  describe('a relay that never answers (spec 05 §5)', () => {
+    /** Twenty wraps; R2 takes ten seconds of fake time and then ends as `down()` says, null once it is back. */
+    function silent(down: () => RecordRelayOutcome | null) {
+      const rows = Array.from({ length: 20 }, (_, i) => wrapRow((i + 16).toString(16).repeat(32)));
+      const begun: { wrap: string; endpoint: string; at: number }[] = [];
+      const h = harness({ rows, answer: (wrapId, endpoint) => {
+        begun.push({ wrap: wrapId.slice(0, 2), endpoint, at: h.clock.nowSeconds() });
+        const outcome = endpoint === R2 ? down() : null;
+        return outcome === null ? Promise.resolve({ kind: 'accepted' }) : new Promise<RecordRelayOutcome>(resolve => { h.clock.schedule(10_000, () => resolve(outcome)); });
+      } });
+      const quiet = async () => { for (let n = 0; n < 40; n++) await flush(); };
+      // What was asked for at this second starts in it, before the clock moves.
+      const pass = async (seconds: number) => { await quiet(); for (let i = 0; i < seconds; i++) { await h.clock.advance(1_000); await quiet(); } };
+      const to = (endpoint: string) => begun.filter(value => value.endpoint === endpoint);
+      return { ...h, begun, pass, to, started: h.clock.nowSeconds() };
+    }
+
+    it.each(['timeout', 'connection'] as const)('costs one %s a run, not one for each wrap: every wrap reaches the other relay after it', async code => {
+      const h = silent(() => ({ kind: 'error', code }));
+      h.publisher.trigger(); await h.pass(11);
+      expect(new Set(h.to(R1).map(value => value.wrap)).size).toBe(20);
+      expect(h.to(R1).every(value => value.at <= h.started + 10)).toBe(true);
+      expect(h.to(R2)).toHaveLength(1);
+      h.publisher.stop();
+    });
+
+    it('is tried again when the receipt that failed there is due, with another wrap first each run, and takes them all once it is back', async () => {
+      let back = false;
+      const h = silent(() => back ? null : { kind: 'error', code: 'timeout' });
+      h.publisher.trigger(); await h.pass(14);
+      expect(h.to(R2)).toHaveLength(1);
+      // Failed at 10 s with a first back-off of 5 s: the next run is at 15 s, and does not start with the wrap that paid the last time.
+      await h.pass(2);
+      expect(h.to(R2).map(value => value.at)).toEqual([h.started, h.started + 15]);
+      await h.pass(40);
+      const tried = h.to(R2).map(value => value.wrap);
+      expect(tried.length).toBeGreaterThan(2); expect(new Set(tried).size).toBe(tried.length);
+      back = true; await h.pass(180);
+      expect(new Set(h.to(R2).map(value => value.wrap)).size).toBe(20);
+      h.publisher.stop();
+    });
+
+    it('is not passed over for an answer: a relay that refuses each wrap is still offered every one', async () => {
+      const rows = Array.from({ length: 5 }, (_, i) => wrapRow((i + 16).toString(16).repeat(32)));
+      const h = harness({ rows, answer: async (_wrapId, endpoint) => endpoint === R2 ? { kind: 'refused', note: 'blocked: no' } : { kind: 'accepted' } });
+      h.publisher.trigger(); await h.publisher.settled();
+      expect(h.calls.filter(call => call.startsWith('begin') && call.endsWith(R2))).toHaveLength(5);
+      h.publisher.stop();
+    });
+  });
+
   it('says so, once, when the family record is too large to publish, and clears it once a staging succeeds', async () => {
     let refuse = true;
     const h = harness({ stage: () => refuse ? { kind: 'refused', reason: 'envelope-too-large' } : undefined });
@@ -374,6 +621,10 @@ describe('gift-wrap publisher (spec 05 §5–6)', () => {
     expect(answered.calls.some(call => call.startsWith('begin'))).toBe(false);
     expect(answered.farewellDone).toHaveBeenLastCalledWith(true);
     // Only the managing guardian's device (the one that switched) says goodbye.
+    // One an old relay will not be sent for its size (it refused another as large) has its answer too.
+    const large = harness({ farewell: true, rows: [{ ...wrapRow('11'.repeat(32)), extra: old, tooLarge: [OLD] }] });
+    large.publisher.trigger(); await large.publisher.settled();
+    expect(large.calls.filter(call => call.startsWith('begin'))).toEqual([]); expect(large.farewellDone).toHaveBeenLastCalledWith(true);
     const other = harness({ farewell: true, managing: false, rows: [{ ...wrapRow('11'.repeat(32)), extra: old }] });
     other.publisher.trigger(); await other.publisher.settled();
     expect(other.calls).toEqual([]);
@@ -574,11 +825,31 @@ describe('the capability relay port over the pool view', () => {
       h.publisher.trigger(); await h.publisher.settled(); await flush();
       expect(h.keysWaiting).toHaveBeenLastCalledWith(why);
     });
+    it('says when a tier has more keys than a device takes, in either round, and stops saying so once none is left out', async () => {
+      const none = { kind: 'unchanged' as const, recordId: 'x', created: 0, existing: 0, remaining: 0, waitingForBindings: 0, dispatch: 'blocked' as const };
+      const h = harness({ childEpochs: () => ({ ...none, leftOut: 3 }) as never, rows: [] }); h.publisher.trigger(); await h.publisher.settled(); await flush();
+      expect(h.keysLeftOut).toHaveBeenLastCalledWith(true); expect(h.keysWaiting).not.toHaveBeenCalledWith(expect.stringMatching(/./));
+      const other = harness({ rows: [] }); other.publisher.trigger(); await other.publisher.settled(); await flush(); expect(other.keysLeftOut).toHaveBeenLastCalledWith(false);
+    });
     it.each(['busy', 'stale-record', 'no-root', 'sender-not-bound', 'cancelled', 'closed', 'not-writer'])('%s says nothing', async (reason) => {
       const h = harness({ epochs: () => ({ kind: 'refused', reason }), rows: [] });
       h.devices.set(removed.device, removed as never);
       h.publisher.trigger(); await h.publisher.settled(); await flush();
       expect(h.keysWaiting).not.toHaveBeenCalledWith(expect.stringMatching(/./));
+    });
+    it('a store too large to send keys says so with no device removed, for the family\'s keys and for one scope alone, and is asked again in ten minutes', async () => {
+      let large = true;
+      const h = harness({ epochs: () => large ? { kind: 'refused', reason: 'scope-too-large' } : { kind: 'unchanged', recordId: 'x', created: 0, existing: 0, remaining: 0, waitingForBindings: 0, dispatch: 'blocked' } as never, rows: [] });
+      h.publisher.trigger(); await h.publisher.settled(); await flush();
+      expect(h.keysWaiting).toHaveBeenLastCalledWith('too-large');
+      // Each try reads the whole store: other triggers do not bring it forward.
+      const tries = () => h.calls.filter(call => call === 'stage-epochs').length;
+      h.publisher.trigger(); await h.publisher.settled(); await flush(); expect(tries()).toBe(1);
+      large = false; await h.clock.advance(601_000); await h.publisher.settled(); await flush();
+      expect(tries()).toBe(2); expect(h.keysWaiting).toHaveBeenLastCalledWith(null);
+      const one = harness({ childEpochs: () => ({ kind: 'unchanged', recordId: 'x', created: 0, existing: 0, remaining: 0, waitingForBindings: 0, dispatch: 'blocked', failed: ['scope-too-large'] }) as never, rows: [] });
+      one.publisher.trigger(); await one.publisher.settled(); await flush();
+      expect(one.keysWaiting).toHaveBeenLastCalledWith('too-large');
     });
     it('with no device removed there is nothing to rotate, so it says nothing', async () => {
       const h = harness({ epochs: () => ({ kind: 'refused', reason: 'state-not-ready' }), rows: [] });

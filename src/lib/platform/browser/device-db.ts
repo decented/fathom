@@ -76,7 +76,7 @@ export async function openDeviceDb(args: { factory: IDBFactory; keyRange?: typeo
     assertNoDeviceSetupMarker(input); const row = { ...input }; assertNoDeviceSetupMarker(row);
     row.setup = row.setup === null ? null : { ...row.setup };
     const { insertProfile } = await import('./device-db-profile-write');
-    return insertProfile(db, row, reservation);
+    return insertProfile(db, range, row, reservation);
   };
 
   return {

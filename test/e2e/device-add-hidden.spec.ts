@@ -6,6 +6,7 @@ import { pairingUriFromQr } from './fixtures/pairing-uri';
 import { createRelay } from './fixtures/relay';
 import { makeChildFamilyFixture, makeSyncFamilyFixture } from './fixtures/sync-family';
 import { addDeviceByCamera, createHarness, emulateSigner, cameraShowing } from './fixtures/two-device';
+import { pressRestoreIt, restoreOver } from './helpers';
 
 // Spec 02 §3: with the signer on the same phone, opening it hides Fathom in the middle of the ceremony. Being hidden pauses what needs the screen and does not end an adult's
 // set-up; more than two minutes does, and the screen says so. A child's session still ends at once (15 §3; child-profile.test.ts).
@@ -41,6 +42,7 @@ async function restoredAdult(browser: Browser) {
   const [chooser] = await Promise.all([a.waitForEvent('filechooser'), a.getByRole('button', { name: 'Choose your file' }).click()]);
   await chooser.setFiles(seed);
   await a.getByRole('button', { name: 'Restore', exact: true }).click();
+  await pressRestoreIt(a); // how old the backup is (05 §9)
   await expect(a.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
   await expect.poll(() => relays.every((relay) => relay.events().some((event) => event.kind === 4460 && event.tags[0]?.[1] === privateTier)), { timeout: 60_000 }).toBe(true);
   return { a, relays };
@@ -167,8 +169,9 @@ test('a child’s set-up screens follow the same rule: nothing drawn while hidde
   const [chooser] = await Promise.all([a.waitForEvent('filechooser'), a.getByRole('button', { name: 'Choose your file' }).click()]);
   await chooser.setFiles(family.path);
   await a.getByRole('button', { name: 'Restore', exact: true }).click();
+  await pressRestoreIt(a); // how old the backup is (05 §9)
   await expect(a.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
-  await expect(a.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0, { timeout: 60_000 });
+  await restoreOver(a);
   await a.locator('nav[aria-label="Main navigation"] a[href="/settings"]').first().click();
   await a.locator('a[href="/settings/family"]').first().click();
   await a.getByRole('link', { name: 'Set up Sam’s device', exact: true }).click();

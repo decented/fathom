@@ -239,6 +239,14 @@ describe('what a shared follow plans (C.3, C.4)', () => {
   });
 });
 
+describe('an event on the last supported date (C.4)', () => {
+  it('is planned like any other, and so is the ordinary event beside it', () => {
+    const last = dated('for ever', { startDate: '9999-12-31' }, 2), swim = dated('swim');
+    const made = plan({ view: view([last, swim]) });
+    expect(made.actions.map((a) => [a.kind, 'event' in a ? a.event.title : null])).toEqual([['create', 'for ever'], ['create', 'swim']]);
+  });
+});
+
 describe('what stopping removes (C.4)', () => {
   const upcoming = dated('swim'), started = dated('camp', { startDate: '2026-12-08', endDate: '2026-12-14' }, 4), editedOne = dated('gala', { startDate: '2026-12-22' }, 2);
   it('removes only unedited copies Fathom made whose start is still ahead, leaving started, edited and hand-made ones', () => {

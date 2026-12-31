@@ -12,6 +12,7 @@
   import { shell } from '../shell/shell.svelte';
   import { localSettingsState } from './local-state.svelte';
   import { signerHere } from './signer-here';
+  import LookForSync from './LookForSync.svelte';
   import WhereDataGoes from './WhereDataGoes.svelte';
 
   // About (spec 15 §5): the version, the licences, the source repository and a privacy summary in plain words. Everyone has it, a child included.
@@ -52,6 +53,9 @@
     <li>{#if import.meta.env.VITE_FATHOM_TARGET === 'android'}<TrialNotice kind="privacy" />{:else}{t(lockWords('about.privacy.lock'))}{/if}</li>
   </ul>
 </section>
+
+<!-- A child has no Sync page (spec 15 §5): what an adult finds there to bring sync back (spec 05 §1) stands here, beside the relays it names. -->
+{#if shell.snap.profile?.role === 'child'}<LookForSync />{/if}
 
 <section aria-labelledby="ab-licences">
   <h2 id="ab-licences">{t('about.licences')}</h2>

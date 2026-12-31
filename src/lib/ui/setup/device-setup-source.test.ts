@@ -176,6 +176,37 @@ describe('source dialogue controller', () => {
     await h.controller.receive('bound device hello'); expect(h.controller.state).toMatchObject({ phase: 'held', error: 'known-device' }); await h.controller.close();
   });
 
+  // Spec 02 §3: only a code whose words were never confirmed may be said to have run out.
+  it('a code that ran out says so: while it waited, while the confirmation ran, and when the core refused it for being late before this screen looked', async () => {
+    const waiting = fixture(); await waiting.controller.start(); waiting.clock.nowSeconds.mockReturnValue(1600); await waiting.controller.refreshClock();
+    expect(waiting.controller.state).toMatchObject({ phase: 'closed', bound: null, lapsed: 'waiting' });
+    const checking = fixture(); await checking.controller.start(); await checking.controller.receive('hello');
+    checking.core.confirmDeviceSetupSource.mockImplementationOnce((_handle, options) => new Promise((_yes, no) => options!.signal!.addEventListener('abort', () => no(Object.assign(new Error('stopped'), { name: 'AbortError' })))));
+    const confirming = checking.controller.confirm().catch(() => null); await Promise.resolve(); await Promise.resolve();
+    checking.clock.nowSeconds.mockReturnValue(1600); await checking.controller.refreshClock(); await confirming;
+    expect(checking.controller.state).toMatchObject({ phase: 'closed', bound: null, lapsed: 'checking' });
+    const late = fixture(); await late.controller.start(); await late.controller.receive('hello'); late.clock.nowSeconds.mockReturnValue(1600);
+    late.core.confirmDeviceSetupSource.mockResolvedValueOnce({ kind: 'refused', reason: 'state-not-ready' } as never); await late.controller.confirm();
+    expect(late.controller.state).toMatchObject({ phase: 'held', lapsed: 'checking' }); await late.controller.refreshClock(); expect(late.controller.state).toMatchObject({ phase: 'closed', lapsed: 'checking' });
+  });
+  it('a binding that lands as the time passes is a binding: nothing says the code ran out', async () => {
+    const h = fixture(); await h.controller.start(); await h.controller.receive('hello'); let land!: () => void;
+    h.core.confirmDeviceSetupSource.mockImplementationOnce(() => new Promise((yes) => { land = () => yes(bound); }));
+    const confirming = h.controller.confirm(); await Promise.resolve(); await Promise.resolve();
+    h.clock.nowSeconds.mockReturnValue(1600); const closing = h.controller.refreshClock(); expect(h.controller.state).toMatchObject({ phase: 'closing', lapsed: null });
+    land(); expect(await confirming).toBe(bound); await closing;
+    expect(h.controller.state).toMatchObject({ phase: 'closed', bound, lapsed: null });
+  });
+  it('a clock that went backwards, a step that failed and a refusal in time are not said to be the code running out', async () => {
+    const back = fixture(); await back.controller.start(); back.clock.nowSeconds.mockReturnValue(900); await back.controller.refreshClock(); expect(back.controller.state).toMatchObject({ phase: 'closed', lapsed: null });
+    const early = fixture(); await early.controller.start(); await early.controller.receive('hello'); early.core.confirmDeviceSetupSource.mockResolvedValueOnce({ kind: 'refused', reason: 'state-not-ready' } as never);
+    await early.controller.confirm(); expect(early.controller.state).toMatchObject({ phase: 'held', lapsed: null }); await early.controller.close(); expect(early.controller.state.lapsed).toBeNull();
+    const broke = fixture(); await broke.controller.start(); await broke.controller.receive('hello'); let fail!: () => void;
+    broke.core.confirmDeviceSetupSource.mockImplementationOnce(() => new Promise((_yes, no) => { fail = () => no(new Error('disk')); }));
+    const confirming = broke.controller.confirm().catch(() => null); await Promise.resolve(); await Promise.resolve(); broke.clock.nowSeconds.mockReturnValue(1600); const closing = broke.controller.refreshClock(); fail(); await confirming; await closing;
+    expect(broke.controller.state).toMatchObject({ phase: 'closed', bound: null, lapsed: null });
+  });
+
   it('display high water advances and refuses a later rollback before original expiry', async () => {
     const h = fixture(); await h.controller.start(); h.clock.nowSeconds.mockReturnValue(1200); await h.controller.refreshClock();
     expect(h.controller.state.phase).toBe('qr'); h.clock.nowSeconds.mockReturnValue(1100); await h.controller.refreshClock();

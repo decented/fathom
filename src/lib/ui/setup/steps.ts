@@ -48,8 +48,9 @@ export function setupRoute(pathname: string): SetupRoute {
   }
 }
 
-/** The states before the style step: the profile's name is still a placeholder (the first characters of the person's key), not something to show a person. */
-const BEFORE_NAME: readonly (FirstRunStateName | null)[] = ['paired', 'signedIn', 'asked', 'usedBefore'];
+/** The states in which the profile's name is still a placeholder (the first characters of the person's key), not something to show a person. A join has a name
+ *  once the invitation is found: the managing guardian wrote it in the family record, and it is saved with `joinFound`. */
+const BEFORE_NAME: readonly (FirstRunStateName | null)[] = ['paired', 'signedIn', 'asked', 'usedBefore', 'joinFinding'];
 
 /** Whether the person has chosen the name yet. Unreadable progress (`null`) is taken to have, since the registry's name is all there is to show. */
 export const nameChosen = (state: FirstRunStateName | null): boolean => state === null || !BEFORE_NAME.includes(state);

@@ -111,6 +111,15 @@ export interface PickOptions {
 /** A picked file: its bytes are read only when asked for, so a size limit can refuse it first. `readRange` reads part of it, so a large file need not fit in memory. */
 export type PickedFile = FileSource & { readRange?(offset: number, length: number): Promise<Uint8Array>; close?(): void };
 
+/** A file the page was given, by the picker or dropped on it. */
+export const pickedFile = (f: FileLike): PickedFile => ({
+  name: f.name,
+  mime: f.type,
+  size: f.size,
+  read: async () => new Uint8Array(await f.arrayBuffer()),
+  ...(typeof f.slice === 'function' ? { readRange: async (offset: number, length: number) => new Uint8Array(await f.slice!(offset, offset + length).arrayBuffer()) } : {}),
+});
+
 /** A picked file to read as an export (05 §9): a part at a time where it can be, otherwise read whole on first use. */
 export function pickedSource(file: PickedFile): { size: number; read(offset: number, length: number): Promise<Uint8Array> } {
   if (file.readRange) return { size: file.size, read: (offset, length) => file.readRange!(offset, length) };
@@ -162,13 +171,7 @@ export function pickFiles(dom: FilesDom, opts: PickOptions): Promise<PickedFile[
       () => {
         const list = input.files ? Array.from(input.files) : [];
         resolve(
-          list.map((f) => ({
-            name: f.name,
-            mime: f.type,
-            size: f.size,
-            read: async () => new Uint8Array(await f.arrayBuffer()),
-            ...(typeof f.slice === 'function' ? { readRange: async (offset: number, length: number) => new Uint8Array(await f.slice!(offset, offset + length).arrayBuffer()) } : {}),
-          })),
+          list.map(pickedFile),
         );
       },
       { once: true },

@@ -1,6 +1,8 @@
 import { expect, it, vi } from 'vitest';
 import { finalizeEvent } from 'nostr-tools/pure';
 import { scenario } from '../../../../test/fixtures/scenario';
+import { toBase64 } from '../../core/bytes';
+import { NOTICE_BYTES } from '../../core/events/notice-shape';
 import { wireJson } from '../../core/events/wire';
 import { pcalPub, signPcalDeletion, signPcalEntry, signPcalEvent, signPcalMeta, type PcalEntry } from '../../core/calendar/pcal-wire';
 import type { SignedEvent } from '../../core/ports';
@@ -202,6 +204,16 @@ it('M6: refuses to grant, read or send for a key the page declared as the device
   expect(h.beginCalendarPublication).not.toHaveBeenCalled();
   h.service.receive({ type: 'calendar-read-start', scope, request: 'read-1', endpoint, filter: metaFilter }); await flush();
   expect(h.calendarRead).not.toHaveBeenCalled();
+  await h.service.close();
+});
+
+it('M6: a key that signed a notice of a removal is this device\'s own, and no grant makes it a calendar\'s', async () => {
+  const h = harness();
+  await h.publish(signed(4470, [], toBase64(new Uint8Array(NOTICE_BYTES))), endpoint, 'publish');
+  expect(h.send).toHaveBeenCalledOnce();
+  h.grant();
+  await h.publish(entry(), endpoint, 'publish-calendar', 'calendar-2');
+  expect(h.beginCalendarPublication).not.toHaveBeenCalled();
   await h.service.close();
 });
 

@@ -52,6 +52,14 @@ describe('fetching a blob a received entry names (spec 05 §6)', () => {
     await until(async () => (await f.held()).has(f.media.sha256Hex));
     expect(f.asked.map((each) => each.endpoint)).toEqual([MEDIA2, MEDIA]);
   });
+  it('leaves a server that stalled alone on the next pass when another gives the blob, also after the app comes back to the foreground', async () => {
+    let has = false;
+    const f = await world([MEDIA2, MEDIA], (endpoint, body) => endpoint === MEDIA2 ? { kind: 'error', code: 'timeout' } : has ? { kind: 'fetched', body } : { kind: 'refused', note: 'Not served (HTTP 404)' });
+    await until(() => f.asked.length >= 2); await turn(); await turn();
+    has = true;
+    f.env.emit('visible'); await until(() => f.asked.length >= 3); await turn(); await turn();
+    expect(f.asked.map((each) => each.endpoint)).toEqual([MEDIA2, MEDIA, MEDIA]);
+  });
   it('looks again when a profile opens with an entry whose blob is still missing, without waiting for a change', async () => {
     let available = false;
     const f = await world([MEDIA], (_endpoint, body) => available ? { kind: 'fetched', body } : { kind: 'refused', note: 'Not served (HTTP 404)' });

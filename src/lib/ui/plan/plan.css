@@ -83,3 +83,12 @@
   align-items: center;
   text-decoration: none;
 }
+/* Not yet confirmed (spec 03 §3): a small hollow mark, named by its label. */
+.unconfirmed-mark {
+  flex: none;
+  box-sizing: border-box;
+  width: 0.65rem;
+  height: 0.65rem;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+}

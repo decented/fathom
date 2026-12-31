@@ -197,6 +197,15 @@ describe('restore: round trip (spec 05 §9, 16 §2)', () => {
     expect(await f.store.meta('restore')).toBeNull();
   }, 30_000);
 
+  it('a notice of a removal is neither in the file nor taken from one, and nothing is said to be missing for it', async () => {
+    const o = await original(), removal = o.s.fx.signAs('mum', { kind: 4469, created_at: NOW, tags: [['p', o.s.fx.devices.samPhone.pubkey], ['cut', '0'], ['app', 'fathom']], content: '' });
+    expect(await o.fathom.keepRemovals([{ event: removal, from: o.s.fx.devices.mumPhone.pubkey }])).toBe(true);
+    const notice = (await o.store.events()).find((e) => e.kind === 4470)!, opened = (await openExport(await exportOf(o), o.signerOf('mum')))!;
+    expect(opened.events).not.toContain(notice.wire); expect(opened.manifest.events).toBe(opened.events.length); expect(Object.keys(opened.manifest.counts.kinds)).not.toContain('4470');
+    const f = await fresh(o.s.fx.people.mum.pubkey), r = await restore(args(o, f, await tamper(o, (c) => { c.events.push(notice.wire); })));
+    expect(r).toMatchObject({ ok: true, dropped: 0, imported: opened.events.length }); expect((await f.store.events()).some((e) => e.kind === 4470)).toBe(false);
+  }, 30_000);
+
   it('feeds every event line through ONE receive call (one rebuild; spec 05 §6)', async () => {
     const o = await original();
     const f = await fresh(o.s.fx.people.mum.pubkey);

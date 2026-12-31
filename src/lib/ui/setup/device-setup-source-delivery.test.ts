@@ -122,6 +122,12 @@ describe('what a refused source says', () => {
     expect(heldMessage(new DeviceSetupSourceTransferHeld({ reason: 'clock-rollback' }, { dispatched: false, settled: false, fulfilled: false }))).toBe('setup.device.heldClock');
     expect(heldMessage('invalid-local-state')).toBe('setup.device.source.localProblem');
   });
+  it('a root that this device lacks is told as a problem that starting the step again won\'t change', () => {
+    const refused = new DeviceSetupSourceTransferHeld(Object.freeze({ kind: 'refused', reason: 'no-root' }), { dispatched: false, settled: false, fulfilled: false });
+    expect(heldMessage(refused)).toBe('setup.device.source.localProblem');
+    expect(heldMessage(refused, true)).toBe('setup.device.source.localProblem');
+    expect(heldMessage('no-root')).toBe('setup.device.source.localProblem');
+  });
   it('a set-up whose device has finished or been removed says it has ended, rather than to start again', async () => {
     expect(heldMessage('ended')).toBe('setup.device.source.ended');
     expect(heldMessage(new DeviceSetupSourceTransferHeld(Object.freeze({ kind: 'ignored' }), { dispatched: false, settled: false, fulfilled: false }))).toBe('setup.device.source.ended');

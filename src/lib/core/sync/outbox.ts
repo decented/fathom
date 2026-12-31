@@ -47,11 +47,21 @@ export function transitionTargets(configuration: Pick<OutboxConfiguration, 'prev
   const ids = new Set(configuration.transitions?.filter((value) => value.record === record).flatMap((value) => value.relays) ?? []);
   return (configuration.previous ?? []).filter((target) => ids.has(target.id));
 }
+
+/** The previous relays a copy of the record version `record` is also published to (spec 05 §1): those that version or a later one left. A phone that lacks the version still reads there, and takes a later one only after it. */
+export function recordTransitionTargets(configuration: Pick<OutboxConfiguration, 'previous' | 'transitions'>, records: readonly { eventId: string }[], record: string): EndpointTarget[] {
+  const at = records.findIndex((value) => value.eventId === record), from = new Set(at < 0 ? [record] : records.slice(at).map((value) => value.eventId));
+  const ids = new Set(configuration.transitions?.filter((value) => from.has(value.record)).flatMap((value) => value.relays) ?? []);
+  return (configuration.previous ?? []).filter((target) => ids.has(target.id));
+}
 export type SourceEligibility =
   | { kind: 'fact'; proof: 'folded' | 'valid-pending' }
+  /** This device's own notice of a removal (02 §4). It names no media, and waits for nothing. */
+  | { kind: 'notice' }
   | { kind: 'blocked'; reason: string };
 export type MediaAvailability =
-  | { kind: 'device-only'; reason: 'no-media-servers' | 'child-media-declined'; localBytes: true }
+  /** The family has nowhere to upload it: an entry that names it never waits, whether or not this device holds the bytes (spec 05 §5). */
+  | { kind: 'device-only'; reason: 'no-media-servers' | 'child-media-declined'; localBytes: boolean }
   | { kind: 'uploadable'; localBytes: boolean; accepted: readonly string[] }
   | { kind: 'blocked'; reason: string };
 export interface PlanRow {
@@ -90,6 +100,13 @@ export interface OutboxPlan {
   dispatch: DispatchCandidate[]; cursors: FairCursors; nextAt: number | null;
   waitingFor: ('capacity' | 'change' | 'configuration' | 'foreground')[];
   rows: QueueStatus[];
+  /** Every relay some event is due on now, whatever the capacity: `dispatch` names at most four. In flight (reserved) attempts are not in it. */
+  eventsDue: string[];
+}
+/** The status in the fixed note of an upload a media server refused, or null (spec 05: no server text enters a note). */
+export function uploadRefusalStatus(note: unknown): number | null {
+  const code = typeof note === 'string' ? /^Upload refused \(HTTP ([1-5]\d{2})\)$/.exec(note)?.[1] : undefined;
+  return code === undefined ? null : Number(code);
 }
 export type AttemptErrorCode = 'timeout' | 'connection' | 'protocol' | 'upload-slot-busy' | 'upload-response-invalid';
 /** The upload-only codes are local diagnostics. Other lanes accept the original codes. */
@@ -114,8 +131,10 @@ export interface OutboxSessionPort {
     { kind: 'ready'; attempt: PreparedAttempt } | { kind: 'stale' | 'closed' } | { kind: 'blocked'; reason: string }>;
   complete(token: AttemptToken, result: AttemptOutcome): Promise<{ kind: 'applied' | 'ignored' | 'closed' | 'storage-error' }>;
   /** `connected`: a fresh socket to `endpoint` supersedes the attempts there, except `keep`, the attempt that rides that socket (it named it): its answer
-   * is about the new socket and is still recorded (spec 05 §5: a close mark on it must not be lost to its own socket's notice). */
-  reset(input: { kind: 'foreground'; generation: number } | { kind: 'connected'; endpoint: string; connectionId: string; keep?: AttemptToken }): Promise<void>;
+   * is about the new socket and is still recorded (spec 05 §5: a close mark on it must not be lost to its own socket's notice).
+   * `foreground`: `generation` counts up over the session's whole life, whichever driver asks; one already seen does nothing.
+   * `manual` (Sync now): sends in flight go on. A wait a relay asked for (NIP-01 `rate-limited:`) stands over `manual` and `connected`; only `foreground` ends it. */
+  reset(input: { kind: 'foreground'; generation: number } | { kind: 'manual' } | { kind: 'connected'; endpoint: string; connectionId: string; keep?: AttemptToken }): Promise<void>;
   release(token: AttemptToken): void;
   invalidate(): void;
   subscribe(fn: () => void): () => void;
@@ -152,26 +171,28 @@ export function reduceEndpoint(value: EndpointReceipt | undefined, action: Retry
   if (result.kind === 'accepted') return { state: 'ok', attempts: 0, nextAt: null };
   const attempts = Math.min(Number.MAX_SAFE_INTEGER, current.attempts + 1);
   const delay = Math.min(600, 5 * 2 ** Math.min(7, attempts - 1));
+  // A refusal is remembered over later network errors, except a wait the relay asked for (`rate-limited:`): that one is over, and the note is what a reset reads to keep it (spec 05 §5).
+  const kept = current.state === 'refused' && current.note?.startsWith('rate-limited:') !== true;
   return { state: result.kind === 'refused' ? 'refused' : current.state, attempts, nextAt: action.nowSec + delay,
-    note: result.kind === 'refused' ? note(result.note) : current.state === 'refused' ? current.note ?? 'refused' : result.code };
+    note: result.kind === 'refused' ? note(result.note) : kept ? current.note ?? 'refused' : result.code };
 }
 
 function mediaReady(media: MediaAvailability | undefined, targets: readonly EndpointTarget[]): boolean {
   if (!media || media.kind === 'blocked') return false;
-  if (media.kind === 'device-only') return media.localBytes === true && (media.reason !== 'no-media-servers' || targets.length === 0);
+  if (media.kind === 'device-only') return media.reason !== 'no-media-servers' || targets.length === 0;
   const accepted = new Set(media.accepted);
   return targets.length > 0 && targets.filter((target) => accepted.has(target.id)).length >= Math.min(2, targets.length);
 }
 function sourceAllowed(source: SourceEligibility): boolean {
-  // Only facts. A gift wrap is never sent by this generic lane: the publish lane's wrap half proves and sends it through the role-aware capability (spec 05 §5).
-  return source.kind === 'fact' && ['folded', 'valid-pending'].includes(source.proof);
+  // Only facts and notices of removals. A gift wrap is never sent by this generic lane: the publish lane's wrap half proves and sends it through the role-aware capability (spec 05 §5).
+  return source.kind === 'notice' || source.kind === 'fact' && ['folded', 'valid-pending'].includes(source.proof);
 }
 
 /** Metadata-only selection. Per-lane cyclic cursors avoid a permanently failing oldest item pinning dispatch. */
 export function planOutbox(input: OutboxPlanInput): OutboxPlan {
   if (!Number.isFinite(input.nowSec)) throw new RangeError('Invalid outbox time');
   const { configuration, rows } = input.snapshot;
-  const result: OutboxPlan = { dispatch: [], cursors: { ...input.cursors }, nextAt: null, waitingFor: [], rows: [] };
+  const result: OutboxPlan = { dispatch: [], cursors: { ...input.cursors }, nextAt: null, waitingFor: [], rows: [], eventsDue: [] };
   const waiting = new Set<OutboxPlan['waitingFor'][number]>();
   const targets = { event: [...new Map(configuration.relays.map((target) => [target.id, target])).values()], blob: [...new Map(configuration.media.map((target) => [target.id, target])).values()] };
   const blockedLane = { event: configuration.invalid.some((issue) => issue.role === 'relay'), blob: configuration.invalid.some((issue) => issue.role === 'media') };
@@ -186,9 +207,9 @@ export function planOutbox(input: OutboxPlanInput): OutboxPlan {
     const endpoints = [...targets[row.type], ...extra];
     const status: QueueStatus = { key, ...outboxQuorum(row.relays, targets[row.type].map((target) => target.id)) };
     const tooLarge = row.type === 'event' ? new Set(planned.tooLarge ?? []) : new Set<string>();
-    if (tooLarge.size) {
-      // spec 05 §5: a too-large refusal counts as a refusal; the row reaches quorum only through the relays that can take it.
-      const current = targets.event.map((target) => target.id), refusing = current.filter((id) => tooLarge.has(id));
+    const current = targets.event.map((target) => target.id), refusing = current.filter((id) => tooLarge.has(id));
+    if (refusing.length) {
+      // spec 05 §5: a too-large refusal counts as a refusal; the row reaches quorum only through the relays that can take it. One by a relay the family left says nothing here.
       status.tooLarge = refusing;
       status.allRefused = current.length > 0 && current.every((id) => tooLarge.has(id) || receipt(row.relays[id]).state === 'refused');
       status.oversized = !status.sent && current.length - refusing.length < Math.min(2, current.length);
@@ -198,11 +219,12 @@ export function planOutbox(input: OutboxPlanInput): OutboxPlan {
     else if (configuration.mode !== 2 && !(configuration.farewell && extra.length > 0)) status.blocked = configuration.mode === 1 ? 'device-only-mode' : 'unsupported-mode';
     else if (blockedLane[row.type] || row.type === 'event' && row.needs?.length && blockedLane.blob) status.blocked = 'invalid-configuration';
     else if (!sourceAllowed(planned.source)) status.blocked = planned.source.kind === 'blocked' ? planned.source.reason : 'not-publishable';
-    else if (row.type === 'event') {
+    else if (row.type === 'event' && !status.complete) {
       const hashes = new Set([...(row.needs ?? []), ...planned.dependencies.keys()]);
       if (hashes.size > 0 && blockedLane.blob) status.blocked = 'invalid-configuration';
       else if ([...hashes].some((hash) => !mediaReady(planned.dependencies.get(hash), targets.blob))) status.blocked = 'media-not-ready';
-    } else if (!planned.media || planned.media.kind !== 'uploadable') status.blocked = planned.media?.kind === 'blocked' ? planned.media.reason : 'device-only-media';
+    } else if (row.type === 'event') { /* Every relay has it: no photo it names holds anything up. */ }
+    else if (!planned.media || planned.media.kind !== 'uploadable') status.blocked = planned.media?.kind === 'blocked' ? planned.media.reason : planned.media && !planned.media.localBytes ? 'missing-bytes' : 'device-only-media';
     else if (!planned.media.localBytes && !status.complete) status.blocked = 'missing-bytes';
     if (!status.blocked && endpoints.length === 0) status.blocked = 'awaiting-configuration';
     if (status.blocked === 'invalid-configuration') { status.sent = false; status.complete = false; status.allRefused = false; }
@@ -221,6 +243,7 @@ export function planOutbox(input: OutboxPlanInput): OutboxPlan {
       else due[row.type].push(candidate);
     }
   }
+  result.eventsDue = [...new Set(due.event.map((candidate) => candidate.endpoint))].sort();
   const limits = input.limits ?? { eventSlots: 4, blobSlots: 1, maxDispatch: 5 };
   if (![limits.eventSlots, limits.blobSlots, limits.maxDispatch].every((n) => Number.isSafeInteger(n) && n >= 0)) throw new RangeError('Invalid outbox limits');
   const capacity = {

@@ -12,13 +12,18 @@
   import { calendarBackTarget } from '../navigation';
   import CalendarEditor from '../CalendarEditor.svelte';
   import type { CalendarForm } from '../form';
-  import { findLink, MAX_POST, readPost, type CaptureFields } from './post';
+  import { findLink, MAX_POST, readPost, type PostFields } from './post';
   import { MAX_ICS, readIcs } from './import-ics';
-  import { matchingEvents, privateOriginal, type CaptureReview } from './review';
+  import { matchingEvents, privateOriginal, updateFields, type CaptureReview } from './review';
+  import { fieldsAndOffer } from './repeat-offer';
   import { copyRecorder, type CopyOrigin } from './copy-origin';
+  import { ShareIntake } from './share-intake.svelte';
+  import ShareWait from './ShareWait.svelte';
 
   import PosterReader from './PosterReader.svelte';
   import { modelSettings } from '../../settings/model-access';
+  import { clearCameraPhotos, readCameraPhoto } from '../../../platform/camera-photos';
+  const MAX_PHOTO = 16 * 1024 * 1024;
   const live = liveSnapshot();
   const viewer = $derived(shell.snap.profile?.person ?? '');
   const allowed = $derived(!!live.value && !shell.editsHeld && canCreateCalendarEvents(live.value, viewer));
@@ -29,16 +34,17 @@
   let error = $state<MessageId | null>(null),
     busy = $state(false),
     keep = $state(false);
-  let choices = $state.raw<CaptureFields[]>([]),
+  let choices = $state.raw<PostFields[]>([]),
     review = $state.raw<CaptureReview | null>(null);
   let matches = $state.raw<CalendarEventRow[]>([]),
     target = $state.raw<CalendarEventRow | null>(null);
-  let updated: CaptureFields = {},
-    offered = '',
+  let editor = $state<CalendarEditor>();
+  let offered = '',
     accepted = '',
     generation = 0;
   let choiceHeading = $state<HTMLElement>();
   let consumed = '';
+  const intake = new ShareIntake();
   let pageOriginal = $state<string | null>(null);
   // A community event being copied into the family calendar (spec 09 §13): it arrives by `page.state` (no event text in the address), is read from what this device holds, and
   // becomes the review's starting details. `origin.existing` is the family event a changed community event is reviewed against. Nothing is saved until the review is saved.
@@ -90,9 +96,12 @@
     if (import.meta.env.VITE_FATHOM_TARGET !== 'android' || !allowed || !owner || !token || consumed === token) return;
     consumed = token;
     const task = ++generation;
-    void (async () => {
+    const fetch = async () => {
       const { calendarShare, shareSession } = await import('../../../platform/android/calendar-capture');
-      const payload = await calendarShare.take({ session:shareSession(owner), id: token });
+      return calendarShare.take({ session:shareSession(owner), id: token });
+    };
+    error = null;
+    void intake.accept(fetch, async (payload) => {
       if (generation !== task || !allowed) return;
       review = null;
       origin = null;
@@ -110,10 +119,14 @@
           new File([data], 'shared', { type: payload.mime === 'application/ics' ? 'text/calendar' : payload.mime }),
         );
       }
-    })().catch(() => {
+    }, () => {
       if (generation === task) error = 'capture.invalid';
     });
   });
+  function stopShare() {
+    generation++;
+    intake.stop();
+  }
   const modelSource = $derived(photo ?? (text.trim() && !/^\s*BEGIN:VCALENDAR/im.test(text) ? text : null));
   let controller: AbortController | null = null;
   const link = $derived(pageOriginal === null ? findLink(text) : undefined);
@@ -133,7 +146,7 @@
   function failure(e: unknown) {
     error = e instanceof Error && e.message === 'Unsupported repeat' ? 'capture.repeatUnsupported' : 'capture.invalid';
   }
-  function begin(fields: CaptureFields, from: CopyOrigin | null = null) {
+  function begin({ repeatOffer, repeatUnread, ...fields }: PostFields, from: CopyOrigin | null = null) {
     if (!allowed) return;
     origin = from;
     matches = [];
@@ -152,6 +165,9 @@
     });
     review = {
       fields,
+      ...(repeatOffer ? { repeatOffer } : {}),
+      ...(repeatUnread ? { repeatUnread } : {}),
+      ...(text ? { post: text } : {}),
       check(form) {
         const session = shell.snap.session;
         if (!session || !allowed) return false;
@@ -160,16 +176,6 @@
           offered = JSON.stringify([form, found.map((row) => [row.key, row.source.lastFactId])]);
           if (!found.length || offered === accepted) return true;
           matches = found;
-          updated = {
-            summary: form.summary,
-            startDate: form.startDate,
-            startTime: form.startTime,
-            zone: form.zone,
-            allDay: form.allDay,
-            ...(form.location ? { location: form.location } : {}),
-            ...(form.description ? { description: form.description } : {}),
-            ...(form.hasEnd ? { hasEnd: true, endDate: form.endDate, endTime: form.endTime, endZone: form.endZone } : {}),
-          };
           void tick().then(() => choiceHeading?.focus());
         } catch {
           error = 'calendar.unavailable';
@@ -181,6 +187,11 @@
       ...(from?.source.key ? { source: from.source.key } : {}),
       ...(recorder ? { saved: recorder } : {}),
     };
+  }
+  function modelRead(read: PostFields[]) {
+    const unread = !photo && text.length <= MAX_POST && !!readPost(text, todayLocal()).repeatUnread;
+    choices = read.map((fields) => fieldsAndOffer(fields, unread));
+    if (choices.length === 1) begin(choices[0]!);
   }
   function reviewInput() {
     if (!allowed || busy) return;
@@ -199,7 +210,7 @@
     choices = [];
     keep = false;
     pageOriginal = null;
-    if (['image/jpeg', 'image/png', 'image/webp'].includes(file.type) && file.size <= 16 * 1024 * 1024) {
+    if (['image/jpeg', 'image/png', 'image/webp'].includes(file.type) && file.size <= MAX_PHOTO) {
       photo = file;
       text = '';
       return;
@@ -230,8 +241,27 @@
       busy = false;
     }
   }
+  // The photo is shown, read by a model and perhaps kept with the event, long after it is taken, so it is copied here and the camera's original is deleted.
+  async function takePhoto(file?: File) {
+    if (!file) return;
+    if (!allowed || busy) { await clearCameraPhotos(); return; }
+    // The person's own photo comes before anything shared that is still on its way.
+    intake.stop();
+    const current = ++generation;
+    let held: File | null = null;
+    error = null;
+    busy = true;
+    try { held = await readCameraPhoto(file, MAX_PHOTO); }
+    catch (e) { if (current === generation) failure(e); }
+    finally { busy = false; }
+    if (held && current === generation) await loadFile(held);
+  }
+  /** Listens on the input itself: a photo may come back after the profile has locked and this page has left the document, where Svelte's own `onchange` no longer hears it. */
+  function fromCamera(input: HTMLInputElement) {
+    input.addEventListener('change', () => void takePhoto(input.files?.[0]));
+  }
   function takeTransfer(transfer: DataTransfer | null) {
-    if (!transfer || !allowed || busy || review) return;
+    if (!transfer || !allowed || busy || intake.pending || review) return;
     if (transfer.files.length) {
       if (transfer.files.length === 1) void loadFile(transfer.files[0]);
       else error = 'capture.oneFile';
@@ -279,8 +309,10 @@
     }
   }
   function update(row: CalendarEventRow) {
+    const now = editor?.current();
+    if (!now || !review) return;
     target = row;
-    begin(updated, origin);
+    begin(updateFields(now.form, review, now.answer, !!row.source.event.rrule), origin);
   }
   onMount(() => {
     const paste = (e: ClipboardEvent) => {
@@ -299,6 +331,7 @@
   <p role="status">{t(live.value ? (page.state?.communityCopy && !shell.editsHeld && live.value.ledger.record.guardians.some((g) => g.pubkey === viewer) ? 'calendar.audience.managerCreates' : 'calendar.noPermission') : 'common.loading')}</p>
 {:else}
   {#if error}<p role="alert">{t(error)}</p>{/if}
+  <ShareWait {intake} failed={error !== null} onstop={stopShare}>
   {#if !review && page.state?.communityCopy && !error}
     <a href={calendarBackTarget(page.url.searchParams) ?? '/calendar'}>{t('calendar.back')}</a>
     <p role="status">{t('common.loading')}</p>
@@ -311,13 +344,13 @@
       <div class="read-page"><bdi>{link}</bdi><button type="button" disabled={busy} onclick={readLink}>{t('capture.readPage')}</button></div>
     {/if}
     <label>{t('capture.file')}<input type="file" accept=".ics,.txt,text/calendar,text/plain,image/jpeg,image/png,image/webp" disabled={busy} onchange={(e)=>void loadFile(e.currentTarget.files?.[0])}/></label>
-    <label>{t('capture.camera')}<input type="file" accept="image/*" capture="environment" disabled={busy} onchange={(e)=>void loadFile(e.currentTarget.files?.[0])}/></label>
+    <label>{t('capture.camera')}<input type="file" accept="image/*" capture="environment" disabled={busy} use:fromCamera/></label>
     {#if photo}
       <img src={image} alt={t('capture.poster')}/>
       {#if !modelState.selection}<p>{t('capture.photoHelp')} <a href="/settings/models">{t('models.title')}</a></p>{/if}
     {/if}
     {#if modelSource && modelState.selection && shell.snap.session}
-      {#key shell.snap.session}<PosterReader source={modelSource} session={shell.snap.session} selection={modelState.selection} onread={(fields)=>{choices=fields;if(fields.length===1)begin(fields[0]!);}}/>{/key}
+      {#key shell.snap.session}<PosterReader source={modelSource} session={shell.snap.session} selection={modelState.selection} onread={modelRead}/>{/key}
     {/if}
     {#if choices.length>1}
       <p>{t('capture.choose')}</p>
@@ -336,9 +369,10 @@
         <button type="button" onclick={()=>{accepted=offered;matches=[];}}>{t('capture.keepBoth')}</button>
       </section>
     {/if}
-    {#key review}<CalendarEditor capture={review} owner={target?.owner ?? origin?.existing?.owner} eventId={target?.id ?? origin?.existing?.id}
+    {#key review}<CalendarEditor bind:this={editor} capture={review} owner={target?.owner ?? origin?.existing?.owner} eventId={target?.id ?? origin?.existing?.id}
       scope={target?.source.event.rrule ? 'occurrence' : 'series'} recurrenceId={target?.recurrenceId}/>{/key}
   {/if}
+  </ShareWait>
 {/if}
 <style>
   .read-page { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; overflow-wrap:anywhere; }

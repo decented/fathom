@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PartFailed from '$lib/ui/shell/PartFailed.svelte';
   import { shell } from '$lib/ui/shell/shell.svelte';
   import { t } from '$lib/ui/t';
   import { canScanSetupCode } from '$lib/ui/setup/device-info';
@@ -9,4 +10,4 @@
   $effect(() => { if (canScan && shell.ready && !begun) { begun = true; void shell.startDeviceSetupCamera(); } });
 </script>
 <svelte:head><title>{t('setup.device.target.title')}</title></svelte:head>
-{#if import.meta.env.VITE_FATHOM_TARGET === 'desktop' && !canScan}{#await import('$lib/ui/desktop/DesktopNote.svelte') then { default: DesktopNote }}<DesktopNote which="noCamera" />{/await}<a class="button" href="/setup">{t('common.back')}</a>{:else}<p role="status">{t('common.loading')}</p>{/if}
+{#if import.meta.env.VITE_FATHOM_TARGET === 'desktop' && !canScan}{#await import('$lib/ui/desktop/DesktopNote.svelte') then { default: DesktopNote }}<DesktopNote which="noCamera" />{:catch}<PartFailed />{/await}<a class="button" href="/setup">{t('common.back')}</a>{:else}<p role="status">{t('common.loading')}</p>{/if}

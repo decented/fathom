@@ -5,7 +5,9 @@ import { captureNegentropySummary,decodeNegentropyHex } from './sync-worker-nege
 import type { FiniteFactBatchReply, FiniteFactReceiveSummary, FiniteFactReceiveTransportOperation } from '../../app/finite-receive';
 import { verifySignedEvent } from '../../core/events/event';
 import { KIND_FACT, readFactTags } from '../../core/events/fact-event';
+import { noticeShape } from '../../core/events/notice-shape';
 import { parseWire, wireJson } from '../../core/events/wire';
+import { LIVE_SUBSCRIPTIONS_MAX } from '../../core/sync/finite-receive-types';
 import type { DeviceAuthResult, DeviceAuthRequest } from '../../core/sync/relay-protocol';
 import type { AttemptOutcome } from '../../core/sync/outbox';
 import { RelayPhysicalWork } from '../../core/sync/relay-physical';
@@ -127,7 +129,7 @@ export function createSyncWorkerService(ports: SyncWorkerServicePorts): { receiv
   /** Blossom deletes in flight (spec 05 §7), by request. */
   const deletes = new Map<string, AbortController>();
   /** Device sockets that became ready with no publication on them yet: endpoint → connection id. */
-  const unnotified = new Map<string, string>();
+  const unnotified = new Map<string, string>(), told = new Map<string, string>();
   const safe = (fn: () => void): void => {
     try { void lifetime.observe(fn, true); } catch { /* Exact uncertainty is retained; other cleanup continues. */ }
   };
@@ -199,6 +201,14 @@ export function createSyncWorkerService(ports: SyncWorkerServicePorts): { receiv
     if (operation.failureSent || operations.get(operation.request) !== operation) return;
     operations.delete(operation.request);
     if (scope) post({ type: 'publication-settled', scope, request: operation.request });
+    if (operation.role === 'device') tellOpened(operation.endpoint);
+  }
+  /** Tells the page of a device socket no ordinary publication reported, once. Not while a gift wrap has it: the outbox would take that publication for old work. */
+  function tellOpened(endpoint: string): void {
+    const connectionId = unnotified.get(endpoint);
+    if (!scope || connectionId === undefined || told.get(endpoint) === connectionId || !relays.has(endpoint)
+      || [...operations.values()].some((value) => value.kind === 'event' && value.role === 'device' && value.endpoint === endpoint)) return;
+    told.set(endpoint, connectionId); post({ type: 'opened', scope, endpoint, connectionId });
   }
   function beginPublication(operation: EventOperation, eventId: string, eventWire: string): void {
     try { lifetime.call(() => {
@@ -422,10 +432,12 @@ export function createSyncWorkerService(ports: SyncWorkerServicePorts): { receiv
           if (closed) return;
           const off = subscribe.call(current, (event) => {
             // Only the device socket notifies; its news belongs to a device publication, never an identity or calendar one.
-            const operation = [...operations.values()].find((value) => value.kind === 'event' && value.role === 'device' && !value.resultSent && value.endpoint === event.endpoint);
+            // An owned one (a gift wrap) has no driver to tell.
+            const operation = [...operations.values()].find((value) => value.kind === 'event' && value.role === 'device' && !value.owned && !value.resultSent && value.endpoint === event.endpoint);
             if (scope && operation) { unnotified.delete(event.endpoint); post({ type: 'connected', scope, request: operation.request, endpoint: operation.endpoint, connectionId: event.connectionId }); }
-            // A socket opened by a query, NEG or live subscription: the first publication on it tells the driver (receipt reset).
-            else unnotified.set(event.endpoint, event.connectionId);
+            // A socket opened by a query, NEG or live subscription: the page's drivers hear at once (receipt reset, spec 05 §5), and the first publication on it says so
+            // again, to a driver that attached since. Each ignores a connection it knows.
+            else { unnotified.set(event.endpoint, event.connectionId); tellOpened(event.endpoint); }
           });
           if (typeof off !== 'function') throw Error('Missing actual connection cleanup');
           if (closed) { safe(off); return; }
@@ -445,7 +457,7 @@ export function createSyncWorkerService(ports: SyncWorkerServicePorts): { receiv
         for (const endpoint of message.relays) relays.add(endpoint); for (const endpoint of message.media) media.add(endpoint);
         for (const operation of [...operations.values()]) if (!(operation.kind === 'blob' || operation.kind === 'fetch' ? media : relays).has(operation.endpoint)) cancelOperation(operation);
         // Sockets to relays no longer configured close once their work is cancelled.
-        for (const endpoint of [...unnotified.keys()]) if (!relays.has(endpoint)) unnotified.delete(endpoint);
+        for (const endpoint of [...unnotified.keys()]) if (!relays.has(endpoint)) { unnotified.delete(endpoint); told.delete(endpoint); }
         const retain = lookup(() => binding?.retain);
         if (retain && binding) { const current = binding; safe(() => retain.call(current, new Set(relays))); }
         return;
@@ -568,7 +580,7 @@ export function createSyncWorkerService(ports: SyncWorkerServicePorts): { receiv
         const failure: FiniteFactReceiveSummary = { stop: { kind: 'unavailable', reason: 'busy' }, receivedEvents: 0, receivedBytes: 0, deliveredEvents: 0, relayComplete: 'unverified' };
         const current = binding, live = message.type === 'live-start', identity = message.type === 'identity-query-start';
         // Live subscriptions share sockets with everything and never take the one finite query/NEG slot.
-        const invalid = !relays.has(message.endpoint) || (live ? [...operations.values()].filter((operation) => operation.kind === 'query' && operation.live).length >= 8
+        const invalid = !relays.has(message.endpoint) || (live ? [...operations.values()].filter((operation) => operation.kind === 'query' && operation.live).length >= LIVE_SUBSCRIPTIONS_MAX
           : [...operations.values()].some((operation) => operation.kind === 'query' && !operation.live || operation.kind === 'neg'));
         // An identity read has its own unauthenticated binding entry: it is never given an AUTH callback (spec 05 §6).
         const query = invalid ? undefined : lookup(() => identity ? current.identityQuery : live ? current.live : current.query);
@@ -668,22 +680,24 @@ export function createSyncWorkerService(ports: SyncWorkerServicePorts): { receiv
       const deletion = event?.kind === 5 && event.content === '' && event.tags.length >= 2 && event.tags.length <= 101
         && event.tags.slice(0, -1).every((tag) => tag.length === 2 && tag[0] === 'e' && /^[0-9a-f]{64}$/.test(tag[1]!))
         && event.tags.at(-1)!.length === 2 && event.tags.at(-1)![0] === 'k' && event.tags.at(-1)![1] === String(KIND_FACT);
+      // Spec 02 §4: this device's notice of a removal, in its one shape, goes there too.
+      const notice = !!event && noticeShape(event);
       // Spec 09 B.4: a private calendar event goes on the calendar connection only, signed by a granted key, to one of that grant's relays.
       const kindOk = message.type === 'publish-calendar' ? !!event && calendarShape(event) && granted(event.pubkey, message.endpoint)
         : message.type === 'publish-identity' ? wrap : message.type === 'publish-owned' ? wrap || event?.kind === KIND_FACT && !!readFactTags(event)
-        : event?.kind === KIND_FACT && !!readFactTags(event) || deletion;
+        : event?.kind === KIND_FACT && !!readFactTags(event) || deletion || notice;
       if (!event || event.id !== message.eventId || !kindOk || wireJson(event) !== message.wire) {
         refusePublication(); return;
       }
-      // M6: a fact or a device deletion is signed by this device's key, which is never a calendar key.
-      if (message.type !== 'publish-calendar' && (event.kind === KIND_FACT || deletion)) protect([event.pubkey]);
+      // M6: a fact, a device deletion or a notice is signed by this device's key, which is never a calendar key.
+      if (message.type !== 'publish-calendar' && (event.kind === KIND_FACT || deletion || notice)) protect([event.pubkey]);
       const operation: EventOperation = { kind: 'event', request: message.request, endpoint: message.endpoint, eventId: event.id, cancellation: new AbortController(), auth: new Map(),
         owned: message.type === 'publish-owned' || message.type === 'publish-identity' || message.type === 'publish-calendar',
         role: message.type === 'publish-identity' ? 'identity' : message.type === 'publish-calendar' ? 'calendar' : 'device',
         ...(message.type === 'publish-calendar' ? { pub: event.pubkey } : {}), resultSent: false, failureSent: false, constructing: false, handle: null };
       operations.set(operation.request, operation);
       const opened = unnotified.get(operation.endpoint);
-      if (opened !== undefined && scope && operation.role === 'device') { unnotified.delete(operation.endpoint); post({ type: 'connected', scope, request: operation.request, endpoint: operation.endpoint, connectionId: opened }); }
+      if (opened !== undefined && scope && operation.role === 'device' && !operation.owned) { unnotified.delete(operation.endpoint); post({ type: 'connected', scope, request: operation.request, endpoint: operation.endpoint, connectionId: opened }); }
       if (operation.owned) { beginPublication(operation, event.id, message.wire); return; }
       try {
         void lifetime.observe(() => {

@@ -44,10 +44,15 @@ describe('owned source family metadata for complete epoch staging', () => {
 
   it.each([
     { roots: [] }, { roots: { broken: {} } }, { roots: { [fp]: null } },
-    { roots: { [fp]: { current: 'true', n: 2 } } }, { roots: { [fp]: { current: true } } },
-    { roots: { [fp]: { current: true, n: 0 } } }, { roots: { [fp]: { n: 1.5 } } }, { roots: { [fp]: { n: Number.MAX_SAFE_INTEGER + 1 } } },
+    { roots: { [fp]: { current: 'true', n: 2 } } },
   ])('refuses malformed declared root metadata (%j)', patch => {
     expect(() => capture({ ...config(), ...patch })).toThrow(expect.objectContaining(invalid));
+  });
+
+  // Spec 04 §6 "Which root notes count": such a note is none, and holds nothing else up.
+  it.each([{ current: true }, { current: true, n: 0 }, { n: 1.5 }, { current: true, n: Number.MAX_SAFE_INTEGER + 1 }])('passes over the note of a root whose number none can have (%j)', note => {
+    const owned = capture({ ...config(), roots: { [nextFp]: note } });
+    expect([owned.currentRoot, owned.epochs.includes(id(1))]).toEqual([fp, true]);
   });
 
   it.each([null, [], { name: 'private' }, { epochs: 'not-array' }, { epochs: [null] }, { epochs: [{ id: 'e01-12345678', root_fp: fp }] }, { epochs: [{ id: id(2), root_fp: nextFp }] }])('refuses a declared family history ordinary tolerant loading would skip (%j)', bad => {
@@ -62,10 +67,9 @@ describe('owned source family metadata for complete epoch staging', () => {
     expect(owned.currentRoot).toBe(fp); expect(new Set(owned.epochs)).toEqual(new Set([id(1), id(1, nextRoot)]));
   });
 
-  it('counts all 256 decoded epoch occurrences before deduplicating and rejects the 257th duplicate', () => {
-    const raw = config(); raw.tiers[tier]!.epochs = Array.from({ length: 256 }, () => ep(2));
+  it('takes a config with more than 256 epochs, also the same one again and again: a sender leaves out what is too many', () => {
+    const raw = config(); raw.tiers[tier]!.epochs = Array.from({ length: 300 }, () => ep(2));
     expect(capture(raw).epochs).toEqual([id(1), id(2)]);
-    raw.tiers[tier]!.epochs.push(ep(2)); expect(() => capture(raw)).toThrow(expect.objectContaining(oversized));
   });
 
   it('bounds root/tier dictionary entries before canonical projection, including irrelevant keys', () => {
@@ -79,10 +83,9 @@ describe('owned source family metadata for complete epoch staging', () => {
     tiers['bad-257th'] = {}; expect(() => capture({ vault: entry.vaultId, tiers })).toThrow(expect.objectContaining(oversized));
   });
 
-  it('bounds the complete promised frontier rather than evicting a first epoch to fit 256', () => {
-    const raw = config(); raw.tiers[tier]!.epochs = Array.from({ length: 255 }, (_, n) => ep(n + 2));
-    expect(capture(raw).epochs).toHaveLength(256);
-    raw.tiers[tier]!.epochs.push(ep(257)); expect(() => capture(raw)).toThrow(expect.objectContaining(oversized));
+  it('names every epoch the config has, past 256 too, and never drops a first one', () => {
+    const raw = config(); raw.tiers[tier]!.epochs = Array.from({ length: 299 }, (_, n) => ep(n + 2));
+    expect(capture(raw).epochs).toHaveLength(300); expect(capture(raw).epochs[0]).toBe(id(1));
   });
 
   it.each(['ascii', 'unicode', 'escaped', 'unpaired'] as const)('counts exact encoded JSON bytes at the 65536 boundary (%s)', style => {

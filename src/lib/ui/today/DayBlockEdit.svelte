@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { PlanBlock } from '../../views/day-plan';
   import { holdEditingWhile } from '../plan/actions.svelte';
-  import { BLOCK_TITLE_MAX } from '../plan/day-plan-requests';
+  import { BLOCK_TITLE_MAX, type BlockValues } from '../plan/day-plan-requests';
   import LengthAndStart from '../plan/LengthAndStart.svelte';
   import { t } from '../t';
 
@@ -9,7 +9,7 @@
   let { block, error, onsave, onsplit, onremove, oncancel }: {
     block: PlanBlock;
     error: string | null;
-    onsave: (v: { start: string | null; minutes: number; title?: string }) => Promise<void>;
+    onsave: (v: { start: string | null; minutes: number; title?: string }, base: BlockValues) => Promise<void>;
     onsplit: () => Promise<void>;
     onremove: () => Promise<void>;
     oncancel: () => void;
@@ -53,7 +53,7 @@
   {onkeydown}
   onsubmit={(e) => {
     e.preventDefault();
-    void during(() => onsave({ start: start === '' ? null : start, minutes, ...(block.kind === 'other' ? { title } : {}) }));
+    void during(() => onsave({ start: start === '' ? null : start, minutes, ...(block.kind === 'other' ? { title } : {}) }, opened));
   }}
 >
   {#if block.kind === 'other'}

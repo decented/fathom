@@ -5,11 +5,9 @@ import {
   epochId,
   type FamilyRecord,
   type Fathom,
-  HEX32,
   HEX64,
   type IdentitySigner,
   itemKey,
-  KIND_FACT,
   type KeyStore,
   type Locks,
   MetaSealError,
@@ -27,27 +25,31 @@ import {
   type Store,
   tierKey,
   toHex,
-  unconfirmedCount,
   type VerifiedEvent,
   verifySignedEvent,
   wireJson,
-  heldPastChain,
   epochIndexName,
   parseEpochId,
 } from '../core';
-import { removalNamedDevices, signerOnlyDevices } from '../core/bindings/signer-only';
+import { roomForDevice } from '../core/family/device-room';
+import type { VaultEntry } from '../core/family/record';
+import { isPlainObject } from '../core/facts/content';
+import { parseVaultConfig } from '../core/keys/ring-metadata';
+import { rootsApart, rootsOnlyRead } from '../core/keys/roots-read';
+import { chooseEpochs, neverLeftOut } from '../core/sync/epoch-choice';
+import { removalNamedDevices, removedHere, signerOnlyDevices } from '../core/bindings/signer-only';
 import type { EpochHandoverCarried } from '../core/sync/epoch-handover';
 import { loadFathom } from './fathom-loader';
 import { type Confirm } from './confirm';
 import { audiencePolicy, audienceSourceUnchanged } from './audience-access';
 import { type DeviceDb } from './device-db';
 import { abortable } from './first-run';
-import { prune, publishOwn, replayTo, takeFor } from './exchange';
+import { publishOwn, replayTo, takeFor } from './exchange';
 import { clearFlow, noteFlow, readFamilyMaking } from './family-making';
-import { childProfileKeyName, childProfileProgressName, CorruptValue, readDeviceKey, readSealedJson, removeChildName, writeDeviceKey, writerLockName, writeSealedJson } from './key-names';
-import { createProfile, type ProfileRow, recordRole, removeProfile, updateProfile } from './profiles';
+import { ADD_CHILD_NAME, childProfileKeyName, childProfileProgressName, CorruptValue, readDeviceKey, readSealedJson, removeChildName, writeDeviceKey, writeSealedJson } from './key-names';
+import { changingLock, createProfile, type LockChangePorts, type ProfileRow, putLockBack, updateProfile } from './profiles';
 import { acceptedRecordChain, familyFact, latestRecordEvent, nextRecord, signRecord } from './records';
-import { CHILD_BUDGET_MS, type PendingOutcome, type WaitCause } from './runtime';
+import { CHILD_BUDGET_MS, type PendingOutcome } from './runtime';
 import type { Environment, SessionHost, SessionKeyStore, Timers } from './runtime-ports';
 import { OpeningScope } from '../core/opening';
 
@@ -217,12 +219,26 @@ export async function haltFlow(ks: object, id: string): Promise<() => void> {
 
 /**
  * spec 15 §3 "Making a child profile": the guardian's own app lock is set before any child key is made or escrowed. Stops the flow as `needs-guardian-lock`
- * when it is not, and marks the lock mandatory (`lockRequired`) when it is, right before the first key is made.
+ * when it is not, and marks the lock mandatory (`lockRequired`) when it is, right before the first key is made. With `across` the
+ * read and the mark are made while no other tab changes the lock (`changingLock`; it waits for its turn and is asked again later). Without it the mark is judged on the row its own write
+ * returns: the lock can go in another tab after the first read, and turning it off judges the row its write returns too, so whichever write is second sees the first. A mark is never taken
+ * off here: another add may have made its keys behind it. One left over a row with no lock goes with the add that is given up, or at the next open (`releaseGuardianLock`).
  */
-export async function requireGuardianLock(db: DeviceDb, guardianProfileId: string): Promise<void> {
-  const row = await db.profile(guardianProfileId);
-  if (row === null || row.lock === 'none') return stop({ status: 'refused', detail: 'needs-guardian-lock' });
-  if (!row.lockRequired) await updateProfile(db, guardianProfileId, { lockRequired: true });
+export async function requireGuardianLock(db: DeviceDb, guardianProfileId: string, across?: LockChangePorts): Promise<void> {
+  const mark = async (): Promise<void> => {
+    const row = await db.profile(guardianProfileId);
+    if (row === null || row.lock === 'none') return stop({ status: 'refused', detail: 'needs-guardian-lock' });
+    if (row.lockRequired) return;
+    const marked = await updateProfile(db, guardianProfileId, { lockRequired: true });
+    if (marked === null || marked.lock === 'none') return stop({ status: 'refused', detail: 'needs-guardian-lock' });
+  };
+  if (across === undefined) return mark();
+  try {
+    await changingLock(across, guardianProfileId, mark);
+  } catch (e) {
+    if (nameOf(e) === 'Busy') return stop({ status: 'waiting', cause: 'working' });
+    throw e;
+  }
 }
 
 /**
@@ -330,13 +346,33 @@ export interface ChildSession {
 
 export type ChildSessionResult<T> = { ok: true; value: T } | { ok: false; reason: 'busy' | 'no-device-key' | 'key-lost' };
 
+/**
+ * Whether opening a child's KeyStore with the key the guardian holds failed for good (spec 15 §3 "A child profile whose key the guardian doesn't hold"): the child's own
+ * wrapping is gone or its image is corrupt (`KeyLost`), or the key is not this profile's (`WrongKey`). Anything else (a keychain that does not answer, another tab at
+ * work) may pass, and never counts as a lost key.
+ */
+export const keyWillNotOpen = (e: unknown): boolean => nameOf(e) === 'KeyLost' || nameOf(e) === 'WrongKey';
+
+/**
+ * A child profile's device key, or null when it is gone or damaged (its value does not open, or does not read): either way the profile cannot be used again with the key the
+ * guardian holds, and is set up again (spec 15 §3). A read that fails for now still throws.
+ */
+export async function readChildDeviceKey(cks: Pick<KeyStore, 'get'>): Promise<DeviceKey | null> {
+  try {
+    return await readDeviceKey(cks);
+  } catch (e) {
+    if (nameOf(e) !== 'Corrupt') throw e;
+    return null;
+  }
+}
+
 /** Owns a local child's cached KeyStore for a whole brief session, including core writer-lock handoff and cleanup. */
 export const childSessionLockName = (profileId: string): string => 'fathom-child-session-' + profileId;
 
 /**
  * Opens a child's session briefly with the escrowed key (spec 15 §3 child pass: the keys are opened, used and closed again): the child's KeyStore through
  * the port, its device key, its database, `openFathom` as the child's person with `signer` (a guardian's, for a batch; null otherwise). `busy` when another
- * brief session owns its KeyStore or another tab holds the child's writer lock (spec 05 §4). Everything is closed, locked and zeroed on every path, including a throw.
+ * brief session owns its KeyStore or another tab holds the child's writer lock (spec 05 §4); `key-lost` and `no-device-key` when the profile will not open with this key at all. Everything is closed, locked and zeroed on every path, including a throw.
  */
 export async function withChildSession<T>(
   ports: Pick<ChildPorts, 'openChildKeyStore' | 'openStore' | 'locks' | 'clock' | 'rng'>,
@@ -360,9 +396,15 @@ export async function withChildSession<T>(
     lease = await ports.locks.tryHold(childSessionLockName(row.id));
     check();
     if (lease === null) return { ok: false, reason: 'busy' };
-    cks = await ports.openChildKeyStore({ child: { id: row.id }, profileKey });
+    try {
+      cks = await ports.openChildKeyStore({ child: { id: row.id }, profileKey });
+    } catch (e) {
+      check();
+      if (!keyWillNotOpen(e)) throw e;
+      return { ok: false, reason: 'key-lost' };
+    }
     check();
-    dk = await readDeviceKey(cks);
+    dk = await readChildDeviceKey(cks);
     check();
     if (dk === null || dk.pubkey !== row.device) return { ok: false, reason: 'no-device-key' };
     store = await ports.openStore(row.device);
@@ -398,10 +440,12 @@ export async function withChildSession<T>(
 
 // ---- keys for the child's profile ---------------------------------------------------------------------------------------------------------
 
-/** The root(s) this KeyStore holds for a vault, each checked against its fingerprint. The caller zeroes the bytes. */
-async function heldRoots(ks: KeyStore, vaultId: string, scope: OpeningScope): Promise<{ fp: string; root: Uint8Array }[]> {
-  const out: { fp: string; root: Uint8Array }[] = [];
-  for (const fp of await scope.wait(() => readRootsIndex(ks, vaultId))) {
+/** The root(s) this KeyStore holds for a vault, each checked against its fingerprint. The caller zeroes the bytes. A current one that is here only to be read with isn't among them: the profile would write under it (spec 04 §6). */
+async function heldRoots(ks: KeyStore, snap: Snapshot, entry: VaultEntry, scope: OpeningScope): Promise<{ fp: string; root: Uint8Array }[]> {
+  const out: { fp: string; root: Uint8Array }[] = [], { vaultId } = entry, marked = await scope.wait(() => rootsOnlyRead(ks, vaultId));
+  const current = marked.size > 0 ? (await scope.wait(() => import('./tier-rotation'))).currentRootOf(snap, entry) : entry.rootFp;
+  for (const fp of new Set([...await scope.wait(() => readRootsIndex(ks, vaultId)), ...await scope.wait(() => rootsApart(ks, vaultId))])) {
+    if (fp === current && fp !== entry.rootFp && marked.has(fp)) continue;
     // Register each returned root before another get can block or fail. The
     // delivery scope retains this ownership through later epoch/index writes.
     const root = await scope.acquire(() => ks.get(rootKeyName(vaultId, fp)), (value) => { value?.fill(0); });
@@ -420,6 +464,12 @@ function epochsOf(snap: Snapshot, owner: string, vaultId: string, tierId: string
   const list = isObject(tier) && Array.isArray(tier['epochs']) ? (tier['epochs'] as unknown[]) : [];
   for (const e of list) if (isObject(e) && typeof e['id'] === 'string' && e['root_fp'] === rootFp) ids.add(e['id']);
   return [...ids];
+}
+
+/** Of a tier's epochs from the roots held here, those a child's profile is given: no more than a device takes, the others left out in the order every sender keeps (spec 04 §5). */
+function chosenEpochs(snap: Snapshot, entry: VaultEntry, tierId: string, listed: Iterable<string>): ReadonlySet<string> {
+  const known = new Set(listed), config = parseVaultConfig(snap.model.items.get(itemKey(entry.pubkey, entry.vaultId, 'vault.config'))?.result.state?.fields, entry.vaultId, new Set([tierId]), { HEX64, isPlainObject, parseEpochId });
+  return new Set(chooseEpochs(snap.ledger, tierId, known, neverLeftOut(entry, config, tierId).filter((id) => known.has(id))).epochs);
 }
 
 /** The tiers a child profile is given (spec 15 §3, 04 §5): the child's `own` tier, each guardian's `family` tier, and `audienceOwner`'s audience tiers whose
@@ -470,13 +520,15 @@ export async function giveEpochKeys(guardianKs: KeyStore, childKs: KeyStore, sna
     const entry = record.vaults.find((v) => v.pubkey === owner && Object.hasOwn(v.tiers, tier));
     if (!entry) continue;
     const tierId = entry.tiers[tier]!;
-    const roots = await heldRoots(guardianKs, entry.vaultId, scope);
+    const roots = await heldRoots(guardianKs, snap, entry, scope);
     try {
       check();
       // Another guardian's `family` tier needs their root, which this device does not hold in mode 1: their devices deliver it (04 §5, M4).
       if (requireChildRoot && roots.length === 0 && owner === child) throw new Error('child profile: the guardian holds no root for the child\'s vault');
+      const chosen = chosenEpochs(snap, entry, tierId, roots.flatMap(({ fp, root }) => epochsOf(snap, owner, entry.vaultId, tierId, fp, root)));
       for (const { fp, root } of roots) {
         for (const ep of epochsOf(snap, owner, entry.vaultId, tierId, fp, root)) {
+          if (!chosen.has(ep)) continue;
           const key = tierKey(toHex(root), ep, tierId);
           const release = scope.defer(() => { key.fill(0); });
           try {
@@ -516,6 +568,8 @@ export type HostedGive =
 /** The hosted profile's device key D, and the guardian's session: its current snapshot (the re-check before each put) and its record commit. */
 export interface HostedGiveTarget {
   device: string;
+  /** The guardian's own device, which gives the keys. */
+  by: string;
   guardian: Pick<Fathom, 'snapshot' | 'recordEpochHandover'>;
 }
 
@@ -614,7 +668,7 @@ export async function giveHostedEpochKeys(
       const entry = record.vaults.find((v) => v.pubkey === owner && Object.hasOwn(v.tiers, tier));
       if (!entry) continue;
       const tierId = entry.tiers[tier]!;
-      const held = await heldRoots(guardian, entry.vaultId, scope);
+      const held = await heldRoots(guardian, built, entry, scope);
       for (const r of held) roots.push(r.root);
       check();
       // Another guardian's `family` tier needs their root, which this device does not hold in mode 1: their devices deliver it (04 §5, M4).
@@ -624,7 +678,8 @@ export async function giveHostedEpochKeys(
       const listed: { epoch: string; root: Uint8Array }[] = [];
       for (const { fp, root } of held) for (const epoch of epochsOf(built, owner, entry.vaultId, tierId, fp, root)) if (recordable(epoch)) listed.push({ epoch, root });
       const withheld = tierListsDevice(built, owner, entry.vaultId, tierId, target.device);
-      const give = named || withheld ? [] : listed;
+      const chosen = chosenEpochs(built, entry, tierId, listed.map((l) => l.epoch));
+      const give = named || withheld ? [] : listed.filter((l) => chosen.has(l.epoch));
       const ids = new Set(listed.map((l) => l.epoch));
       const index = await scope.wait(() => heldEpochIndex(childKeys, tierId));
       check();
@@ -640,22 +695,24 @@ export async function giveHostedEpochKeys(
     }
     const withheldTiers = plans.filter((plan) => named || plan.withheld).map((plan) => plan.tierId);
     if (named) return { kind: 'withheld', withheldTiers };
+    // Loaded only where keys are given, as every start of the app loads this file; before any key is worked out, so that nothing waits between a check and its key.
+    const { giveSetUpKeys } = await scope.wait(() => import('../core/keys/epoch-give'));
     const given: string[] = [];
     for (const plan of plans) {
       if (plan.withheld) continue;
-      for (const { epoch, root } of plan.give) {
-        // G1 and G1b are evaluated again against the guardian's current snapshot before each put (the key's and the index's), in `childKeys.put`.
-        giving = plan;
-        const key = tierKey(toHex(root), epoch, plan.tierId);
-        const releaseKey = scope.defer(() => { key.fill(0); });
-        try {
-          check();
-          await scope.wait(() => storeEpochKey(childKeys, plan.tierId, epoch, key));
-          check();
-        } finally {
-          key.fill(0);
-          releaseKey();
-        }
+      // G1 and G1b are evaluated again against the guardian's current snapshot before each put (who gave the keys, each key, the index), in `childKeys.put`.
+      giving = plan;
+      const keys = new Map(plan.give.map(({ epoch, root }) => [epoch, tierKey(toHex(root), epoch, plan.tierId)]));
+      const wipeKeys = (): void => { for (const key of keys.values()) key.fill(0); };
+      const releaseKeys = scope.defer(wipeKeys);
+      try {
+        check();
+        // Spec 04 §5: they came from this guardian's device, so they count as long as it does.
+        if (keys.size > 0) await scope.wait(() => giveSetUpKeys(childKeys, plan.tierId, keys, target.by));
+        check();
+      } finally {
+        wipeKeys();
+        releaseKeys();
       }
       giving = null;
       given.push(plan.tierId);
@@ -691,7 +748,7 @@ export async function refreshLocalChildAudienceKeys(
   if (chain.length !== snap.records.length) throw new Error('audience grant: missing signed record chain');
   for (const row of await ports.db.profiles()) {
     liveFathom(host, signal);
-    if (row.role !== 'child' || (row.familyId !== null && row.familyId !== rec.familyId) || !rec.children.some((child) => child.pubkey === row.person)) continue;
+    if (row.role !== 'child' || unlistedChildProfile(snap, row) || (row.familyId !== null && row.familyId !== rec.familyId) || !rec.children.some((child) => child.pubkey === row.person)) continue;
     const profileKey = await host.keyStore.get(childProfileKeyName(row.id));
     if (!profileKey) { liveFathom(host, signal); unavailable.push(row.id); continue; }
     const limits = childSessionLimits(ports, signal);
@@ -707,7 +764,7 @@ export async function refreshLocalChildAudienceKeys(
         if (current && (current.records.at(-1)?.familyId !== rec.familyId || !snap.records.some((record) => record.eventId === current.records.at(-1)?.eventId))) return false;
         // Ruling F8: withheld from a profile whose device a removal names, and recorded before it is written. A skipped give (the records not committed, or
         // a re-check before a put stopped it) leaves the profile unavailable for this pass, as a give that failed does.
-        const gave = await giveHostedEpochKeys(host.keyStore, child.keyStore, snap, rec, row.person, { device: row.device, guardian: f }, {
+        const gave = await giveHostedEpochKeys(host.keyStore, child.keyStore, snap, rec, row.person, { device: row.device, by: host.profile.device, guardian: f }, {
           audienceOwner: host.profile.person, requireChildRoot: false, signal: limits.signal,
           sourceCurrent: () => audienceSourceUnchanged(snap, liveFathom(host, limits.signal).snapshot(), host.profile.person),
         });
@@ -759,13 +816,19 @@ export interface RecordSlot {
   version: number;
   /** The signed event as the signer returned it, once it did. */
   wire: string | null;
+  /** The event id of the accepted record the content was built from. Absent in a slot kept before this was (and in a flow that keeps its base itself): built again. */
+  base?: string;
 }
+
+/** Whether a kept template is still the next version of `record`: it was built from that very record, not from another of the same version (spec 01 §3). */
+export const slotFits = (slot: RecordSlot, record: Pick<FamilyRecord, 'version' | 'eventId'>): boolean => slot.version === record.version + 1 && slot.base === record.eventId;
 
 /**
  * Signs the next record version and saves its `family` fact (spec 01 §3, 06 §4): asks `build` for the content from the signed record being changed, keeps the
  * template in the slot before the signer is asked (a late or repeated request is the same event), keeps the signature before saving, and saves only if the
- * accepted chain does not hold the event yet. A slot whose version the chain has passed without holding its event is stale (the record moved on) and is
- * built again. Returns the event. The caller has confirmed the change (spec 01 §2).
+ * accepted chain does not hold the event yet. A slot built from any other record than the accepted one is stale (the record moved on, or another of the same
+ * version won, 01 §3) and is built again, signed or not; the save itself is refused, and the flow waits to run again, if the record changed since. Returns the
+ * event. The caller has confirmed the change (spec 01 §2); `expectedRecord` is the record it was confirmed against, where the caller keeps that.
  */
 export async function signAndSaveVersion(
   host: SessionHost,
@@ -778,8 +841,9 @@ export async function signAndSaveVersion(
 ): Promise<VerifiedEvent> {
   const f = liveFathom(host, signal);
   const snap = f.snapshot();
-  const prev = snap ? latestRecordEvent(snap) : null;
   const record = snap?.records.at(-1);
+  // No fact carries the newest record any more when a recovery's cut took it, or it came as an envelope alone (02 §2): the accepted chain is kept signed beside the facts.
+  const prev = snap ? latestRecordEvent(snap) ?? (await acceptedRecordChain(host.store, host.keyStore, snap)).find((e) => e.id === record?.eventId) ?? null : null;
   if (!snap || !prev || !record) return stop({ status: 'refused', detail: 'no-family-record' });
   // spec 01 §3 (M2 final review L1): while a handover is pending only the guardian it is handed to may sign the next version (core refuses any other), so a version signed here would be saved and never accepted.
   if ((record.handoverTo ?? record.managing) !== host.profile.person) return stop({ status: 'refused', detail: 'not-managing-guardian' });
@@ -789,9 +853,11 @@ export async function signAndSaveVersion(
     const done = verifySignedEvent(parseWire(s.wire));
     if (done && snap.records.some((r) => r.eventId === done.id)) return done;
   }
-  if (s !== null && s.version !== record.version + 1) s = null; // the record moved on: this version is stale
+  // Confirmed against another record: the signer is not asked for a version the save would refuse.
+  if (expectedRecord !== undefined && expectedRecord !== record.eventId) return stop({ status: 'waiting', cause: 'working' });
+  if (s !== null && !slotFits(s, record)) s = null; // the accepted record is not the one it was built from: this version is stale
   if (s === null) {
-    s = { createdAt: ports.clock.nowSeconds(), content: build(prev, record), version: record.version + 1, wire: null };
+    s = { createdAt: ports.clock.nowSeconds(), content: build(prev, record), version: record.version + 1, wire: null, base: record.eventId };
     await slot.put(s);
     await ports.checkpoint?.(`after-persist:${label}-template`);
   }
@@ -806,7 +872,7 @@ export async function signAndSaveVersion(
     s = { ...s, wire: wireJson(ev) };
     await slot.put(s);
   }
-  const result = await liveFathom(host, signal).saveMany([familyFact(ev)], expectedRecord === undefined ? undefined : { expectedRecord });
+  const result = await liveFathom(host, signal).saveMany([familyFact(ev)], { expectedRecord: record.eventId });
   if (!result.ok && result.reason === 'refused' && result.detail === 'stale-family-record') return stop({ status: 'waiting', cause: 'working' });
   saved(result);
   return ev;
@@ -837,14 +903,17 @@ export interface ChildProfileProgress {
   /** A change of the record that lists the device was confirmed. */
   confirmed: boolean;
   record: RecordSlot | null;
+  /** The request ended with no profile made: kept before its keys are destroyed, so whatever finds it only finishes the clearing. Absent while it goes on. */
+  givenUp?: true;
 }
 
 export function readRecordSlot(x: unknown): RecordSlot | null {
   if (x === null || x === undefined) return null;
-  if (!isObject(x) || !Number.isSafeInteger(x['createdAt']) || typeof x['content'] !== 'string' || !Number.isSafeInteger(x['version']) || !(x['wire'] === null || typeof x['wire'] === 'string')) {
+  if (!isObject(x) || !Number.isSafeInteger(x['createdAt']) || typeof x['content'] !== 'string' || !Number.isSafeInteger(x['version']) || !(x['wire'] === null || typeof x['wire'] === 'string')
+    || !(x['base'] === undefined || (typeof x['base'] === 'string' && HEX64.test(x['base'])))) {
     throw new CorruptValue('record slot');
   }
-  return { createdAt: x['createdAt'] as number, content: x['content'], version: x['version'] as number, wire: x['wire'] as string | null };
+  return { createdAt: x['createdAt'] as number, content: x['content'], version: x['version'] as number, wire: x['wire'] as string | null, ...(x['base'] === undefined ? {} : { base: x['base'] as string }) };
 }
 
 export async function readChildProfileProgress(ks: KeyStore, profileId: string): Promise<ChildProfileProgress | null> {
@@ -854,6 +923,7 @@ export async function readChildProfileProgress(ks: KeyStore, profileId: string):
   if (o['v'] !== 1 || typeof o['state'] !== 'string' || !CP_STATES.includes(o['state']) || o['profileId'] !== profileId) throw new CorruptValue(name);
   if (typeof o['child'] !== 'string' || !HEX64.test(o['child']) || typeof o['label'] !== 'string' || typeof o['platform'] !== 'string') throw new CorruptValue(name);
   if (!(o['device'] === null || (typeof o['device'] === 'string' && HEX64.test(o['device']))) || typeof o['confirmed'] !== 'boolean') throw new CorruptValue(name);
+  if (!(o['givenUp'] === undefined || o['givenUp'] === true)) throw new CorruptValue(name);
   return {
     v: 1,
     state: o['state'] as ChildProfileState,
@@ -864,14 +934,50 @@ export async function readChildProfileProgress(ks: KeyStore, profileId: string):
     device: o['device'],
     confirmed: o['confirmed'],
     record: readRecordSlot(o['record']),
+    ...(o['givenUp'] === true ? { givenUp: true as const } : {}),
   };
 }
 
 export const writeChildProfileProgress = (ks: KeyStore, p: ChildProfileProgress): Promise<void> => writeSealedJson(ks, childProfileProgressName(p.profileId), { ...p });
 
+/** The flow that is making a child's profile: an add-a-child, "Add a child to this device", or the set-up-again of `profile`, the old one. */
+export type ProfileRequest = { profileId: string; by: { kind: 'add-child' } | { kind: 'child-profile' } | { kind: 'remove-child'; profile: string } };
+
+/**
+ * What is already making a profile for this child on this device (spec 15 §3 "One profile per child"), each with the id of the profile it makes: from the noted flows, and only where the
+ * flow's own progress is there (a stop at a flow's end can leave its note).
+ */
+export async function profileRequests(host: Pick<SessionHost, 'profile' | 'keyStore'>, db: DeviceDb, child: string): Promise<ProfileRequest[]> {
+  const out: ProfileRequest[] = [];
+  const kept = async (name: string): Promise<Record<string, unknown> | null> => {
+    const o = await readSealedJson(host.keyStore, name).catch((e: unknown) => (e instanceof CorruptValue ? null : Promise.reject(e))); // what does not read can't be carried on with
+    return o === null || o['givenUp'] === true ? null : o;
+  };
+  for (const f of (await readFamilyMaking(db, host.profile.id)) ?? []) {
+    if (f.child !== child || f.profile === null) continue;
+    if (f.kind === 'add-child') {
+      if ((await kept(ADD_CHILD_NAME))?.['childProfileId'] === f.profile) out.push({ profileId: f.profile, by: { kind: 'add-child' } });
+    } else if (f.kind === 'remove-child') {
+      const again = (await kept(removeChildName(f.profile)))?.['again'];
+      if (isObject(again) && typeof again['profileId'] === 'string') out.push({ profileId: again['profileId'], by: { kind: 'remove-child', profile: f.profile } });
+    } else if ((await kept(childProfileProgressName(f.profile))) !== null) out.push({ profileId: f.profile, by: { kind: 'child-profile' } });
+  }
+  return out;
+}
+
+/** Whether a profile here counts as a child's own (spec 15 §3 "One profile per child"), for every screen and flow alike: not an adult's of the same person, another family's, or one the family doesn't have (01 §5). */
+export function isChildsProfile(snap: Parameters<typeof unlistedChildProfile>[0], p: Parameters<typeof unlistedChildProfile>[1]): boolean {
+  return p.role === 'child' && (p.familyId === undefined || p.familyId === snap.records.at(-1)?.familyId) && !unlistedChildProfile(snap, p);
+}
+
+/** The child's profile in this family on this device, if there is one: any but the one named. */
+export async function profileOf(db: DeviceDb, snap: Snapshot, child: string, except: string | null = null): Promise<ProfileRow | null> {
+  return (await db.profiles()).find((p) => p.person === child && p.id !== except && isChildsProfile(snap, p)) ?? null;
+}
+
 export type BeginChildProfileResult =
   | { ok: true; profileId: string }
-  | { ok: false; reason: 'no-family' | 'not-managing-guardian' | 'not-a-child' | 'no-vault' | 'already-on-device' | 'invalid' | 'running' | 'needs-guardian-lock' };
+  | { ok: false; reason: 'no-family' | 'not-managing-guardian' | 'not-a-child' | 'no-vault' | 'already-on-device' | 'too-many-devices' | 'invalid' | 'running' | 'needs-guardian-lock' };
 
 /**
  * Starts making a child profile for a child who is already in the family (spec 15 §2 "Add a child to this device"): checks that the managing guardian's
@@ -890,7 +996,10 @@ export async function beginChildProfile(
   if (rec.managing !== host.profile.person) return { ok: false, reason: 'not-managing-guardian' };
   if (!rec.children.some((c) => c.pubkey === args.child)) return { ok: false, reason: 'not-a-child' };
   if (!rec.vaults.some((v) => v.pubkey === args.child && Object.hasOwn(v.tiers, 'own'))) return { ok: false, reason: 'no-vault' };
-  if ((await ports.db.profiles()).some((p) => p.person === args.child)) return { ok: false, reason: 'already-on-device' };
+  if (!roomForDevice(rec, args.child)) return { ok: false, reason: 'too-many-devices' };
+  if ((await profileOf(ports.db, snap!, args.child)) !== null) return { ok: false, reason: 'already-on-device' };
+  // What is already making the child's profile is finished where it was begun (15 §3): no second request, and nothing handed from one to the other.
+  if (args.inline !== true && (await profileRequests(host, ports.db, args.child)).length > 0) return { ok: false, reason: 'running' };
   // spec 15 §3 "Making a child profile": the guardian's app lock comes first; nothing is saved, and no key made, until it is set. The UI asks for one and begins again.
   if (!(await guardianHasLock(ports.db, host.profile.id))) return { ok: false, reason: 'needs-guardian-lock' };
   const profileId = args.profileId ?? newId(ports.rng);
@@ -908,8 +1017,11 @@ export async function beginChildProfile(
  * the child's first take. The guardian's own lock comes first (15 §3): before any key is made it must be set (`needs-guardian-lock` otherwise) and is then marked mandatory. A repeat after a crash at any point makes no second profile.
  */
 export function runChildProfile(host: SessionHost, ports: ChildPorts, profileId: string, signal: AbortSignal): Promise<PendingOutcome> {
-  return runGuarded(() => driveChildProfile(host, ports, profileId, signal), ports, signal);
+  return trackedFlow(host.keyStore, childProfileFlowId(profileId), signal, (s) => runGuarded(() => driveChildProfile(host, ports, profileId, s), ports, s));
 }
+
+/** The id a child profile being made is tracked under, so a set-up-again that takes it over stops it first (`haltFlow`). */
+export const childProfileFlowId = (profileId: string): string => `child-profile:${profileId}`;
 
 async function driveChildProfile(host: SessionHost, ports: ChildPorts, profileId: string, signal: AbortSignal): Promise<PendingOutcome> {
   const { db, rng } = ports;
@@ -936,10 +1048,19 @@ async function driveChildProfile(host: SessionHost, ports: ChildPorts, profileId
     },
   };
   const effect = (name: string): Promise<void> | void => ports.checkpoint?.(`after-effect:child-profile:${name}`);
+  if (p.givenUp) {
+    liveFathom(host, signal); // only the tab that writes
+    await forgetChildProfile(host, ports, p);
+    return { status: 'done' };
+  }
+  // The record has lost the device since it was listed, and the child is in the family again: it is listed anew, or the profile could never save. The yes was for the record as it was, so the
+  // question comes again: a guardian can have removed the device since, in a vault the family no longer has.
+  const now = liveFathom(host, signal).snapshot();
+  if (cpAt(p.state) > cpAt('keyed') && now?.records.at(-1)?.children.some((c) => c.pubkey === p.child) && unlistedChildProfile(now, { role: 'child', person: p.child, device: p.device!, unlisted: true })) await enter({ state: 'keyed', confirmed: false, record: null });
 
   if (cpAt(p.state) < cpAt('keyed')) {
     // spec 15 §3 "Making a child profile": the guardian's lock first, before any child key is made or escrowed.
-    await requireGuardianLock(db, host.profile.id);
+    await requireGuardianLock(db, host.profile.id, ports);
     // spec 15 §3: escrow first, then the child's KeyStore and device key; the public key is kept so the record can list it.
     const device = await prepareChildKeys(ks, ports, profileId);
     await effect('keyed');
@@ -957,8 +1078,13 @@ async function driveChildProfile(host: SessionHost, ports: ChildPorts, profileId
         const name = rec.children.find((c) => c.pubkey === p.child)?.name ?? '';
         if (!(await ask(ports.confirm({ kind: 'child-device', name, person: p.child }, signal), signal))) {
           if (signal.aborted) return stop({ status: 'waiting', cause: 'working' }); // a dialog dismissed because the session closed is not the person declining
-          await ks.delete(childProfileProgressName(profileId));
-          await clearFlow(db, host.profile.id, { kind: 'child-profile', profile: profileId });
+          if ((await db.profile(profileId)) === null) await forgetChildProfile(host, ports, p);
+          else {
+            // Its profile was made before the record lost the device, and the child can have written in it: it stays as one the family doesn't have (01 §5), until a guardian removes it.
+            await updateProfile(db, profileId, { unlisted: true });
+            await ks.delete(childProfileProgressName(profileId));
+            await clearFlow(db, host.profile.id, { kind: 'child-profile', profile: profileId });
+          }
           return stop({ status: 'refused', detail: 'declined' });
         }
         await enter({ confirmed: true });
@@ -985,7 +1111,7 @@ async function driveChildProfile(host: SessionHost, ports: ChildPorts, profileId
     if (!rec || !member) return stop({ status: 'refused', detail: 'not-a-child' });
     if ((await db.profile(profileId)) === null) {
       // spec 05 §4: the registry keeps the family id and the trust anchor's public key (the managing guardian) for the picker and a re-key.
-      await createProfile(db, { rng, clock: ports.clock }, { id: profileId, person: p.child, device: p.device!, role: 'child', name: member.name, colour: member.colour, lock: 'none', setup: null, familyId: rec.familyId, anchor: rec.managing });
+      await createProfile(db, { rng, clock: ports.clock }, { id: profileId, person: p.child, device: p.device!, role: 'child', name: member.name, colour: member.colour, lock: 'none', setup: null, familyId: rec.familyId, anchor: rec.managing, ...vaultFor(rec, p.child) });
     }
     await effect('rowed');
     await enter({ state: 'rowed' });
@@ -1007,7 +1133,7 @@ async function driveChildProfile(host: SessionHost, ports: ChildPorts, profileId
     const r = await withChildSession(ports, row, profileKey, null, async (c) => {
       // Ruling F8: nothing to a profile whose device a removal names (the re-key resume, or a run that waited after `listed`, can find it named); the flow
       // then finishes as before with no keys given. A skipped give (the records not committed, or a re-check before a put stopped it) waits for the next run.
-      const gave = await giveHostedEpochKeys(ks, c.keyStore, snap, rec, row.person, { device: row.device, guardian: f }, {
+      const gave = await giveHostedEpochKeys(ks, c.keyStore, snap, rec, row.person, { device: row.device, by: host.profile.device, guardian: f }, {
         audienceOwner: host.profile.person, requireChildRoot: true, signal,
         sourceCurrent: () => audienceSourceUnchanged(snap, liveFathom(host, signal).snapshot(), host.profile.person),
       });
@@ -1036,358 +1162,73 @@ async function driveChildProfile(host: SessionHost, ports: ChildPorts, profileId
   return { status: 'done' };
 }
 
-// ---- removing a child profile -----------------------------------------------------------------------------------------------------------------
-
-/** `begun`: not confirmed. `confirmed`: the closing batch is next. `closed`: the cut is known and kept. `removed`: the removal is saved; the profile is destroyed next. */
-export type RemoveChildState = 'begun' | 'confirmed' | 'closed' | 'removed';
-const RM_STATES: readonly string[] = ['begun', 'confirmed', 'closed', 'removed'];
-const rmAt = (s: RemoveChildState): number => RM_STATES.indexOf(s);
-
-export interface RemoveChildProgress {
-  v: 1;
-  state: RemoveChildState;
-  profileId: string;
-  child: string;
-  device: string;
-  name: string;
-  /** Remove even if the child's work after its last batch cannot be covered by a closing batch (it is then dropped, spec 02 §4). */
-  dropUnconfirmed: boolean;
-  /** From `closed`: the cut, `<n>:<batch id>` or `0` (spec 02 §4). */
-  cut: string | null;
-  /**
-   * "Set up {name}'s profile again" (spec 15 §3 "A child profile whose key the guardian doesn't hold"): the removal is followed by a new profile for the same child, with this id,
-   * device label and platform, rebuilt by the replay from this guardian's profile. The guardian holds no key for the old profile, so no closing batch is asked of it (its work
-   * after its last batch the guardian holds can be lost, which the person was warned of) and the cut is that batch. Null for a plain removal.
-   */
-  again: { profileId: string; label: string; platform: string } | null;
-}
-
-export async function readRemoveChildProgress(ks: KeyStore, profileId: string): Promise<RemoveChildProgress | null> {
-  const name = removeChildName(profileId);
-  const o = await readSealedJson(ks, name);
-  if (o === null) return null;
-  if (o['v'] !== 1 || typeof o['state'] !== 'string' || !RM_STATES.includes(o['state']) || o['profileId'] !== profileId) throw new CorruptValue(name);
-  if (typeof o['child'] !== 'string' || !HEX64.test(o['child']) || typeof o['device'] !== 'string' || !HEX64.test(o['device']) || typeof o['name'] !== 'string') throw new CorruptValue(name);
-  if (typeof o['dropUnconfirmed'] !== 'boolean' || !(o['cut'] === null || typeof o['cut'] === 'string')) throw new CorruptValue(name);
-  const a = o['again'];
-  if (!(a === undefined || a === null || (isObject(a) && typeof a['profileId'] === 'string' && HEX32.test(a['profileId']) && typeof a['label'] === 'string' && typeof a['platform'] === 'string'))) throw new CorruptValue(name);
-  const again = isObject(a) ? { profileId: a['profileId'] as string, label: a['label'] as string, platform: a['platform'] as string } : null;
-  return { v: 1, state: o['state'] as RemoveChildState, profileId, child: o['child'], device: o['device'], name: o['name'], dropUnconfirmed: o['dropUnconfirmed'], cut: o['cut'], again };
-}
-
-const writeRemoveProgress = (ks: KeyStore, p: RemoveChildProgress): Promise<void> => writeSealedJson(ks, removeChildName(p.profileId), { ...p });
-
-export type BeginRemoveResult = { ok: true } | { ok: false; reason: 'no-profile' | 'not-a-child-profile' | 'no-escrow' | 'not-a-guardian' | 'running' | 'not-managing-guardian' };
-
-/**
- * Starts removing a child's profile from this device (spec 02 §4, 15 §3 "a guardian can always open, reset or remove a child's profile"): checks that the
- * session is a guardian's, that the profile is a child's and that the guardian holds its key, and saves the progress. Register `runRemoveChildProfile`
- * with `session.addHostPending` next.
- */
-export async function beginRemoveChildProfile(
-  host: Pick<SessionHost, 'profile' | 'fathom' | 'keyStore'>,
-  ports: Pick<ChildPorts, 'db'>,
-  args: { profileId: string; dropUnconfirmed?: boolean },
-): Promise<BeginRemoveResult> {
-  return beginRemove(host, ports, args, null);
-}
-
-/**
- * "Set up {name}'s profile again" (spec 15 §3 "A child profile whose key the guardian doesn't hold"): for a child profile this guardian cannot open, the removal below with no
- * closing batch asked of the child (the guardian cannot open the profile to ask; what the child wrote after the last batch this profile holds can be lost, which the screen
- * warns of first) and then a new profile for the same child, rebuilt by the replay from what this guardian's profile holds (05 §4), with a new device key the record lists. Register
- * `runRemoveChildProfile` with `session.addHostPending` next, as for a removal; the new profile is made by that run.
- */
-export async function beginSetUpAgain(
-  host: Pick<SessionHost, 'profile' | 'fathom' | 'keyStore'>,
-  ports: Pick<ChildPorts, 'db' | 'rng'>,
-  args: { profileId: string; label: string; platform: string },
-): Promise<BeginRemoveResult> {
-  if (args.label.length < 1 || args.label.length > 64 || args.platform.length < 1 || args.platform.length > 32) return { ok: false, reason: 'not-a-child-profile' };
-  const rec = host.fathom().snapshot()?.records.at(-1);
-  if (rec && rec.managing !== host.profile.person) return { ok: false, reason: 'not-managing-guardian' };
-  return beginRemove(host, ports, { profileId: args.profileId, dropUnconfirmed: true }, { profileId: newId(ports.rng), label: args.label, platform: args.platform });
-}
-
-/** What "Set up {name}'s profile again" will lose (spec 15 §3 "A child profile whose key the guardian doesn't hold"), told in the first warning. */
-export type SetUpAgainLoss = { ok: true; lost: number; linked: boolean } | { ok: false; reason: 'no-profile' | 'not-a-child-profile' | 'no-family-record' };
-
-/**
- * How many of the child's items the set-up-again will lose, for the first warning. The guardian first takes what the exchange holds for it. With a guardian link from the child the guardian
- * signs closing batches over every fact of the child device it holds, so only the child's facts that never reached this profile are lost: those the child's own database (readable without its key,
- * 05 §4) holds as authored by the device and this profile does not (a fact that is a batch is counted too: its content is sealed). Without a link, the facts this profile holds after the
- * device's last batch are lost as well (the removal is at that batch, 02 §4).
- */
-export async function setUpAgainLoss(host: Pick<SessionHost, 'profile' | 'fathom'>, ports: Pick<ChildPorts, 'db' | 'openStore'>, profileId: string): Promise<SetUpAgainLoss> {
-  const row = await ports.db.profile(profileId);
-  if (!row) return { ok: false, reason: 'no-profile' };
-  if (row.role !== 'child') return { ok: false, reason: 'not-a-child-profile' };
-  const f = host.fathom();
-  if (f.writable) await takeFor(ports.db, host.profile, f);
-  const snap = f.snapshot();
-  if (snap === null) return { ok: false, reason: 'no-family-record' };
-  const linked = linkedTo(snap, row.person, host.profile.person);
-  const store = await ports.openStore(row.device);
-  let neverReached = 0;
+/** Clears a request that ends with no profile made: the child's KeyStore and its escrow, the progress, the note, and the mark on the guardian's lock when nothing else needs it. Safe to repeat. */
+async function forgetChildProfile(host: Pick<SessionHost, 'profile' | 'keyStore'>, ports: Pick<ChildPorts, 'db' | 'keyStoreFor'>, p: ChildProfileProgress): Promise<void> {
+  if (!p.givenUp) await writeChildProfileProgress(host.keyStore, { ...p, givenUp: true }); // first, so a stop in between can't leave a request that goes on with a device whose key is gone
   try {
-    for (const e of await store.events()) if (e.authored && e.author === row.device && e.kind === KIND_FACT && !snap.ledger.facts.has(e.id) && !snap.ledger.status.has(e.id)) neverReached++;
-  } finally {
-    await store.close().catch(() => undefined);
+    await ports.keyStoreFor(p.profileId).destroy();
+  } catch (e) {
+    if (nameOf(e) !== 'Destroyed') throw e;
   }
-  return { ok: true, lost: neverReached + (linked ? 0 : heldPastChain(snap, row.device, row.person)), linked };
-}
-
-async function beginRemove(
-  host: Pick<SessionHost, 'profile' | 'fathom' | 'keyStore'>,
-  ports: Pick<ChildPorts, 'db'>,
-  args: { profileId: string; dropUnconfirmed?: boolean },
-  again: RemoveChildProgress['again'],
-): Promise<BeginRemoveResult> {
-  // The record decides who is a guardian (spec 01 §3), not the registry row: a solo adult who has just added a child is one before the profile is reopened.
-  const rec = host.fathom().snapshot()?.records.at(-1);
-  if (!rec || recordRole(rec, host.profile.person) !== 'guardian') return { ok: false, reason: 'not-a-guardian' };
-  const row = await ports.db.profile(args.profileId);
-  if (!row) return { ok: false, reason: 'no-profile' };
-  if (row.role !== 'child') return { ok: false, reason: 'not-a-child-profile' };
-  const key = await host.keyStore.get(childProfileKeyName(row.id));
-  if (key === null && again === null) return { ok: false, reason: 'no-escrow' };
-  key?.fill(0);
-  // A request that has not yet asked the child's signer for anything can be asked again with another choice (the person is asked again, naming it);
-  // from the cut on the removal is under way and only finishes.
-  const running = async (): Promise<boolean> => {
-    const had = await readRemoveChildProgress(host.keyStore, row.id);
-    return had !== null && rmAt(had.state) > rmAt('confirmed');
-  };
-  if (await running()) return { ok: false, reason: 'running' };
-  // A removal of this profile that is running right now (waiting on the confirmation or the child's signer) is stopped and has ended before the progress is
-  // replaced, so it can never write the old choice back over the new one (M2 Task 9 review M2); it starts again from the new progress.
-  const resume = await haltFlow(host.keyStore, removeFlowId(row.id));
-  try {
-    if (await running()) return { ok: false, reason: 'running' }; // it got past the cut while it was being stopped
-    // spec 15 §3 "Family flows under way": the plain setting first, then the sealed progress.
-    await noteFlow(ports.db, host.profile.id, { kind: 'remove-child', step: 'begun', vault: null, child: row.person, profile: row.id, device: row.device, alone: false });
-    await writeRemoveProgress(host.keyStore, { v: 1, state: 'begun', profileId: row.id, child: row.person, device: row.device, name: row.name, dropUnconfirmed: args.dropUnconfirmed === true, cut: null, again });
-  } finally {
-    resume();
-  }
-  return { ok: true };
+  await host.keyStore.delete(childProfileKeyName(p.profileId));
+  await host.keyStore.delete(childProfileProgressName(p.profileId));
+  await clearFlow(ports.db, host.profile.id, { kind: 'child-profile', profile: p.profileId });
+  await releaseGuardianLock(ports.db, host.profile.id);
 }
 
 /**
- * Removes a child's profile (spec 02 §4, 15 §3): after the person confirms (spec 01 §2), a closing batch of the child's work is asked for first (opening
- * the child's session briefly with the guardian's signer, as the child pass does), so the cut keeps everything the child has done; then the guardian's
- * device writes the device removal at the child device's last batch (an edit of the child's `device` fact, `by: device`, the cut `<n>:<batch id>`), it is
- * published and the guardian's own batch is asked for at once (the removal takes effect once batched); then the profile is destroyed: its KeyStore, its
- * database, its registry row, the escrowed key. With no closing batch possible the flow waits (a signer asleep) or refuses (`unconfirmed-work`: no
- * guardian link, or the batch was refused) unless the guardian chose to drop that work.
+ * Whether a child profile here is one the family doesn't have (01 §5): an add-a-child left it when it was given up after the child had written in it, or the record lost the child and they were
+ * added again. It carries that mark, or the accepted record lists the child under another vault than the one it was made for (another device added them); and neither the record nor any
+ * accepted device fact names its device. A record older than the one the vault was read from decides nothing. There is then no device to remove from the family, and nobody else has what is written in it. Never guessed from what the record leaves out: a
+ * guardian's copy can be behind, or restored from an older file.
  */
-export function runRemoveChildProfile(host: SessionHost, ports: ChildPorts, profileId: string, signal: AbortSignal): Promise<PendingOutcome> {
-  return trackedFlow(host.keyStore, removeFlowId(profileId), signal, (s) => runGuarded(() => driveRemove(host, ports, profileId, s), ports, s));
+export function unlistedChildProfile(snap: { records: Snapshot['records']; ledger: Pick<Snapshot['ledger'], 'devices'> }, row: Pick<ProfileRow, 'role' | 'person' | 'device' | 'unlisted' | 'vault' | 'vaultVersion' | 'familyId'>): boolean {
+  const rec = snap.records.at(-1);
+  if (row.role !== 'child' || snap.ledger.devices.has(row.device) || (rec?.devices[row.person] ?? []).includes(row.device)) return false;
+  if (row.unlisted === true) return true;
+  if (rec === undefined || row.vault === undefined || (row.familyId !== undefined && row.familyId !== rec.familyId)) return false;
+  // A guardian's copy from before the profile was made can name the child's earlier vault.
+  if (row.vaultVersion === undefined || rec.version < row.vaultVersion) return false;
+  const { vault } = vaultFor(rec, row.person);
+  return vault !== undefined && vault !== row.vault;
 }
 
-/** The id a running removal is tracked under, so beginning it again with another choice stops it first (`haltFlow`). */
-const removeFlowId = (profileId: string): string => `remove-child:${profileId}`;
-
-async function driveRemove(host: SessionHost, ports: ChildPorts, profileId: string, signal: AbortSignal): Promise<PendingOutcome> {
-  const { db } = ports;
-  const ks = host.keyStore;
-  const first = await readRemoveChildProgress(ks, profileId);
-  if (first === null) {
-    await clearFlow(db, host.profile.id, { kind: 'remove-child', profile: profileId }); // finished: a crash between the progress and the setting left it behind
-    return { status: 'done' };
-  }
-  let p: RemoveChildProgress = first;
-  const enter = async (patch: Partial<RemoveChildProgress>): Promise<void> => {
-    if (signal.aborted) return stop({ status: 'waiting', cause: 'working' });
-    p = { ...p, ...patch };
-    await noteFlow(db, host.profile.id, { kind: 'remove-child', step: p.state, vault: null, child: p.child, profile: p.profileId, device: p.device, alone: false });
-    await writeRemoveProgress(ks, p);
-    await ports.checkpoint?.(`after-persist:remove-child:${p.state}`);
-  };
-  const effect = (name: string): Promise<void> | void => ports.checkpoint?.(`after-effect:remove-child:${name}`);
-
-  if (p.state === 'begun') {
-    // spec 01 §2: removals are confirmed in Fathom first, naming the change.
-    // A set-up-again with a guardian link confirms everything this profile holds of the child's work first (the first warning gave what is lost), so nothing held is dropped.
-    const drops = p.dropUnconfirmed && !(p.again !== null && linkedTo(liveFathom(host, signal).snapshot(), p.child, host.profile.person));
-    const ok = await ask(ports.confirm({ kind: 'remove-child-profile', name: p.name, person: p.child, device: p.device, dropsUnconfirmedWork: drops }, signal), signal);
-    if (!ok) {
-      if (signal.aborted) return stop({ status: 'waiting', cause: 'working' }); // a dialog dismissed because the session closed is not the person declining
-      await ks.delete(removeChildName(profileId));
-      await clearFlow(db, host.profile.id, { kind: 'remove-child', profile: profileId });
-      return stop({ status: 'refused', detail: 'declined' });
-    }
-    await enter({ state: 'confirmed' });
-  }
-
-  // spec 15 §3: the closing batch first, then the removal at the child device's last batch, then the profile is destroyed. If a later batch of the child's arrives
-  // between the cut and the removal, the cut is made again: a removal at an earlier batch would drop the work that batch covers (02 §4).
-  while (rmAt(p.state) < rmAt('removed')) {
-    if (rmAt(p.state) < rmAt('closed')) {
-      const row = await db.profile(profileId);
-      if (!row) return stop({ status: 'refused', detail: 'no-profile' });
-      const key = await ks.get(childProfileKeyName(profileId));
-      if (key === null && p.again !== null) {
-        // spec 15 §3 "Set up {name}'s profile again": no key, so no child session. With a guardian link from the child, the guardian first signs closing batches over the child's facts it holds and
-        // removes the child device with the identity's removal at the last of them (`closeChildDevice`): only what never reached the exchange is lost. Without a link it cannot sign a batch (02 §4
-        // rule 7), so the cut is the last batch of the child device's chain this profile holds (`0` for none) and the device removal follows below.
-        const f = liveFathom(host, signal);
-        await takeFor(db, host.profile, f);
-        let cut: string;
-        if (linkedTo(f.snapshot(), row.person, host.profile.person)) {
-          const closed = await ask(f.closeChildDevice(host.signer, row.device), signal);
-          if (!closed.ok) {
-            if (closed.reason === 'waiting-for-signer') return stop({ status: 'waiting', cause: 'signer' });
-            if (closed.reason === 'not-writer') return stop({ status: 'waiting', cause: 'working' });
-            // A reason core marks `final` is worded by its own message (settings/errors.ts `finalRecoveryProblem`); the others are shown as a refusal that is asked again on request.
-            return stop({ status: 'refused', detail: closed.reason === 'signer-refused' ? 'closing-batch-refused' : closed.final === true ? closed.reason : `close-child: ${closed.reason}` });
-          }
-          await ports.checkpoint?.('after-effect:closed-held');
-          cut = closed.cut;
-        } else {
-          const chain = f.snapshot()?.ledger.chainFor(row.device, row.person) ?? [];
-          cut = chain.length === 0 ? '0' : `${chain.length}:${chain[chain.length - 1]!.eventId}`;
-        }
-        await publishOwn(db, host.profile, f, host.store);
-        await effect('closed');
-        await enter({ state: 'closed', cut });
-        continue;
-      }
-      if (key === null) return stop({ status: 'refused', detail: 'no-escrow' });
-      let cut: string | null = null;
-      // spec 15 §3: this child session follows the child pass's limits: the 15-second budget, and it ends at once when the page is hidden.
-      const limits = childSessionLimits(ports, signal);
-      const ended = (cause: WaitCause): never => stop({ status: 'waiting', cause }); // the budget ran out, the page was hidden or the session closed: nothing is counted, the next round asks again
-      try {
-        // spec 02 §4 "Ask for the batch first": the child's session is opened briefly with the guardian's signer (as the child pass does, 15 §3).
-        const r = await withChildSession(ports, row, key, host.signer, async (c) => {
-          // No 4465 link from the child to this guardian: a batch of the child's cannot be signed here (02 §3 Heartwood families). A guardian who chose to
-          // drop the unconfirmed work asks for no closing batch at all: the cut is the child device's last batch it already has.
-          const guardianLinked = linkedTo(c.fathom.snapshot(), row.person, host.profile.person) && !p.dropUnconfirmed;
-          for (let i = 0; i < 20; i++) {
-            if (limits.signal.aborted) return ended('working');
-            if (!guardianLinked || unbatchedCount(c.fathom.snapshot(), row) === 0) break;
-            // The budget (or a hidden page) cut a request the signer still holds, and the lane keeps it out: the signer, as in the child pass. The session closing is nothing outside.
-            const item = await ask(c.fathom.requestBatch(), limits.signal).catch((e: unknown) => (limits.signal.aborted ? ended(signal.aborted ? 'working' : 'signer') : Promise.reject(e)));
-            if (item === null) break; // nothing left to batch
-            if (item.state === 'signed') continue; // saved by requestBatch; a long run takes more than one batch
-            return stop(item.state === 'rejected' ? { status: 'refused', detail: 'closing-batch-refused' } : { status: 'waiting', cause: item.state === 'held' ? 'working' : 'signer' });
-          }
-          if (limits.signal.aborted) return ended('working');
-          const snap = c.fathom.snapshot();
-          if (snap === null) return stop({ status: 'refused', detail: 'no-family-record' });
-          const chain = snap.ledger.chainFor(row.device, row.person);
-          if (unbatchedCount(snap, row) > 0 && !p.dropUnconfirmed) return stop({ status: 'refused', detail: 'unconfirmed-work' });
-          // The batch facts must be in the exchange for the guardian's profile to hold the batch the cut names (02 §4: while it is not held, everything from n on is beyond the cut).
-          await publishOwn(db, row, c.fathom, c.store);
-          return chain.length === 0 ? '0' : `${chain.length}:${chain[chain.length - 1]!.eventId}`;
-        });
-        if (!r.ok) return stop(r.reason === 'busy' ? { status: 'waiting', cause: 'child-busy' } : { status: 'refused', detail: `child-${r.reason}` });
-        cut = r.value;
-      } finally {
-        limits.release();
-        key.fill(0);
-      }
-      await effect('closed');
-      await enter({ state: 'closed', cut });
-    }
-
-    const f = liveFathom(host, signal);
-    await takeFor(db, host.profile, f);
-    const snap = f.snapshot();
-    if (snap === null) return stop({ status: 'refused', detail: 'no-family-record' });
-    const cut = p.cut!;
-    const chain = snap.ledger.chainFor(p.device, p.child);
-    const n = cut === '0' ? 0 : Number(cut.split(':')[0]);
-    if (cut !== '0' && (chain.length < n || chain[n - 1]!.eventId !== cut.split(':')[1])) return stop({ status: 'waiting', cause: 'working' }); // the batch the cut names has not reached this profile yet
-    if (chain.length > n) {
-      // A later batch of the child's reached this profile: the cut is made again over everything the child has done.
-      await enter({ state: 'confirmed', cut: null });
-      continue;
-    }
-    const already = snap.model.items.get(itemKey(p.child, deviceItemId(p.device), 'device'))?.result.state?.fields['removal'];
-    if (already === undefined) {
-      // spec 02 §4: a root holder's device adds `removal: { cut, by: "device" }` to the `device` fact, silently.
-      saved(await f.saveMany([{ vaultOwner: p.child, tierName: 'own', content: { type: 'device', item: deviceItemId(p.device), op: 'edit', set: { removal: { cut, by: 'device' } } } }]));
-    }
-    await publishOwn(db, host.profile, f, host.store);
-    await effect('removalSaved');
-    await enter({ state: 'removed' });
-  }
-
-  // The child's profile goes: the KeyStore (its device key and epoch keys with it), the database, the registry row (so its cursor stops holding the exchange), the escrow.
-  const row = await db.profile(profileId);
-  if (row) {
-    const held = await ports.locks.tryHold(writerLockName(row.device));
-    // The child's writer lock is held by this device's own child pass, or by another tab, only briefly (15 s at most): the destroy waits and the next round tries again.
-    if (held === null) return stop({ status: 'waiting', cause: 'child-busy' });
-    try {
-      try {
-        await ports.keyStoreFor(profileId).destroy();
-      } catch (e) {
-        if (nameOf(e) !== 'Destroyed') throw e; // a repeat after a crash: already gone
-      }
-      await ports.deleteStore(row.device);
-      await removeProfile(db, profileId);
-    } finally {
-      held.release();
-    }
-  }
-  await effect('destroyed');
-  await ks.delete(childProfileKeyName(profileId));
-  await prune(db);
-  // spec 15 §3: when the last child profile on the device is gone, the guardian's lock stops being required (their own choice again). Done here, with the
-  // removal, so no screen has to work it out; it is safe to repeat after a crash.
-  const left = await db.profiles();
-  if (!left.some((x) => x.role === 'child')) for (const g of left) if (g.lockRequired) await updateProfile(db, g.id, { lockRequired: false });
-  // spec 02 §4: a device removal "takes effect once the fact carrying it is in a batch; Fathom requests that batch at once". Asked for last, so a signer that does
-  // not answer never keeps a profile that is already gone; the progress stays until the guardian's batch covers the removal, and a repeat asks again (03 §3 never stacks).
-  const item = await ask(liveFathom(host, signal).requestBatch(), signal);
-  if (item !== null && item.state !== 'signed') return stop(item.state === 'rejected' ? { status: 'refused', detail: 'removal-batch-refused' } : { status: 'waiting', cause: item.state === 'held' ? 'working' : 'signer' });
-  // spec 15 §3 "Set up {name}'s profile again": the old profile and its device are gone; the child's new profile is made now (its progress is written once, a repeat finds it) and replays
-  // from this guardian's profile. A wait or a refusal in it leaves this removal's progress, so the next round comes back here.
-  if (p.again !== null) {
-    const a = p.again;
-    // While the removal waited (for the guardian's batch, say) the person may have made a profile for the child by "Add a child to this device": one profile per child is enough, so
-    // that one stands and this removal ends (a second would be refused as `already-on-device` and leave this removal refused for good).
-    const elsewhere = (await db.profiles()).some((x) => x.person === p.child && x.id !== a.profileId);
-    if (!elsewhere) {
-      if ((await readChildProfileProgress(ks, a.profileId)) === null && (await db.profile(a.profileId)) === null) {
-        const began = await beginChildProfile(host, ports, { child: p.child, label: a.label, platform: a.platform, profileId: a.profileId, inline: true });
-        if (!began.ok) return stop({ status: 'refused', detail: `set-up-again: ${began.reason}` });
-      }
-      const made = await runChildProfile(host, ports, a.profileId, signal);
-      if (made.status !== 'done') return made;
-    }
-  }
-  await ks.delete(removeChildName(profileId));
-  await clearFlow(db, host.profile.id, { kind: 'remove-child', profile: profileId });
-  return { status: 'done' };
+/** The child's vault by the record, and the record's version, as a profile's row keeps them; nothing when the record lists none. */
+export function vaultFor(rec: Pick<FamilyRecord, 'vaults' | 'version'>, child: string): { vault?: string; vaultVersion?: number } {
+  const entry = rec.vaults.find((v) => v.pubkey === child);
+  return entry === undefined ? {} : { vault: entry.vaultId, vaultVersion: rec.version };
 }
 
-/** How many of the device's facts no batch of its valid chain covers yet (spec 03 §3), as `countedContent` counts them: what a removal would drop that the person wrote. */
-function unbatchedCount(snap: Snapshot | null, row: Pick<ProfileRow, 'device' | 'person'>): number {
-  return snap === null ? 0 : unconfirmedCount(snap, row.device, row.person);
-}
-
-/** Whether the accepted record holds the child's 4465 link to this guardian (spec 01 §3). */
-function linkedTo(snap: Snapshot | null, child: string, guardian: string): boolean {
-  const rec = snap?.records.at(-1);
-  const c = rec?.children.find((x) => x.pubkey === child);
-  return c !== undefined && c.links.some((l) => l.guardian === guardian);
+/**
+ * Hands a child's profile the accepted record of the guardian who has it open, as making the profile does, where nothing else brings it: the profile's own copy follows a version that has
+ * been replaced, or one that had lost the child, by which it reads nothing of the family's any more (spec 01 §3, 05 §4). Never an older version than its own, and only to a device the
+ * record lists for the child and that has not been removed.
+ */
+export async function handRecord(from: Pick<SessionHost, 'store' | 'keyStore'> & { snap: Snapshot | null }, to: Fathom, row: Pick<ProfileRow, 'person' | 'device' | 'anchor'>): Promise<void> {
+  const { snap } = from, rec = snap?.records.at(-1), cur = to.snapshot()?.records.at(-1);
+  if (!snap || !rec || !cur || cur.familyId !== rec.familyId || !(rec.devices[row.person] ?? []).includes(row.device)) return;
+  if (removedHere(snap.ledger, row.device)) return; // a record can go on listing a device that has been removed
+  if (snap.records.some((r) => r.eventId === cur.eventId) && cur.children.some((c) => c.pubkey === row.person)) return; // the exchange brings the rest
+  if (rec.version < cur.version || (rec.version === cur.version && rec.eventId >= cur.eventId)) return;
+  const records = await acceptedRecordChain(from.store, from.keyStore, snap);
+  if (records.length === snap.records.length) await to.setFamily({ anchor: row.anchor ?? rec.managing, familyId: rec.familyId, records });
 }
 
 // ---- resetting a child's PIN ---------------------------------------------------------------------------------------------------------------
 
-export type ResetPinResult = { ok: true } | { ok: false; reason: 'no-profile' | 'not-a-child-profile' | 'no-escrow' | 'wrong-key' | 'weak' | 'unsupported' };
+export type ResetPinResult = { ok: true } | { ok: false; reason: 'no-profile' | 'not-a-child-profile' | 'no-escrow' | 'wrong-key' | 'key-lost' | 'weak' | 'busy' | 'unsupported' };
 
 /**
  * A guardian resets a child's lock (spec 15 §3 "A forgotten child PIN is reset by the guardian", 15 §4): the child's KeyStore is opened with the escrowed
  * profile key, whatever the lock, and the profile key is wrapped under the new PIN (6 or more digits; test PINs are 123456) or passphrase, or put back to
- * grace mode (`next: null`). The profile key itself does not change, so nothing sealed under it is touched. The registry row's lock follows.
+ * grace mode (`next: null`). The profile key itself does not change, so nothing sealed under it is touched. The registry row's lock follows, except
+ * when the lock is taken off or a PIN becomes a passphrase: the row is then written first, so a stop in between leaves
+ * a row the right secret can still answer (15 §4). No other tab changes the lock meanwhile (`changingLock`); `busy`: it did not get its turn, so ask again.
+ * The child's key is read and its KeyStore opened only once it has its turn, so neither is held while it waits, and a guardian's profile that locked meanwhile resets nothing.
+ * `key-lost`: the child's own wrapping is gone, so there is nothing to put a lock on (15 §3).
  */
 export async function resetChildPin(
-  ports: Pick<ChildPorts, 'db' | 'openChildKeyStore'>,
+  ports: Pick<ChildPorts, 'db' | 'openChildKeyStore' | 'locks' | 'timers'>,
   guardianKs: KeyStore,
   profileId: string,
   next: { secret: string; kind: 'pin' | 'passphrase' } | null,
@@ -1395,32 +1236,57 @@ export async function resetChildPin(
   const row = await ports.db.profile(profileId);
   if (!row) return { ok: false, reason: 'no-profile' };
   if (row.role !== 'child') return { ok: false, reason: 'not-a-child-profile' };
-  const profileKey = await guardianKs.get(childProfileKeyName(profileId));
-  if (profileKey === null) return { ok: false, reason: 'no-escrow' };
-  let cks: SessionKeyStore | null = null;
   try {
-    try {
-      cks = await ports.openChildKeyStore({ child: { id: profileId }, profileKey });
-    } catch (e) {
-      if (nameOf(e) === 'WrongKey') return { ok: false, reason: 'wrong-key' };
-      throw e;
-    }
-    try {
-      if (next === null) {
-        if (cks.clearPin === undefined) return { ok: false, reason: 'unsupported' };
-        await cks.clearPin();
-      } else {
-        if (cks.setPin === undefined) return { ok: false, reason: 'unsupported' };
-        await cks.setPin(next.secret, next.kind);
+    return await changingLock(ports, profileId, async (): Promise<ResetPinResult> => {
+      const lock = (await ports.db.profile(profileId))?.lock;
+      if (lock === undefined) return { ok: false, reason: 'no-profile' };
+      const profileKey = await guardianKs.get(childProfileKeyName(profileId));
+      if (profileKey === null) return { ok: false, reason: 'no-escrow' };
+      let child: SessionKeyStore | null = null;
+      try {
+        child = await ports.openChildKeyStore({ child: { id: profileId }, profileKey });
+        return await putChildLock(ports.db, child, profileId, lock, next);
+      } catch (e) {
+        if (child === null && nameOf(e) === 'WrongKey') return { ok: false, reason: 'wrong-key' };
+        if (child === null && nameOf(e) === 'KeyLost') return { ok: false, reason: 'key-lost' };
+        throw e;
+      } finally {
+        child?.lock();
+        profileKey.fill(0);
       }
+    });
+  } catch (e) {
+    if (nameOf(e) === 'WeakPin') return { ok: false, reason: 'weak' };
+    if (nameOf(e) === 'Busy') return { ok: false, reason: 'busy' };
+    throw e;
+  }
+}
+
+/** The change itself, on the child's open KeyStore and its row (`lock`: what the row says). Called inside `changingLock`. */
+async function putChildLock(db: DeviceDb, child: SessionKeyStore, profileId: string, lock: ProfileRow['lock'], next: { secret: string; kind: 'pin' | 'passphrase' } | null): Promise<ResetPinResult> {
+  if (next === null) {
+    if (child.clearPin === undefined) return { ok: false, reason: 'unsupported' };
+    await updateProfile(db, profileId, { lock: 'none' });
+    try {
+      await child.clearPin();
     } catch (e) {
-      if (nameOf(e) === 'WeakPin') return { ok: false, reason: 'weak' };
+      await putLockBack(db, profileId, lock, child);
       throw e;
     }
-    await updateProfile(ports.db, profileId, { lock: next === null ? 'none' : next.kind });
     return { ok: true };
-  } finally {
-    cks?.lock();
-    profileKey.fill(0);
   }
+  if (child.setPin === undefined) return { ok: false, reason: 'unsupported' };
+  // A PIN becoming a passphrase writes the row first: a `pin` row's lock screen offers digits only, a `passphrase` row takes anything. With no lock yet the store
+  // goes first, as a row asking for a secret the store does not hold could never be answered.
+  const rowFirst = next.kind === 'passphrase' && lock === 'pin';
+  if (rowFirst) await updateProfile(db, profileId, { lock: next.kind });
+  try {
+    await child.setPin(next.secret, next.kind);
+  } catch (e) {
+    // Only a secret refused as too short is known to have changed nothing. Any other throw can come after the passphrase landed, and the row that says so takes the old PIN too.
+    if (rowFirst && nameOf(e) === 'WeakPin') await updateProfile(db, profileId, { lock });
+    throw e;
+  }
+  if (!rowFirst) await updateProfile(db, profileId, { lock: next.kind });
+  return { ok: true };
 }

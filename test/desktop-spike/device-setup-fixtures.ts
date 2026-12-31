@@ -188,6 +188,7 @@ export class Rig {
     const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: 'Choose your file' }).click()]);
     await chooser.setFiles(seed);
     await page.getByRole('button', { name: 'Restore', exact: true }).click();
+    await page.getByRole('button', { name: 'Restore it', exact: true }).click(); // how old the backup is (05 §9)
     await expect(page.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
     await expect(page.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0, { timeout: 60_000 });
     // Every fact the device holds is on every relay, not just one of them: a device whose set-up screen opens with entries still queued stops sending them until it leaves that screen (docs/m5-desktop-device-setup.md, 7b).

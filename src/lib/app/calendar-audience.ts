@@ -1,5 +1,7 @@
 import { HEX32, HEX64, itemKey, loadKeyRing, newId, parseEpochId, parseFamilyRecord, parseWire, type FamilyRecord, type KeyStore, type SaveRequest, type Snapshot, type VaultEntry, type VerifiedEvent, verifySignedEvent, wireJson } from '../core';
 import { isPlainObject } from '../core/facts/content';
+import { foldedConfigs } from '../core/keys/vault-configs';
+import { currentRootOf } from './tier-rotation';
 import { ask, haltFlow, liveFathom, readRecordSlot, runGuarded, saved, stop, trackedFlow, type ChildPorts, type RecordSlot } from './child-profile';
 import { CALENDAR_AUDIENCE_NAME, CorruptValue, readSealedJson, writeSealedJson } from './key-names';
 import { familyFact, latestRecordEvent, nextRecord, signRecord } from './records';
@@ -150,36 +152,19 @@ export function audienceRecordContent(prev: VerifiedEvent, owner: string, tierId
   return JSON.stringify({ ...raw, version: checked.version, vaults: raw.vaults.map((entry: { pubkey: string; tiers: Record<string, string> }) => entry.pubkey === owner ? { ...entry, tiers: { ...entry.tiers, [`a:${tierId}`]: tierId } } : entry) });
 }
 
-// Match core keyring's current-root rule: a unique highest successor n wins; a tie keeps the signed record root.
-function currentRoot(vault: VaultEntry, roots: Record<string, unknown>): string {
-  let best: { fp: string; n: number }[] = [];
-  for (const [fp, info] of Object.entries(roots)) {
-    if (!HEX64.test(fp) || !isPlainObject(info) || info.current !== true || !Number.isInteger(info.n) || (info.n as number) <= vault.rootN || fp === vault.rootFp) continue;
-    const root = { fp, n: info.n as number };
-    if (!best.length || root.n > best[0]!.n) best = [root]; else if (root.n === best[0]!.n) best.push(root);
-  }
-  return best.length === 1 ? best[0]!.fp : vault.rootFp;
-}
-
 async function configRequest(host: SessionHost, snap: Snapshot, record: FamilyRecord, p: CalendarAudienceProgress, ports: Pick<CalendarAudiencePorts, 'clock'>): Promise<SaveRequest> {
   const vault = record.vaults.find((entry) => entry.pubkey === p.owner && entry.vaultId === p.vaultId)!;
   const state = configState(snap, p.owner, p.vaultId);
   if (state && (state.tombstoned || state.fields.vault !== p.vaultId || !isPlainObject(state.fields.roots) || !isPlainObject(state.fields.tiers))) throw new CorruptValue('vault.config');
-  const roots = state?.fields.roots as Record<string, unknown> | undefined;
   const tiers = { ...(state?.fields.tiers as Record<string, unknown> | undefined) };
   const held = tiers[p.tierId];
   if (held !== undefined && (!isPlainObject(held) || !strings(held.members) || !same([...held.members].sort(), p.members))) throw new Error('audience membership changed; a fixed audience cannot be edited');
-  const configs = new Map<string, unknown>();
-  for (const entry of record.vaults) {
-    const fields = configState(snap, entry.pubkey, entry.vaultId)?.fields;
-    if (fields) configs.set(entry.vaultId, fields);
-  }
-  const ring = await loadKeyRing({ keyStore: host.keyStore, record, vaultConfigs: configs, recipientPerson: host.profile.person, records: snap.records });
+  const ring = await loadKeyRing({ keyStore: host.keyStore, record, vaultConfigs: foldedConfigs(snap), recipientPerson: host.profile.person, records: snap.records });
   try {
-    const selected = ring.writeTier(p.owner, 'audience', p.tierId);
+    const selected = ring.writeTier(p.owner, 'audience', p.tierId, snap.ledger);
     if (!selected) return stop({ status: 'refused', detail: 'no-key' });
     selected.key.fill(0);
-    const rootFp = currentRoot(vault, roots ?? {});
+    const rootFp = currentRootOf(snap, vault);
     tiers[p.tierId] = held ?? { name: `a:${p.tierId}`, members: [...p.members], epochs: [{ id: selected.epochId, root_fp: rootFp }] };
   } finally { ring.close(); }
   return { vaultOwner: p.owner, tierName: 'private', content: { type: 'vault.config', item: p.vaultId, op: state ? 'edit' : 'create', set: state ? { tiers } : {

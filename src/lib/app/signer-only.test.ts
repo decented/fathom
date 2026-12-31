@@ -3,7 +3,8 @@ import { addChild, familyWorld, SAM } from '../../../test/fakes/family-world';
 import { deviceItemId } from '../core/facts/fields';
 import { newDeviceKey } from '../core/events/fact-event';
 import type { Snapshot } from '../core/pipeline/rebuild';
-import { readDeviceKey } from './key-names';
+import { DEVICE_REMOVAL_NAME, readDeviceKey, writeSealedJson } from './key-names';
+import { rootsApartName } from '../core/keys/roots-read';
 import { rootKeyName } from '../core/keys/keyring';
 import { tierKey } from '../core/keys/vault';
 import { sealFact } from '../core/events/seal';
@@ -53,7 +54,7 @@ describe('signer-only profiles', () => {
     await s.close();
   });
 
-  it('a marked profile drops every root and tier key it holds and reads nothing of the family afterwards', async () => {
+  it('a marked profile drops every root and tier key it holds, also a root that a removal has only made and one that nothing named, and reads nothing of the family afterwards', async () => {
     const w = familyWorld();
     const row = await w.setUpGuardian(undefined, { lock: false });
     const s = await w.open(w.main.runtime, row);
@@ -70,10 +71,17 @@ describe('signer-only profiles', () => {
     const marked = await f.save({ vaultOwner: row.person, tierName: 'family', content: { type: 'device', item: deviceItemId(device), op: 'edit', set: { signer_only: true } } });
     expect(marked.ok).toBe(true);
     expect(isSignerOnly(f.snapshot(), device)).toBe(true);
+    // Not on the vault's list of roots yet; a step that can't be read hides no other.
+    const made = 'ed'.repeat(32), held = () => s.withHost((h) => h.keyStore.get(rootKeyName(mine.vaultId, made)));
+    await s.withHost(async (h) => { await h.keyStore.put(rootKeyName(mine.vaultId, made), new Uint8Array(32).fill(7)); await writeSealedJson(h.keyStore, DEVICE_REMOVAL_NAME, { v: 1, device: 'c1'.repeat(32), confirmed: true, vaults: [{ vaultId: 'unread' }, { vaultId: mine.vaultId, owner: row.person, fp: made, n: 2, locked: true, configured: false, hello: false }], record: null, stay: [], sentFirst: true }); });
+    const apart = 'fa'.repeat(32), names = [rootKeyName(mine.vaultId, apart), rootsApartName(mine.vaultId)], left = () => s.withHost(async (h) => (await Promise.all(names.map((n) => h.keyStore.get(n)))).map((x) => x !== null));
+    await s.withHost(async (h) => { await h.keyStore.put(names[0]!, new Uint8Array(32).fill(8)); await h.keyStore.put(names[1]!, new TextEncoder().encode(JSON.stringify([apart]))); });
+    expect(await held()).not.toBeNull(); expect(await left()).toEqual([true, true]);
     const asked: string[] = [];
     const outcome = await s.withHost((host) => convertToSignerOnly(host, { confirm: async (r) => (asked.push(r.kind), true) }, 1, new AbortController().signal));
     expect(outcome.status).not.toBe('refused');
     expect(asked).toEqual([]);
+    expect(await held()).toBeNull(); expect(await left()).toEqual([false, false]);
     expect(s.fathom().canReadEpoch(mine.tiers['private']!, first)).toBe(false);
     expect(s.fathom().canReadEpoch(mine.tiers['family']!, first)).toBe(false);
     await s.close();

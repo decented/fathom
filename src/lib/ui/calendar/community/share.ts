@@ -1,6 +1,6 @@
 import { sha256 } from '@noble/hashes/sha2.js';
-import { HEX32, itemKey, toHex, utf8, type SaveRequest, type Snapshot } from '../../../core';
-import { addDays, seriesEnd, wallToInstant, type CalendarEvent, type CalendarTime, type EventOverride } from '../../../core/calendar';
+import { compareFacts, HEX32, itemKey, toHex, utf8, type SaveRequest, type Snapshot } from '../../../core';
+import { dayAfter, seriesEnd, wallToInstant, type CalendarEvent, type CalendarTime, type EventOverride } from '../../../core/calendar';
 import type { CommunityEvent } from '../../../core/calendar/community';
 import { PCAL_ENTRY_KIND } from '../../../core/calendar/pcal-wire';
 import { communityCaptureFields } from '../../../core/calendar/community-capture';
@@ -9,7 +9,7 @@ import {
   AUTO_COPIES_MAX, communityAddress, versionChanged,
   type CommunityView, type CopyLink, type Follow, type ShareRule,
 } from '../../../app/communities';
-import { validCalendarValues, type CalendarValues } from '../requests';
+import { eventTier, validCalendarValues, type CalendarValues } from '../requests';
 
 // Sharing a followed community calendar with chosen children (spec 09 §13, C.1 to C.5; docs/cal-share-with-children.md). This file is the pure part: the three keys that identify a
 // copy (the follow address, the source address and the change hash) as small functions, so a private follow can supply its own, and the planner that says what to do about each event of
@@ -83,6 +83,10 @@ export const contentOf = (event: Pick<CalendarEvent, 'summary' | 'start' | 'end'
   overrides: overridesOf(event.overrides),
 });
 
+/** What a family event holds, its lapsed changes included: whether a copy was edited is judged on what was written, not on what is drawn. */
+export const heldContent = (detail: Pick<CalendarEventDetail, 'event' | 'lapsed'>): CopyContent =>
+  contentOf(detail.lapsed.length > 0 ? { ...detail.event, overrides: [...(detail.event.overrides ?? []), ...detail.lapsed] } : detail.event);
+
 // ---- from a community event to a family event ------------------------------------------------------------------------------------------
 
 const PLACEHOLDER_AUDIENCE = '0'.repeat(32);
@@ -127,8 +131,12 @@ export function sourceContentHash(event: CommunityEvent): string | undefined {
   return values ? copyHash({ ...valuesContent(values), overrides: copyOverrides(event) }) : undefined;
 }
 
-/** The item id of one override of a copy: deterministic, so two devices make the same one, and never another copy's. */
-export const copyOverrideId = (event: string, recurrenceId: string): string => toHex(sha256(utf8(`fathom-copy-override:${event}|${recurrenceId}`))).slice(0, 32);
+/**
+ * The item id of one override of a copy: deterministic, so two devices make the same one, and never another copy's. A deleted item can never be made again, so a change that comes back
+ * for the same date takes a further id, worked out from the one that was deleted. So does one whose change stayed behind in a tier the copy has left.
+ */
+export const copyOverrideId = (event: string, recurrenceId: string, deleted?: string): string =>
+  toHex(sha256(utf8(`fathom-copy-override:${event}|${recurrenceId}${deleted === undefined ? '' : `|${deleted}`}`))).slice(0, 32);
 
 const overrideSet = (o: CopyOverride): Record<string, unknown> => {
   const { recurrenceId: _id, ...fields } = o;
@@ -137,20 +145,25 @@ const overrideSet = (o: CopyOverride): Record<string, unknown> => {
 
 /** The `cal.override` creates for a new copy of a private series, sealed in the copy's audience. */
 export function overrideCreates(owner: string, event: string, tier: string, overrides: readonly CopyOverride[] | undefined): SaveRequest[] {
-  return (overrides ?? []).map((o) => ({ vaultOwner: owner, tierName: 'audience', tierId: tier, content: { type: 'cal.override', item: copyOverrideId(event, o.recurrenceId), op: 'create', set: { event_id: event, recurrence_id: o.recurrenceId, ...overrideSet(o) } } }));
+  return (overrides ?? []).map((o) => overrideCreate(owner, event, tier, o, copyOverrideId(event, o.recurrenceId)));
 }
+
+const overrideCreate = (owner: string, event: string, tier: string, o: CopyOverride, item: string): SaveRequest =>
+  ({ vaultOwner: owner, tierName: 'audience', tierId: tier, content: { type: 'cal.override', item, op: 'create', set: { event_id: event, recurrence_id: o.recurrenceId, ...overrideSet(o) } } });
 
 /**
  * The override changes that bring a copy of a private series in step with its source: an edit of the live override for a date that changed, a create for a new one, a tombstone for one the
- * source no longer has. `guards` are the accepted facts of each override touched, so a guardian's change made meanwhile refuses the save.
+ * source no longer has. `guards` are the accepted facts of each override touched, so a guardian's change made meanwhile refuses the save. A change that stayed behind in another tier than the copy's `tier`, when
+ * the copy moved, is as good as absent: the copy's readers don't get it, and a change to it would be refused (06 §3). It stays in the series' list of what was left out.
  */
 export function overrideChanges(snap: Snapshot, owner: string, event: string, tier: string, wanted: readonly CopyOverride[] | undefined): { requests: SaveRequest[]; guards: { vaultOwner: string; item: string; type: 'cal.override'; factIds: string[] | null }[] } {
-  const live = new Map<string, { item: string; fields: Readonly<Record<string, unknown>>; factIds: string[] }>();
+  const live = new Map<string, { item: string; fields: Readonly<Record<string, unknown>>; factIds: string[]; last: { l: string; id: string } }>();
   for (const m of snap.model.items.values()) {
     const state = m.result.state;
-    if (m.vaultOwner !== owner || m.type !== 'cal.override' || !state || state.tombstoned || state.fields.event_id !== event || typeof state.fields.recurrence_id !== 'string') continue;
-    const rid = state.fields.recurrence_id, old = live.get(rid);
-    if (!old || m.item > old.item) live.set(rid, { item: m.item, fields: state.fields, factIds: [...state.factIds] });
+    if (m.vaultOwner !== owner || m.type !== 'cal.override' || !state || state.tombstoned || state.fields.event_id !== event || typeof state.fields.recurrence_id !== 'string' || eventTier(snap, owner, m.item, 'cal.override') !== tier) continue;
+    // Of two for one date, the one the calendar draws: the last changed.
+    const rid = state.fields.recurrence_id, old = live.get(rid), last = { l: state.lastL, id: state.factIds.at(-1)! }, order = old ? compareFacts(old.last, last) : -1;
+    if (!old || order < 0 || (order === 0 && m.item > old.item)) live.set(rid, { item: m.item, fields: state.fields, factIds: [...state.factIds], last });
   }
   const requests: SaveRequest[] = [], guards: { vaultOwner: string; item: string; type: 'cal.override'; factIds: string[] | null }[] = [];
   const want = new Map((wanted ?? []).map((o) => [o.recurrenceId, o]));
@@ -167,9 +180,11 @@ export function overrideChanges(snap: Snapshot, owner: string, event: string, ti
       requests.push({ vaultOwner: owner, tierName: 'audience', tierId: tier, content: { type: 'cal.override', item: old.item, op: 'edit', set: patch } });
       guards.push({ vaultOwner: owner, item: old.item, type: 'cal.override', factIds: old.factIds });
     } else {
-      const id = copyOverrideId(event, rid);
-      if (snap.model.items.get(itemKey(owner, id, 'cal.override'))?.result.state) continue; // a deleted override is not made again
-      requests.push(...overrideCreates(owner, event, tier, [o]));
+      const stateOf = (item: string) => snap.model.items.get(itemKey(owner, item, 'cal.override'))?.result.state;
+      let id = copyOverrideId(event, rid);
+      for (let state = stateOf(id); state && (state.tombstoned || eventTier(snap, owner, id, 'cal.override') !== tier); state = stateOf(id)) id = copyOverrideId(event, rid, id);
+      if (stateOf(id)) continue; // the id is in use by something this does not read as this date's change
+      requests.push(overrideCreate(owner, event, tier, o, id));
       guards.push({ vaultOwner: owner, item: id, type: 'cal.override', factIds: null });
     }
   }
@@ -211,7 +226,7 @@ export function lastEndMs(event: Pick<CalendarEvent, 'eventId' | 'summary' | 'st
 /** When a community event ends (ms): a date event's end is NIP-52's exclusive date; an event with no end ends when it starts. A private series ends with its last occurrence, and never when open-ended or unknown. */
 export function sourceEndMs(event: CommunityEvent): number {
   if (event.entry?.rrule !== undefined) return lastEndMs(event.entry) ?? Infinity;
-  if (event.allDay) return Date.parse(`${event.endDate ?? addDays(event.startDate, 1)}T00:00:00Z`);
+  if (event.allDay) return Date.parse(`${event.endDate ?? dayAfter(event.startDate)}T00:00:00Z`);
   return (event.endSeconds ?? event.startSeconds) * 1000;
 }
 
@@ -246,7 +261,7 @@ export function familyCopies(snap: Snapshot, viewer: string, access: CalendarAcc
     const state = snap.model.items.get(itemKey(detail.owner, detail.id, 'cal.event'))?.result.state;
     const source = state?.fields.source;
     if (!state || state.tombstoned || typeof source !== 'string' || !HEX32.test(source)) continue;
-    out.push({ owner: detail.owner, id: detail.id, tierId: detail.tierId, source, detail, hash: copyHash(contentOf(detail.event)), factIds: [...state.factIds] });
+    out.push({ owner: detail.owner, id: detail.id, tierId: detail.tierId, source, detail, hash: copyHash(heldContent(detail)), factIds: [...state.factIds] });
   }
   return out;
 }
@@ -290,10 +305,12 @@ export type PlanAction =
   | { kind: 'create'; event: CommunityEvent; address: string; source: string; id: string; hash: string }
   | { kind: 'update'; event: CommunityEvent; address: string; hash: string; link: CopyLink; copy: FamilyCopy }
   | { kind: 'withdraw'; link: CopyLink; copy: FamilyCopy }
+  /** The copy already says what the organiser says (another of the guardian's devices saw to it): only this device's link is brought up to date. */
+  | { kind: 'same'; event: CommunityEvent; address: string; hash: string; link: CopyLink; copy: FamilyCopy }
   | { kind: 'adopt'; event: CommunityEvent; address: string; hash: string; copy: FamilyCopy; source: string };
 
 export interface SharePlan {
-  /** What can be done now without asking: copies, updates, withdrawals, links to adopt. In automatic mode this is all of it; in check-first mode only withdrawals and adoptions. */
+  /** What can be done now without asking: copies, updates, withdrawals, links to adopt or bring up to date. In automatic mode this is all of it; in check-first mode no copy and no update. */
   actions: PlanAction[];
   /** What waits for the guardian (check-first mode). */
   waiting: WaitingItem[];
@@ -333,7 +350,8 @@ export interface PlanInput {
 
 export const EMPTY_PLAN: SharePlan = { actions: [], waiting: [], already: [], capped: false };
 
-const skipped = (rule: ShareRule, address: string, hash: string): boolean => rule.skips.some((s) => s.address === address && s.hash === hash);
+/** The version of an event the guardian last skipped, or pressed "Keep mine" on, since its copy was last made or changed. */
+const skippedHash = (rule: ShareRule, address: string): string | undefined => rule.skips.find((s) => s.address === address)?.hash;
 
 /**
  * What to do about each event of a follow (C.3, C.4). Pure: the caller decides when it may run (after a complete read only, and not while edits are held).
@@ -366,8 +384,12 @@ export function planShare(input: PlanInput): SharePlan {
     if (link) {
       const copy = inFamily(link.owner, link.event);
       if (!copy) continue; // deleted or unreadable: what the guardian did stays done
-      const changed = link.sourceHash !== undefined ? link.sourceHash !== hash : versionChanged(link, event);
-      if (!changed || skipped(rule, address, hash)) continue;
+      if (link.auto === true && copy.hash === hash && (link.copiedHash !== hash || link.sourceHash !== hash)) { plan.actions.push({ kind: 'same', event, address, hash, link, copy }); continue; }
+      // Compared with the version the guardian last decided on: the one they kept theirs against, else the one the copy was made from.
+      const decided = skippedHash(rule, address) ?? link.sourceHash;
+      if (!(decided !== undefined ? decided !== hash : versionChanged(link, event))) continue;
+      // The organiser went back to what the copy says: there is nothing to do or to ask.
+      if (copy.hash === hash) continue;
       const unedited = link.auto === true && link.copiedHash !== undefined && copy.hash === link.copiedHash;
       if (rule.mode === 'auto') { if (unedited) plan.actions.push({ kind: 'update', event, address, hash, link, copy }); } else plan.waiting.push({ kind: unedited ? 'update' : 'review', address, title, hash, copy: { owner: link.owner, event: link.event } });
       continue;
@@ -377,7 +399,7 @@ export function planShare(input: PlanInput): SharePlan {
     if (own) { plan.actions.push({ kind: 'adopt', event, address, hash, copy: own, source: key }); continue; }
     const other = family.find((c) => c.owner !== viewer && c.source === key);
     if (other) { plan.already.push({ address, title, owner: other.owner, children: other.detail.audience ? other.detail.audience.filter((p) => p !== other.owner) : null }); continue; }
-    if (deleted.has(id) || skipped(rule, address, hash)) continue;
+    if (deleted.has(id) || skippedHash(rule, address) === hash) continue;
     if (autos >= AUTO_COPIES_MAX) { plan.capped = true; continue; }
     if (rule.mode === 'auto') { plan.actions.push({ kind: 'create', event, address, source: key, id, hash }); autos++; } else { plan.waiting.push({ kind: 'new', address, title, hash }); }
   }

@@ -15,9 +15,9 @@
     return shell.ordinary(async () => {
       const profile = shell.snap.profile;
       const ks = profile ? shell.keyStore(profile.id) : null;
-      const db = shell.db;
-      if (!profile || !ks || !db) return 'lock.form.error';
-      const r = await setLock(ks, db, profile.id, v.next, v.kind);
+      const db = shell.db, across = shell.lockChange;
+      if (!profile || !ks || !db || !across) return 'lock.form.error';
+      const r = await setLock(ks, db, profile.id, v.next, v.kind, across);
       if (!r.ok) return r.reason === 'weak' ? (v.kind === 'pin' ? 'lock.form.weakPin' : 'lock.form.weakPassphrase') : r.reason === 'busy' ? 'lock.form.busy' : 'lock.form.error';
       await shell.refreshProfile();
       await onset();

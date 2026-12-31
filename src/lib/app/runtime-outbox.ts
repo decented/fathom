@@ -1,4 +1,4 @@
-import { worseKeysWaiting, type KeysWaiting } from './keys-waiting';
+import { worseKeysWaiting, type KeysRefused, type KeysWaiting } from './keys-waiting';
 import type { MediaQueueHold } from '../views/sync-queue';
 import type { BlobFetchTransport } from './blob-fetch';
 import type { MediaFetchResult, MediaFetchRefusal } from './runtime-media-fetch';
@@ -8,7 +8,7 @@ import { createLazyRuntimeAction } from './lazy-runtime-action';
 import { loadRuntimeFactRepair } from './runtime-fact-repair-loader';
 import { loadRuntimeMediaRepair } from './runtime-media-repair-loader';
 import { captureMediaRepairPermission, emptyMediaRepairProgress, type MediaRepairOptions, type ExplicitMediaRepairOperation, type ExplicitMediaRepairResult } from './media-repair';
-import { captureFactRepairPermission, type FactRepairOptions, type ExplicitFactRepairOperation, type ExplicitFactRepairResult } from './fact-repair';
+import { captureFactRepairPermission, factRepairRan, type FactRepairOptions, type ExplicitFactRepairOperation, type ExplicitFactRepairResult } from './fact-repair';
 import { openingAborted } from '../core/opening';
 import type { FactComparisonOptions, FactComparisonTransport, ExplicitFactComparisonOperation } from './fact-comparison';
 import { createRuntimeFactComparison } from './runtime-fact-comparison';
@@ -24,10 +24,12 @@ import type { ExplicitFiniteReceiveOperation } from './finite-receive';
 import { createRuntimeFiniteReceive, type RuntimeFiniteReceivePorts, type RuntimeReceiveTransport } from './runtime-finite-receive';
 import { pageStop, type PageStop } from './catch-up-stop';
 import type { PagingProgress } from './catch-up-paging';
-import { createSessionOutboxLifecycle } from './session-outbox-lifecycle';
+import type { NoticesRead } from './notice-reading';
+import { appHidden, createSessionOutboxLifecycle } from './session-outbox-lifecycle';
 import type { Environment, Timers } from './runtime-ports';
 import type { LiveRelayState, RelayCheck, SyncLaneState, SyncNetworkState, SyncTransportStatus } from './sync-status';
-import type { IdentityInboxResult, InboxProgress } from './identity-inbox';
+import type { LookOperation, LookPorts, LookResult } from './look-for-sync';
+import type { IdentityInboxResult, InboxLook, InboxPress, InboxProgress } from './identity-inbox';
 import type { IdentityWrapHooks } from './wrap-router';
 import type { EndpointCodec } from '../core/sync/outbox';
 import type { OutboxMediaPolicy } from '../core/sync/outbox-session';
@@ -37,6 +39,8 @@ export type RuntimeNetworkTransport = RuntimeReceiveTransport & Partial<FactComp
 /** Private composition services. Public session commands accept none of these. */
 export interface RuntimeOutboxLeasePorts {
   current(): Fathom | null;
+  /** Spec 01 §4 "Resuming, in detail": a restore is finishing. The lease then only receives (catch-up, live, the identity inbox without its hooks): nothing is published or repaired, no media moves. */
+  receiveOnly?(): boolean;
   retireMedia?(): void;
   mediaChoice?(core: Fathom): boolean;
   /** Spec 05 §6 (M4 task 8): the media fetch pass's providers. Without them the lease fetches nothing. */
@@ -46,6 +50,8 @@ export interface RuntimeOutboxLeasePorts {
     arrived(hashes: readonly string[]): void; failed(sha256: string): void; done(sha256: string): void;
   };
   clock: Clock;
+  /** Milliseconds on a clock nobody can set: a reading of the family's facts grows old by this one too (spec 04 §5). */
+  monotonic?(): number;
   timers: Timers;
   env: Environment;
   load(attachment: OutboxTransportAttachment): Promise<RuntimeNetworkTransport>;
@@ -66,15 +72,28 @@ export interface RuntimeOutboxLeasePorts {
    * `identityHooks` the inbox does not run (a child's profile, or a Runtime with no signer). */
   identityProgress?: { read(): Promise<unknown>; write(value: InboxProgress): Promise<void> };
   identityHooks?(core: Fathom): IdentityWrapHooks;
+  /** A pass of the identity inbox has ended with the signer answering, and a relay read (`InboxLook.read`). */
+  inboxRead?(): void;
   /** The session's signer as the identity inbox sees it: connected or not (with none, nothing is counted against a wrap), and when it was last paired, and
    * last pressed for (a person's "Open My Signet"). */
-  identitySigner?: { connected(): boolean; pairedAt(): number | null; pressedAt(): number | null };
+  identitySigner?: { connected(): boolean; pairedAt(): number | null; pressedAt(): number | null; /** The person's press to have what waits opened. */ waitingFor?(): InboxPress | null };
   /** spec 05 §1 (2 -> 1, M4 task 11b): this device switched the family back to mode 1 and still owes the farewell to the relays it left (`wanted`); the publish
    * lane runs for that alone, and stops once `done(true)` is reported. */
   farewell?: { wanted(): boolean; done(done: boolean): void };
   /** Spec 05 §6 paged catch-up (M4 task 12a): its saved per-relay cursors (a sealed KeyStore value). Without it the live lane does not page. */
   pagingProgress?: { read(): Promise<unknown>; write(value: PagingProgress): Promise<void> };
 }
+/** Spec 02 §2: what a catch-up pass read while a restore is finishing, under the accepted record `record`. `through`: the relays whose every fact this device may ask for was fetched, asked
+ * under the authors and tiers that still hold when the pass ends. That says what was looked at, never that a relay had everything. `reading`: relays with more pages to come, read on at once.
+ * `inbox`: the wraps to this person's identity were read and opened as far as they can be. */
+export interface RestoreReading { readonly record: string; readonly through: readonly string[]; readonly reading: readonly string[]; readonly inbox: boolean; readonly more: boolean;
+  /** The relays that did not answer to the end for the messages to the person's identity, whether or not their facts were read. */
+  readonly hidden: readonly string[];
+  /** The relays that were read, but couldn't give all of what one device wrote in one second (spec 05 §6): not in `through`. */
+  readonly part: readonly string[] }
+/** Spec 02 §2: one pass of the identity inbox while a restore is finishing. `opened`: every wrap found was opened ('more': others wait for the next pass; false: one the signer has not answered
+ * for, say). `unread`: the relays that refused or did not answer to the end. `reading`: those with pages left. */
+export interface RestoreInbox { readonly opened: boolean | 'more'; readonly unread: readonly string[]; readonly reading: readonly string[] }
 /** How one relay's Negentropy catch-up ended: in agreement (and its fetch at EOSE); compared but the fetch did not finish; not usable for want of NIP-77 (a refusal,
  * a protocol error or no answer); bounded by the comparison's own limits; or not run this time (busy, cancelled, a dropped connection). */
 export type CatchUpVerdict = 'agreed' | 'incomplete' | 'unsupported' | 'partial' | 'skipped' | 'slow';
@@ -95,31 +114,45 @@ export interface LiveLanePorts {
   synced(): void;
   /** This device's key (the device-wrap filter). */
   device: string;
+  /** While true the lane reads each relay right through, pass after pass, and reports each pass (`readThrough`). */
+  receiveOnly?(): boolean;
+  readThrough?(reading: RestoreReading): void;
+  /** When the family's facts were last read up to the present, or null while they have not been since the lane started or lost every relay (spec 04 §5 "Facts before sending"). `behind`: the
+   * devices whose own facts haven't come to an end, which get none of this device's keys until they have. `part`: those that were read but for the rest of a crowded second (05 §6): only said. */
+  factsRead?(atSec: number | null, behind?: readonly string[], part?: readonly string[]): void;
   /** Catch-up of one configured relay on the ingress lane (queued in turn): 'agreed' when Negentropy finished with peer-reported agreement. */
-  catchUp(relayIndex: number, signal: AbortSignal): Promise<CatchUpVerdict>;
+  /** `named`: told how many facts the relay named, when not all of them were fetched. */
+  catchUp(relayIndex: number, signal: AbortSignal, named?: (count: number) => void): Promise<CatchUpVerdict>;
   /** Spec 05 §6 paged catch-up (M4 task 12a): one page of family facts from one relay on the ingress lane (queued in turn), each wire shown to `observe` once
    * the Core took it: 'read' when the page ended at EOSE or its event limit, 'cut' when a bound (queue, bytes, frames) ended it (read down to the oldest event
    * taken, if any), null otherwise. With the cursors it resumes from. Absent: no paging. */
   paging?: {
-    page(relayIndex: number, window: { since: number; until?: number; limit: number }, observe: (wires: readonly string[]) => void, signal: AbortSignal): Promise<PageStop>;
+    page(relayIndex: number, window: { since: number; until?: number; limit: number; authors?: readonly string[]; counters?: readonly number[] }, observe: (wires: readonly string[]) => void, signal: AbortSignal): Promise<PageStop>;
     progress: { read(): Promise<unknown>; write(value: PagingProgress): Promise<void> };
   };
   /** A catch-up pass over `relays` configured relays ended; `complete` when every relay finished with agreement. */
   caughtUp(complete: boolean, relays: number): void;
   /** Spec 05 §6 (task 12a): catch-up finished with one relay: when it finished reading it (null: not this time; the last time stands) and whether it is paged.
    * Relays not among `configured` are dropped from the panel. */
-  checked?(endpoint: string, check: { checkedAtSec: number | null; paged: boolean }, configured: readonly string[]): void;
+  checked?(endpoint: string, check: { checkedAtSec: number | null; paged: boolean; noNotices?: boolean }, configured: readonly string[]): void;
   /** Per-relay live state for the panel. */
   relays(states: ReadonlyMap<string, LiveRelayState>): void;
+  /** Key deliveries this device holds but could not take in because its store is too large (05 §6); null once none is left. */
+  keysRefused?(why: KeysRefused | null): void;
+  /** The devices whose keys this device holds back beside different ones (04 §5); none once they are taken in or dropped. */
+  keysHeld?(devices: readonly string[]): void;
   /** Device-setup material addressed to this device (task 6); the 1059 router offers a wrap no other receiver opened. */
   deviceSetupWrap?(wire: string, signal: AbortSignal): Promise<boolean>;
-  /** Spec 05 §6: one pass of the identity inbox on the ingress lane (queued in turn); false when it did not run to the end (refused, or the signer stopped it). */
-  inbox?(signal: AbortSignal, pressed?: boolean): Promise<boolean>;
+  /** Spec 05 §6: one pass of the identity inbox on the ingress lane (queued in turn); false when it did not run to the end (refused, or the signer stopped it), 'more' when it opened some
+   * and left others for the next pass. While a restore is finishing it also names the relays not read to the end (`RestoreInbox`). */
+  inbox?(signal: AbortSignal, pressed?: boolean): Promise<boolean | RestoreInbox>;
   onError(error: unknown): void;
 }
 /** changed() is called on every drive and must be idempotent; nudge() is Sync now (catch up again); pressed() is a person's press to ask the signer: the press's
  * own inbox pass, then a catch-up. */
-export interface LiveLane { start(): void; changed(): void; nudge?(): void; pressed?(): void; close(): Promise<void> }
+export interface LiveLane { start(): void; changed(): void; nudge?(): void; pressed?(): void; close(): Promise<void>;
+  /** Whether the notices of removals of every device are read on every relay, as things stand now (spec 04 §5). A lane that says nothing about them has none to wait for. */
+  notices?(): NoticesRead }
 /** The live lane body, imported on first start so it stays out of the initial chunk. */
 export function lazyLiveLane(ports: LiveLanePorts): LiveLane {
   let inner: LiveLane | null = null, closed = false, loading: Promise<void> | null = null;
@@ -131,6 +164,7 @@ export function lazyLiveLane(ports: LiveLanePorts): LiveLane {
     changed() { inner?.changed(); },
     nudge() { inner?.nudge?.(); },
     pressed() { inner?.pressed?.(); },
+    notices: () => inner?.notices?.() ?? { read: false, behind: [] },
     close() { closed = true; return (loading ?? Promise.resolve()).then(() => inner?.close()); },
   };
 }
@@ -138,6 +172,10 @@ export interface RuntimeOutboxLease {
   state(): SyncTransportStatus;
   mediaHolds(revision: string): readonly MediaQueueHold[];
   subscribe(listener: (status: SyncTransportStatus) => void): () => void;
+  /** The last catch-up pass while a restore is finishing; null before one has ended, or once the lane has stopped or the record moved on. */
+  restoreReading(): RestoreReading | null;
+  /** Called after each such pass. */
+  subscribeRestoreReading(listener: () => void): () => void;
   /** Publish now: clears a Settings stop and nudges a running publish lane. */
   request(): void;
   /** A person's press to ask the signer (`session.retry`, 01 §2): a running live lane runs the press's own identity inbox pass (the freed wraps it holds, before
@@ -145,10 +183,17 @@ export interface RuntimeOutboxLease {
   catchUpNow(): void;
   /** A device removal's own staging found a rotation's keys waiting (04 §6). The line shows at once, the worse answer stays, and the publish lane's next report settles it. */
   raiseKeysWaiting(why: KeysWaiting): void;
-  receive(): ExplicitFiniteReceiveOperation;
+  /** One finite receive: an explicit one, or one page of the window given, each wire shown to `observe` once the Core took it. */
+  receive(options?: RuntimeFiniteReceivePorts['options'], observe?: RuntimeFiniteReceivePorts['observe']): ExplicitFiniteReceiveOperation;
+  /** Whether what the family has written was read since the live lane started or lost its relays, and lately (spec 04 §5): the rule this device's own keys wait behind. `behind`: the devices whose
+   * own facts have no end. */
+  familyRead(): { readonly read: boolean; readonly behind: readonly string[]; readonly part: readonly string[] };
   compare(options: FactComparisonOptions): ExplicitFactComparisonOperation;
+  /** Spec 05 §1 "Look for it now": one look for a newer family record on the relays of the last version with sync on, while sync is off. Only a person's press calls it. */
+  look(codec: LookPorts['codec']): LookOperation;
   fetchMissing(options: MissingFactFetchOptions): ExplicitMissingFactFetchOperation;
-  repair(options: FactRepairOptions): ExplicitFactRepairOperation;
+  /** `relay`: which configured relay, in canonical order; omitted, the first. */
+  repair(options: FactRepairOptions, relay?: number): ExplicitFactRepairOperation;
   repairMedia(options: MediaRepairOptions): ExplicitMediaRepairOperation;
   /** Scheduler round: run the weekly repair pass when it is due (spec 05 §6). */
   repairIfDue(): void;
@@ -172,8 +217,10 @@ type Deferred = ReturnType<typeof deferred<void>>;
  * publish and live are standing owners; ingress and media run queued one-shot operations. */
 type LaneName = 'publish' | 'live' | 'ingress' | 'media';
 const LANES: readonly LaneName[] = ['publish', 'live', 'ingress', 'media'];
-type Kind = 'outbox' | 'live' | 'receive' | 'compare' | 'fetch' | 'repair' | 'media-repair' | 'media-fetch' | 'inbox';
-type Actual = LiveLane & { mediaHolds?(revision: string): readonly MediaQueueHold[] };
+type Kind = 'outbox' | 'live' | 'receive' | 'compare' | 'fetch' | 'repair' | 'media-repair' | 'media-fetch' | 'inbox' | 'look';
+type Actual = LiveLane & { mediaHolds?(revision: string): readonly MediaQueueHold[]; repairLocks?(answered: Set<string>): Promise<boolean> };
+/** How long the live lane's last reading of the family's facts counts: three of its five-minute rounds. After that (a computer that slept, say) keys wait for the next (spec 04 §5). */
+const FACTS_FRESH_SEC = 15 * 60;
 interface State {
   ports: RuntimeOutboxLeasePorts;
   closed: boolean;
@@ -202,19 +249,39 @@ interface State {
   /** The live lane's per-relay state and catch-up/repair times (spec 05 §6). */
   relays: Map<string, LiveRelayState>;
   lastCatchUpAtSec: number | null;
+  /** What the live lane last said of the family's facts (`factsRead`); it counts only while that lane runs, so a pause or a return is a gap. */
+  factsRead: { readonly owner: Owner; readonly atSec: number; readonly atMs: number; readonly behind: ReadonlySet<string>; readonly part: readonly string[] } | null;
+  /** `familyRead` said no since: whoever asked looks again at the next yes. */
+  askedInVain: boolean;
   /** Spec 05 §6 (task 12a): per relay, the last finished catch-up read and whether it is paged (this session). */
-  checks: Map<string, { checkedAtSec: number | null; paged: boolean }>;
+  checks: Map<string, { checkedAtSec: number | null; paged: boolean; noNotices: boolean }>;
   lastRepairAtSec: number | null;
+  /** The weekly repair's root locks (spec 05 §6): when every relay had last answered for each, what has been answered for since, and whether the publish lane is at it. */
+  lastLockRepairAtSec: number | null;
+  locksAnswered: Set<string>;
+  repairingLocks: boolean;
   /** The publish lane's gift-wrap staging blocker for the panel (spec 05 §5). */
   wrapBlocker: 'record-too-large' | null;
   /** A rotation's keys may not have reached the family's devices (04 §6), for the panel. */
   keysWaiting: KeysWaiting | null;
+  /** Keys sent to this device it could not take in, for its own size (05 §6): the live lane's to say, as `keysWaiting` is the publish lane's. For the panel. */
+  keysRefused: KeysRefused | null;
   /** Every configured relay asks an identity connection for AUTH (spec 05 §6), for the panel. */
   identityRefused: boolean;
   /** The identity inbox's "Opening {opened} of {total}" while it opens wraps through the signer (spec 05 §6). */
   inbox: { opened: number; total: number } | null;
+  /** Messages waiting there until the person presses to have them opened (05 §5). */
+  messagesWaiting: number;
+  /** The devices whose keys are held back here (04 §5): the live lane's to say. */
+  keysHeld: readonly string[];
+  /** This device's own keys wait until the family's facts are read (04 §5): the publish lane's to say. */
+  ownKeysWait: boolean;
+  /** Some keys are left out of what this device sends, as a device takes 256 of a tier (04 §5): the publish lane's to say. */
+  keysLeftOut: boolean;
   /** The identity inbox's wires of wraps the signer gave no answer for (`IdentityInboxPorts.kept`), kept for this lease's life. */
   kept: Map<string, string>;
+  reading: RestoreReading | null;
+  readers: Set<() => void>;
   /** Configured relays covered by the last finished catch-up pass (complete or not); the repair pass waits for one. */
   caughtUpRelays: number;
   owners: Set<Owner>;
@@ -262,6 +329,7 @@ export function createRuntimeOutboxCoordinator() {
   let suspended = false, suspending: Deferred | null = null;
   let held = false, failure: unknown, driving = false, again = false, scheduled = false;
   const report = (state: State, error: unknown): void => { try { state.ports.onError?.call(undefined, error); } catch { /* Reporting grants no authority. */ } };
+  const receiveOnly = (state: State): boolean => state.ports.receiveOnly?.() === true;
   const usable = (state: State): boolean => !held && !suspended && selected === state && !state.closed;
   const keepsFailing = (state: State): boolean => state.failedTerminations >= FAILED_TERMINATION_LIMIT;
   /** An owner may act only while it is its lane's running owner of the selected lease. */
@@ -281,18 +349,21 @@ export function createRuntimeOutboxCoordinator() {
   }
   /** Local intent and physical ownership per lane; no connectivity or delivery claim. Reads no providers. */
   const status = (state: State): SyncTransportStatus => state.closed
-    ? Object.freeze({ network: held ? 'held' as const : 'off' as const, publish: 'off' as const, live: 'off' as const, ingress: 'idle' as const, media: 'idle' as const, lastSyncAtSec: state.lastSyncAtSec, poolFailed: false, poolKeepsFailing: false, relays: [], lastCatchUpAtSec: state.lastCatchUpAtSec, checks: checksOf(state), wrapBlocker: state.wrapBlocker, keysWaiting: state.keysWaiting, identityRefused: state.identityRefused, inbox: null })
+    ? Object.freeze({ network: held ? 'held' as const : 'off' as const, publish: 'off' as const, live: 'off' as const, ingress: 'idle' as const, media: 'idle' as const, lastSyncAtSec: state.lastSyncAtSec, poolFailed: false, poolKeepsFailing: false, relays: [], lastCatchUpAtSec: state.lastCatchUpAtSec, checks: checksOf(state), wrapBlocker: state.wrapBlocker, keysWaiting: state.keysWaiting, keysRefused: state.keysRefused, identityRefused: state.identityRefused, inbox: null })
     : Object.freeze({
       network: network(state),
       publish: state.halted ? 'stopped' as const : selected === state && state.wanted ? 'on' as const : 'off' as const,
       live: running.live?.state === state && !running.live.retiring ? 'on' as const : 'off' as const,
       ingress: lane(state, 'ingress'), media: lane(state, 'media'), lastSyncAtSec: state.lastSyncAtSec, poolFailed: !held && state.poolHeld, poolKeepsFailing: !held && state.poolHeld && keepsFailing(state),
       relays: Object.freeze([...state.relays].map(([endpoint, value]) => Object.freeze({ endpoint, state: value }))), lastCatchUpAtSec: state.lastCatchUpAtSec, checks: checksOf(state),
-      wrapBlocker: state.wrapBlocker, keysWaiting: state.keysWaiting, identityRefused: state.identityRefused, inbox: state.inbox,
+      wrapBlocker: state.wrapBlocker, keysWaiting: state.keysWaiting, keysRefused: state.keysRefused, identityRefused: state.identityRefused, inbox: state.inbox,
+      ...(state.keysHeld.length ? { keysHeld: state.keysHeld } : {}), ...(state.ownKeysWait ? { ownKeysWait: true as const } : {}), ...(state.keysLeftOut ? { keysLeftOut: true as const } : {}),
+      ...(state.messagesWaiting ? { messagesWaiting: state.messagesWaiting } : {}),
+      ...(state.factsRead?.behind.size ? { readingDevices: Object.freeze([...state.factsRead.behind].sort()) } : {}), ...(state.factsRead?.part.length ? { partDevices: state.factsRead.part } : {}),
     });
-  const keyOf = (value: SyncTransportStatus): string => `${value.network}|${value.publish}|${value.live}|${value.ingress}|${value.media}|${value.lastSyncAtSec}|${value.poolFailed}|${value.poolKeepsFailing}|${value.lastCatchUpAtSec}|${value.wrapBlocker}|${value.keysWaiting}|${value.identityRefused}|${value.inbox ? `${value.inbox.opened}/${value.inbox.total}` : ''}|${value.relays.map(relay => relay.endpoint + '=' + relay.state).join(',')}|${value.checks.map(check => `${check.endpoint}=${check.checkedAtSec}/${check.paged}`).join(',')}`;
+  const keyOf = (value: SyncTransportStatus): string => `${value.network}|${value.publish}|${value.live}|${value.ingress}|${value.media}|${value.lastSyncAtSec}|${value.poolFailed}|${value.poolKeepsFailing}|${value.lastCatchUpAtSec}|${value.wrapBlocker}|${value.keysWaiting}|${value.keysRefused}|${value.identityRefused}|${value.inbox ? `${value.inbox.opened}/${value.inbox.total}` : ''}|${value.relays.map(relay => relay.endpoint + '=' + relay.state).join(',')}|${value.checks.map(check => `${check.endpoint}=${check.checkedAtSec}/${check.paged}/${check.noNotices === true}`).join(',')}|${value.readingDevices?.join(',') ?? ''}|${value.partDevices?.join(',') ?? ''}|${value.messagesWaiting ?? 0}|${value.keysHeld?.join(',') ?? ''}|${value.ownKeysWait === true}|${value.keysLeftOut === true}`;
   function checksOf(state: State): readonly RelayCheck[] {
-    return Object.freeze([...state.checks].map(([endpoint, value]) => Object.freeze({ endpoint, checkedAtSec: value.checkedAtSec, paged: value.paged })));
+    return Object.freeze([...state.checks].map(([endpoint, value]) => Object.freeze({ endpoint, checkedAtSec: value.checkedAtSec, paged: value.paged, ...(value.noNotices ? { noNotices: true as const } : {}) })));
   }
   /** Every view on the shared pool reports a poisoned pool to its lease (spec 05 §6). */
   function watching(state: State, attachment: OutboxTransportAttachment): OutboxTransportAttachment {
@@ -400,7 +471,7 @@ export function createRuntimeOutboxCoordinator() {
     try { actual = owner.actual.close(); }
     catch (error) { fail(owner.state, error); done.reject(error); return done.promise; }
     void actual.then(() => {
-      if (owner.kind === 'live') { owner.state.relays.clear(); owner.state.caughtUpRelays = 0; }
+      if (owner.kind === 'live') { owner.state.reading = null; owner.state.relays.clear(); owner.state.caughtUpRelays = 0; }
       if (running[owner.lane] === owner) running[owner.lane] = null;
       owner.state.owners.delete(owner);
       drive(); finish(owner.state); done.resolve(); publish();
@@ -518,6 +589,17 @@ export function createRuntimeOutboxCoordinator() {
       subscribeConnection(fn: Parameters<OutboxTransport['subscribeConnection']>[0]) { const method = transport.subscribeConnection; return method.call(transport, fn); },
     });
   }
+  const runningMs = (state: State): number => state.ports.monotonic?.() ?? 0;
+  /** Spec 04 §5, asked whenever a key is about to go: what the live lane last said of the family's facts still counts, by the wall clock and by the running one, and the notices of removals
+   * are read as things stand now. `device`: and that one's own facts and notices came to their end. */
+  function familyRead(state: State, device?: string): boolean {
+    const read = state.factsRead;
+    if (read !== null && liveOwner(read.owner) && state.ports.clock.nowSeconds() - read.atSec < FACTS_FRESH_SEC && (read.atSec === Number.MAX_SAFE_INTEGER || runningMs(state) - read.atMs < FACTS_FRESH_SEC * 1000)) {
+      const notices = read.owner.actual.notices?.();
+      if (!notices || notices.read) return device === undefined || !read.behind.has(device) && notices?.behind.includes(device) !== true;
+    }
+    state.askedInVain = true; return false;
+  }
   /** Start a standing owner (publish or live) for the selected lease's current Core. */
   function startStanding(state: State, core: Fathom, name: 'publish' | 'live'): void {
     const clock = state.ports.clock, timers = state.ports.timers, env = state.ports.env;
@@ -534,6 +616,9 @@ export function createRuntimeOutboxCoordinator() {
     let actual: Actual;
     if (name === 'publish') actual = createSessionOutboxLifecycle({ ...shared, load: attachment => load(attachment).then(transport => noting(state, transport)),
       wrapBlocked: reason => { if (!state.closed && state.wrapBlocker !== reason) { state.wrapBlocker = reason; publish(); } },
+      ...(state.ports.live && state.ports.automatic === true ? { factsRead: () => familyRead(state), readingStill: (device: string) => !familyRead(state, device) } : {}),
+      keysLeftOut: some => { if (!state.closed && state.keysLeftOut !== some) { state.keysLeftOut = some; publish(); } },
+      ownKeysWait: waits => { if (!state.closed && state.ownKeysWait !== waits) { state.ownKeysWait = waits; publish(); } },
       keysWaiting: why => { if (!state.closed && state.keysWaiting !== why) { state.keysWaiting = why; publish(); } },
       identityRefused: refused => { if (!state.closed && state.identityRefused !== refused) { state.identityRefused = refused; publish(); } },
       farewell: () => wantsFarewell(state),
@@ -542,7 +627,7 @@ export function createRuntimeOutboxCoordinator() {
       const body = state.ports.live; if (!body || !usable(state)) return;
       const ingress = { discloseHeldFactIdsAndTimes: true, receiveMissingFactCiphertext: true } as const;
       try { actual = body.call(undefined, { ...shared, load, device: state.ports.device ?? '', synced: () => { if (liveOwner(owner)) synced(state); },
-        catchUp(relayIndex, signal) {
+        catchUp(relayIndex, signal, named) {
           if (!liveOwner(owner) || signal.aborted) return Promise.resolve('skipped' as const);
           const operation = fetchMissingIn(state, ingress, relayIndex);
           const cancel = (): void => operation.cancel(); signal.addEventListener('abort', cancel, { once: true });
@@ -552,6 +637,9 @@ export function createRuntimeOutboxCoordinator() {
           // it spent them on is dropped again, so the relay is paged this pass, like a comparison past its own limits.
           return operation.result.then((result): CatchUpVerdict => {
             if (result.kind === 'finished') {
+              // Spec 02 §2: a relay that named more than it then sent has not been read through.
+              const short = result.progress.attempted < result.counts.need; if (short) named?.(result.counts.need);
+              if (receiveOnly(state) && short) return result.receive?.stop.kind === 'bounded' ? 'partial' : 'incomplete';
               if (result.receive === null || result.receive.stop.kind === 'eose') return 'agreed';
               return result.receive.stop.kind === 'bounded' ? 'partial' : 'incomplete';
             }
@@ -575,15 +663,33 @@ export function createRuntimeOutboxCoordinator() {
         } } satisfies LiveLanePorts['paging'] } : {}),
         ...(state.ports.identityHooks ? { inbox(signal: AbortSignal, pressed?: boolean) {
           if (!liveOwner(owner) || signal.aborted) return Promise.resolve(false);
-          const operation = inboxIn(state, core, pressed === true);
+          let look: InboxLook | null = null;
+          const operation = inboxIn(state, core, pressed === true, value => { look = value; if (liveOwner(owner) && state.messagesWaiting !== value.quiet) { state.messagesWaiting = value.quiet; publish(); } });
           const cancel = (): void => operation.cancel(); signal.addEventListener('abort', cancel, { once: true });
-          return operation.result.then(result => result.kind === 'finished' && result.stopped === null).finally(() => signal.removeEventListener('abort', cancel));
+          return operation.result.then((result): boolean | RestoreInbox => {
+            const ended = result.kind === 'finished' && result.stopped === null;
+            if (!receiveOnly(state)) { if (ended && look?.read && liveOwner(owner)) state.ports.inboxRead?.(); return ended; }
+            if (result.kind !== 'finished') return false;
+            return { opened: !ended || look?.held ? false : result.opened > 0 && result.remaining > 0 ? 'more' : true, unread: look?.unread ?? [], reading: look?.reading ?? [] };
+          }).finally(() => signal.removeEventListener('abort', cancel));
         } } : {}),
+        receiveOnly: () => receiveOnly(state),
+        readThrough(reading) { if (!liveOwner(owner)) return; state.reading = reading; for (const fn of [...state.readers]) { try { fn(); } catch (error) { report(state, error); } } },
+        factsRead(atSec, behind = [], part = []) {
+          if (!liveOwner(owner)) return;
+          const before = state.factsRead;
+          const fewer = before !== null && [...before.behind].some(device => !behind.includes(device)), other = fewer || behind.some(device => !before?.behind.has(device)) || part.join() !== (before?.part.join() ?? '');
+          state.factsRead = atSec === null ? null : { owner, atSec, atMs: runningMs(state), behind: new Set(behind), part }; if (other) publish();
+          // The keys that waited for it go now.
+          const publisher = running.publish; if (atSec !== null && (state.askedInVain || fewer)) { state.askedInVain = false; if (publisher?.state === state && !publisher.retiring) publisher.actual.changed(); }
+        },
         caughtUp(complete, relays) {
           if (!liveOwner(owner)) return;
           state.caughtUpRelays = relays;
           const now = state.ports.clock.nowSeconds(); if (complete && Number.isSafeInteger(now)) { state.lastCatchUpAtSec = now; publish(); }
         },
+        keysHeld(devices) { if (liveOwner(owner) && state.keysHeld.join() !== devices.join()) { state.keysHeld = Object.freeze([...devices]); publish(); } },
+        keysRefused(why) { if (liveOwner(owner) && state.keysRefused !== why) { state.keysRefused = why; publish(); } },
         relays(states) {
           if (!liveOwner(owner) || state.poolHeld) return;
           state.relays = new Map(states); publish();
@@ -591,7 +697,7 @@ export function createRuntimeOutboxCoordinator() {
         checked(endpoint, check, configured) {
           if (!liveOwner(owner)) return;
           for (const known of [...state.checks.keys()]) if (!configured.includes(known)) state.checks.delete(known);
-          state.checks.set(endpoint, { checkedAtSec: check.checkedAtSec ?? state.checks.get(endpoint)?.checkedAtSec ?? null, paged: check.paged }); publish();
+          state.checks.set(endpoint, { checkedAtSec: check.checkedAtSec ?? state.checks.get(endpoint)?.checkedAtSec ?? null, paged: check.paged, noNotices: check.noNotices === true }); publish();
         } }); }
       catch (error) { fail(state, error); return; }
     }
@@ -633,8 +739,10 @@ export function createRuntimeOutboxCoordinator() {
     if (mode !== undefined && mode !== 2) state.halted = false;
     const synchronising = !!core && mode === 2 && core.writable;
     const farewell = !!core && mode === 1 && core.writable && wantsFarewell(state);
-    state.wanted = (synchronising || farewell) && !state.halted && (state.ports.automatic === true || state.requested);
-    state.liveWanted = synchronising && state.ports.automatic === true && !!state.ports.live;
+    // A look may take a version that turns sync on and a later one that turns it off again: the lanes wait until it has taken them all.
+    const looking = running.ingress?.state === state && running.ingress.kind === 'look';
+    state.wanted = (synchronising || farewell) && !looking && !receiveOnly(state) && !state.halted && (state.ports.automatic === true || state.requested);
+    state.liveWanted = synchronising && !looking && state.ports.automatic === true && !!state.ports.live;
     for (const [name, wanted] of [['publish', state.wanted], ['live', state.liveWanted]] as const) {
       const owner = running[name];
       if (owner && !owner.retiring && (!ready || !wanted || owner.core !== core)) void retire(owner);
@@ -681,7 +789,7 @@ export function createRuntimeOutboxCoordinator() {
   function watchEnv(state: State | null): void {
     if (!state || state.offEnv) return;
     const env = state.ports.env;
-    state.offEnv = env.subscribe(event => { if (event === 'visible' || event === 'online') recoverAutomatically(state); if (selected === state) drive(); });
+    state.offEnv = env.subscribe(event => { if (event === 'hidden') { const core = current(state); if (core) appHidden(core); } if (event === 'visible' || event === 'online') recoverAutomatically(state); if (selected === state) drive(); });
   }
   function unwatchEnv(state: State | null): void {
     const off = state?.offEnv; if (!state || !off) return;
@@ -706,6 +814,8 @@ export function createRuntimeOutboxCoordinator() {
     if (!usable(state)) return refused(held ? 'busy' : 'closed');
     // A held pool: only a trigger starts a fresh Worker, so this work is refused and its caller's next round or request runs it after one (spec 05 §6).
     if (state.poolHeld) return refused('busy');
+    // Spec 01 §4: while a restore is finishing nothing is sent and no media moves.
+    if (receiveOnly(state) && (lane === 'media' || kind === 'repair')) return refused('closed');
     const entry = {}; state.entries.add(entry);
     const owner: Owner = { state, lane, kind, core: null, actual: null as unknown as Actual, started: false, retiring: null, waiting: null, holding: false };
     const active = (): boolean => liveOwner(owner);
@@ -751,7 +861,7 @@ export function createRuntimeOutboxCoordinator() {
             return method.call(undefined, watching(state, attachment));
           },
           retiring() { void retire(owner); }, onError: error => report(state, error),
-          ...(options ? { options } : {}), ...(observe ? { observe } : {}),
+          ...(options ? { options, reading: true as const } : {}), ...(observe ? { observe } : {}),
         });
         return { actual, operation: actual.operation };
       });
@@ -772,7 +882,7 @@ export function createRuntimeOutboxCoordinator() {
             return method.call(undefined, watching(state, attachment));
           },
           retiring() { void retire(owner); }, onError: error => report(state, error),
-          ...(relayIndex === undefined ? {} : { relayIndex }),
+          ...(relayIndex === undefined ? {} : { relayIndex, reading: true as const }),
         }, options);
         return { actual, operation: actual.operation };
       });
@@ -804,7 +914,7 @@ export function createRuntimeOutboxCoordinator() {
       });
     }
   /** Spec 05 §6 identity inbox: one pass on the ingress lane, loaded on first use. */
-  function inboxIn(state: State, core: Fathom, quick = false): { readonly result: Promise<IdentityInboxResult>; readonly settled: Promise<void>; cancel(): void } {
+  function inboxIn(state: State, core: Fathom, quick = false, looked?: (look: InboxLook) => void): { readonly result: Promise<IdentityInboxResult>; readonly settled: Promise<void>; cancel(): void } {
     const refused = (reason: 'closed' | 'cancelled' | 'permission-required' | 'storage-error' | 'no-family' | 'stale-scope'): IdentityInboxResult => ({ kind: 'refused', reason });
     return admit(state, 'ingress', 'inbox', reason => Object.freeze({ result: Promise.resolve(refused(reason === 'busy' ? 'cancelled' : reason)), settled: Promise.resolve(), cancel() {} }), (owner, active) => {
       const actual = createLazyRuntimeAction<typeof import('./identity-inbox'), true, IdentityInboxResult>({
@@ -823,10 +933,10 @@ export function createRuntimeOutboxCoordinator() {
             },
             ...(progress ? { progress } : {}),
             report(value) { if (!state.closed && JSON.stringify(state.inbox) !== JSON.stringify(value)) { state.inbox = value; publish(); } },
-            hooks: state.ports.identityHooks?.(core) ?? {},
+            hooks: receiveOnly(state) ? module.RECEIVE_ONLY_HOOKS : state.ports.identityHooks?.(core) ?? {},
             ...(state.ports.identitySigner ? { signer: state.ports.identitySigner } : {}),
             ...(state.ports.device ? { device: state.ports.device } : {}),
-            kept: state.kept, ...(quick ? { quick } : {}),
+            kept: state.kept, ...(quick ? { quick } : {}), ...(looked ? { looked } : {}), ...(receiveOnly(state) ? { soon: true } : {}),
             onError: error => report(state, error),
           });
         },
@@ -835,12 +945,50 @@ export function createRuntimeOutboxCoordinator() {
       return { actual, operation: actual.operation };
     });
   }
+  /** Spec 05 §1: one look, loaded at the press. Its own view of the pool asks the relays of the last version with sync on and no other. */
+  function lookIn(state: State, codec: LookPorts['codec']): LookOperation {
+    const refused: LookResult = { kind: 'refused', reason: 'not-now' };
+    return admit(state, 'ingress', 'look', () => Object.freeze({ result: Promise.resolve(refused), settled: Promise.resolve(), cancel() {} }), (owner, active) => {
+      const { current } = owned(state, active);
+      let inner: ReturnType<typeof import('./look-for-sync').createLook> | null = null, answer!: (value: LookResult) => void, finish!: () => void, started = false, closed = false;
+      const result = new Promise<LookResult>(yes => { answer = yes; }), settled = new Promise<void>(yes => { finish = yes; });
+      const actual = {
+        start() {
+          if (started || closed) return; started = true;
+          void import('./look-for-sync').then(module => {
+            if (closed) { answer({ kind: 'stopped' }); return undefined; }
+            inner = module.createLook({ current, device: state.ports.device ?? '', codec, clock: state.ports.clock, timers: state.ports.timers,
+              acquireNetwork: () => facade(owner),
+              load(attachment) { return active() ? state.ports.load(watching(state, attachment)) : Promise.reject(openingAborted()); },
+              retiring() { void retire(owner); }, onError: error => report(state, error) });
+            void inner.operation.result.then(answer); inner.start();
+            return inner.operation.settled;
+          }).catch(error => { report(state, error); answer({ kind: 'stopped' }); }).then(finish);
+        },
+        changed() { /* The versions it takes itself change the record. */ },
+        close() { if (!closed) { closed = true; void inner?.close(); if (!started) { answer({ kind: 'stopped' }); finish(); } } return settled; },
+      };
+      return { actual, operation: { result, settled, cancel() { void retire(owner); } } };
+    });
+  }
   /** Spec 05 §6 weekly repair (decided here): after a catch-up pass has ended, at most every seven days per open profile,
-   * re-publish to each configured relay the facts it lacks (fact repair on the ingress lane). Media repair stays per blob. */
+   * re-publish to each configured relay the facts it lacks (fact repair on the ingress lane), and offer it again the root locks to guardians' identities it has
+   * taken before (the publish lane: relays prune gift wraps, and no comparison covers them). Media repair stays per blob. */
   const REPAIR_EVERY_SEC = 7 * 24 * 3600;
+  function repairLocksIfDue(state: State, now: number): void {
+    const owner = running.publish;
+    if (state.repairingLocks || state.lastLockRepairAtSec !== null && now - state.lastLockRepairAtSec < REPAIR_EVERY_SEC
+      || owner?.state !== state || owner.retiring || !owner.actual.repairLocks) return;
+    state.repairingLocks = true;
+    // Unfinished (the lane stopped, a relay was down) it stays due, and goes on from what has been answered.
+    void owner.actual.repairLocks(state.locksAnswered).then(all => {
+      if (all) { state.lastLockRepairAtSec = now; state.locksAnswered.clear(); }
+    }, error => report(state, error)).finally(() => { state.repairingLocks = false; });
+  }
   function repairIfDue(state: State): void {
-    if (!usable(state) || state.caughtUpRelays === 0 || running.live?.state !== state || running.live.retiring) return;
+    if (!usable(state) || receiveOnly(state) || state.caughtUpRelays === 0 || running.live?.state !== state || running.live.retiring) return;
     const now = state.ports.clock.nowSeconds();
+    if (Number.isSafeInteger(now)) repairLocksIfDue(state, now);
     if (!Number.isSafeInteger(now) || state.lastRepairAtSec !== null && now - state.lastRepairAtSec < REPAIR_EVERY_SEC) return;
     if (queues.ingress.some(owner => owner.state === state && owner.kind === 'repair') || running.ingress?.kind === 'repair') return;
     const options = { discloseHeldFactIdsAndTimes: true, publishMissingFactCiphertext: true } as const;
@@ -853,19 +1001,17 @@ export function createRuntimeOutboxCoordinator() {
       const base = read.configuration.relays.length, extra = read.configuration.previous?.length ?? 0;
       return Promise.all(Array.from({ length: extra }, (_, index) => repairIn(state, options, base + index).result));
     });
-    // The pass counts (and the next waits seven days) only when every relay's repair ran to an answer. A refusal that says the
-    // repair never ran (busy, cancelled by hide/offline, closed, a scope that moved under it) leaves it due for the next scheduler
-    // round. A relay's own answer (agreement, a bound, a peer stop such as no NIP-77, a refusal) counts, so it is not retried each round.
-    const unrun = new Set(['busy', 'cancelled', 'closed', 'stale-scope', 'stale-record', 'stale-configuration']);
+    // The pass counts (and the next waits seven days) only when every relay's repair ran (`factRepairRan`). One that never did leaves it due for the next
+    // scheduler round.
     void Promise.all([Promise.all(results), previous]).then(([configured, old]) => {
       const all = [...configured, ...old];
-      if (state.closed || all.some(result => result.kind === 'refused' && unrun.has(result.reason))) return;
+      if (state.closed || !all.every(factRepairRan)) return;
       state.lastRepairAtSec = state.lastRepairAtSec === null ? now : Math.max(state.lastRepairAtSec, now);
     }, error => report(state, error));
   }
   return Object.freeze({
     lease(ports: RuntimeOutboxLeasePorts): RuntimeOutboxLease {
-      const state: State = { ports, closed: false, halted: false, busy: false, requested: false, wanted: false, liveWanted: false, resume: false, lastSyncAtSec: null, poolHeld: false, poolRecord: null, failedTerminations: 0, terminated: clean => terminated(state, clean), relays: new Map(), lastCatchUpAtSec: null, checks: new Map(), lastRepairAtSec: null, wrapBlocker: null, keysWaiting: null, identityRefused: false, inbox: null, kept: new Map(), caughtUpRelays: 0,
+      const state: State = { ports, closed: false, halted: false, busy: false, requested: false, wanted: false, liveWanted: false, resume: false, lastSyncAtSec: null, messagesWaiting: 0, keysHeld: [], ownKeysWait: false, keysLeftOut: false, factsRead: null, askedInVain: false, poolHeld: false, poolRecord: null, failedTerminations: 0, terminated: clean => terminated(state, clean), relays: new Map(), lastCatchUpAtSec: null, checks: new Map(), lastRepairAtSec: null, lastLockRepairAtSec: null, locksAnswered: new Set(), repairingLocks: false, wrapBlocker: null, keysWaiting: null, keysRefused: null, identityRefused: false, inbox: null, kept: new Map(), reading: null, readers: new Set(), caughtUpRelays: 0,
         owners: new Set(), entries: new Set(), offEnv: null, lifetime: null, closing: null, stopping: null,
         status: null as unknown as SyncTransportStatus, statusKey: '', emission: 0, listeners: new Set() };
       state.status = status(state); state.statusKey = keyOf(state.status);
@@ -883,8 +1029,11 @@ export function createRuntimeOutboxCoordinator() {
           try { listener(status(state)); } catch { /* Isolate initial views too. */ }
           return () => { state.listeners.delete(listener); if (!state.listeners.size) watched.delete(state); };
         },
+        restoreReading() { return state.reading !== null && state.reading.record === current(state)?.snapshot()?.ledger.record.eventId ? state.reading : null; },
+        subscribeRestoreReading(listener: () => void) { state.readers.add(listener); return () => { state.readers.delete(listener); }; },
         raiseKeysWaiting(why: KeysWaiting) {
-          const next = worseKeysWaiting(state.keysWaiting, why);
+          // A store that is too large may have been told already, about new devices only; what a removal raises says what the removed one can read too (04 §6).
+          const next = state.keysWaiting === 'too-large' ? why : worseKeysWaiting(state.keysWaiting, why);
           if (!state.closed && state.keysWaiting !== next) { state.keysWaiting = next; publish(); }
         },
         request() {
@@ -907,7 +1056,8 @@ export function createRuntimeOutboxCoordinator() {
           const owner = running.live;
           if (owner?.state === state && !owner.retiring) { if (owner.actual.pressed) owner.actual.pressed(); else owner.actual.nudge?.(); }
         },
-        receive(): ExplicitFiniteReceiveOperation { return receiveIn(state); },
+        receive(options?: RuntimeFiniteReceivePorts['options'], observe?: RuntimeFiniteReceivePorts['observe']): ExplicitFiniteReceiveOperation { return receiveIn(state, options, observe); },
+        familyRead() { return { read: !(state.ports.live && state.ports.automatic === true) || familyRead(state), behind: [...(state.factsRead?.behind ?? [])], part: state.factsRead?.part ?? [] }; },
         compare(options: FactComparisonOptions): ExplicitFactComparisonOperation {
           return admit(state, 'ingress', 'compare', reason => Object.freeze({
             result: Promise.resolve({ kind: 'refused' as const, reason, counts: { have: 0, need: 0 } }),
@@ -928,8 +1078,9 @@ export function createRuntimeOutboxCoordinator() {
             return { actual, operation: actual.operation };
           });
         },
+        look(codec: LookPorts['codec']): LookOperation { return lookIn(state, codec); },
         fetchMissing(options: MissingFactFetchOptions): ExplicitMissingFactFetchOperation { return fetchMissingIn(state, options); },
-        repair(options: FactRepairOptions): ExplicitFactRepairOperation { return repairIn(state, options); },
+        repair(options: FactRepairOptions, relay?: number): ExplicitFactRepairOperation { return repairIn(state, options, relay); },
         repairIfDue() { repairIfDue(state); },
         repairMedia(options: MediaRepairOptions): ExplicitMediaRepairOperation {
           const result = (reason: 'closed' | 'busy' | 'cancelled' | 'permission-required' | 'storage-error' | 'no-family' | 'stale-scope'): ExplicitMediaRepairResult => ({ kind: 'refused', reason, progress: emptyMediaRepairProgress() });

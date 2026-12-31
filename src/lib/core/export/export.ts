@@ -3,6 +3,7 @@ import * as nip44 from 'nostr-tools/nip44';
 import { concat, fromHex, fromUtf8, HEX32, HEX64, toHex, utf8 } from '../bytes';
 import { type VerifiedEvent, verifySignedEvent } from '../events/event';
 import { type DeviceKey, KIND_FACT, readFactTags } from '../events/fact-event';
+import { KIND_REMOVAL_NOTICE } from '../events/notice-shape';
 import { parseWire, wireJson } from '../events/wire';
 import { isCanonicalL } from '../facts/order';
 import { type FamilyRecord, KIND_FAMILY_RECORD, parseFamilyRecord } from '../family/record';
@@ -10,7 +11,7 @@ import { metaLockFrom, readSealedMeta } from '../keys/meta-seal';
 import type { Clock, IdentitySigner, KeyStore, Rng, SignedEvent } from '../ports';
 import { META, type Store } from '../store/store';
 import { COVERAGE } from './coverage';
-import { bodyWriter, buildContainer, chunkCount, chunkOpener, chunkSealer, EXPORT_FORMAT, headerHashOf, MAX_PREFIX_BYTES, parseContainer, plainSize, readChunk } from './format';
+import { bodyWriter, buildContainer, chunkCount, chunkOpener, chunkSealer, EXPORT_FORMAT, headerHashOf, isNewerFormat, MAX_PREFIX_BYTES, newerContainer, parseContainer, plainSize, readChunk } from './format';
 import { PACK_BLOB, PACK_EVENTS, PACK_MANIFEST, packReader, recordHead } from './pack';
 
 export { EXPORT_FORMAT };
@@ -169,7 +170,8 @@ async function gather(args: { store: Store; keyStore?: KeyStore; person: string;
   const all = await store.readAll();
   // An id is in `events` or `parked`, never both (05 §4); keep one if a bad store has both.
   const rows = new Map<string, { id: string; wire: string }>();
-  for (const r of [...all.events, ...all.parked]) rows.set(r.id, { id: r.id, wire: r.wire });
+  // This device's notices of removals stay out (05 §9 Contents): the device that restores makes its own, of the removals in the facts, and asks the relays for everybody's.
+  for (const r of [...all.events.filter((row) => row.kind !== KIND_REMOVAL_NOTICE), ...all.parked]) rows.set(r.id, { id: r.id, wire: r.wire });
   const sorted = [...rows.values()].sort(byId);
 
   // spec 05 §9 manifest: counts per kind from the rows, per tier from the `v` tag of the parsed wire.
@@ -328,6 +330,15 @@ export async function readExportHeaderFrom(source: ExportSource): Promise<{ from
   }
 }
 
+/** Whether a file's header says it was made by a newer format than this version's (spec 05 §9). A read that fails answers no. */
+export async function newerExport(source: ExportSource): Promise<boolean> {
+  try {
+    return newerContainer(await source.read(0, Math.min(source.size, MAX_PREFIX_BYTES)));
+  } catch {
+    return false;
+  }
+}
+
 const isCount = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0;
 const hexOrNull = (x: unknown): boolean => x === null || (typeof x === 'string' && HEX64.test(x));
 
@@ -435,7 +446,7 @@ export type OpenedExport = ExportContents<LazyBlobs> & { close(): void };
  * The contents are untrusted: restore verifies every event and blob hash itself (Task 12).
  * `signal` stops the first read; `keepLines: false` checks the lines without keeping them (`events` comes back empty), for a read-back that only wants the counts.
  */
-export async function openExportSource(source: ExportSource, signer: IdentitySigner, opts: { signal?: AbortSignal; keepLines?: boolean } = {}): Promise<OpenedExport | ExportSignerError | null> {
+export async function openExportSource(source: ExportSource, signer: IdentitySigner, opts: { signal?: AbortSignal; keepLines?: boolean; onNewer?: () => void } = {}): Promise<OpenedExport | ExportSignerError | null> {
   // A read that fails says nothing about the file: it is passed on, because trying again may work. Whatever the bytes themselves fail is a file that can't be opened.
   let unread = false;
   const firstRead = async (offset: number, size: number): Promise<Uint8Array> => {
@@ -494,6 +505,11 @@ export async function openExportSource(source: ExportSource, signer: IdentitySig
           else if (type === PACK_EVENTS) splitter.data(piece);
         },
         end: () => {
+          // Asked as soon as the manifest is in: a newer format may hold what the rest of this reader refuses.
+          if (type === PACK_MANIFEST && isNewerFormat((parseWire(fromUtf8(concat(...manifestParts))) as { format?: unknown } | null)?.format)) {
+            opts.onNewer?.();
+            throw new Error('export: a newer format');
+          }
           if (type === PACK_EVENTS) splitter.end();
         },
       });

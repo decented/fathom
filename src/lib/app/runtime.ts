@@ -1,4 +1,5 @@
 import type { KeysWaiting } from './keys-waiting';
+import type { InboxPress } from './identity-inbox';
 import type { FactRepairOptions, ExplicitFactRepairOperation } from './fact-repair';
 import type { MediaRepairOptions, ExplicitMediaRepairOperation } from './media-repair';
 import type { FactComparisonOptions, ExplicitFactComparisonOperation } from './fact-comparison';
@@ -12,6 +13,7 @@ import {
   itemKey,
   type KeyStore,
   farewellRecord,
+  syncAgain,
   linkedGuardians,
   META,
   type BatchAnswer,
@@ -26,24 +28,26 @@ import { mediaConsentVersion } from './media-consent-record';
 import { createMediaFetchLedger, missingBlobs } from './media-fetch-missing';
 import { abortable, type FirstRunDeps, runFirstRun } from './first-run';
 import { type ExchangeRunner, prune, pruneBarrier, publishOwn, startExchange, takeFor } from './exchange';
-import { childSessionLockName, giveHostedEpochKeys, type HostedGive, releaseGuardianLock } from './child-profile';
+import { childSessionLockName, giveHostedEpochKeys, handRecord, type HostedGive, keyWillNotOpen, readChildDeviceKey, releaseGuardianLock, unlistedChildProfile, vaultFor } from './child-profile';
 import { readFamilyMaking } from './family-making';
-import { createSyncStatus, type SyncStatusSource, type SyncStatusState } from './sync-status';
+import { createSyncStatus, keysAreOpen, type SyncStatusSource, type SyncStatusState } from './sync-status';
 import { audienceSourceKey, audienceSourceUnchanged } from './audience-access';
 import { migrateChildLocks } from './child-locks';
-import { type DeviceOffers, hasDevicesToList, type ListDevicePorts, runListDevices } from './list-device';
+import { type DeviceOffers, hasDevicesToList, type ListDevicePorts, readDeclinedHellos, runListDevices } from './list-device';
 import { npubShort } from '../views/people';
 import { calendarShareMark, heldShareCount, localToday } from './calendar-share-mark';
 import { sessionFactToWrite } from './session-fact';
-import { type PairAgainPorts, type PairAgainResult, runPairAgain } from './pair-again';
-import { CATCH_UP_PROGRESS_NAME, childProfileKeyName, IDENTITY_INBOX_NAME, readDeviceKey, readSealedJson, readSessionKey, readSignerConnection, SIGNER_KEY_NAME, type SignerConnection, usingClientKey, writeSealedJson, writerLockName } from './key-names';
-import { adoptedRole, type ProfileRow, recordRole, syncLabels, updateProfile } from './profiles';
-import type { OpenProfileOptions, RuntimePorts, SessionHost, SessionKeyStore, SessionSigner, SignerTrouble, Timers } from './runtime-ports';
+import { type PairAgainPorts, type PairAgainResult, runPairAgain, stagedSlots } from './pair-again';
+import { CATCH_UP_PROGRESS_NAME, childProfileKeyName, DEVICE_REMOVAL_NAME, IDENTITY_INBOX_NAME, readDeviceKey, readSealedJson, readSessionKey, readSignerConnection, SIGNER_KEY_NAME, type SignerConnection, usingClientKey, writeSealedJson, writerLockName } from './key-names';
+import { adoptedRole, healLockRow, type ProfileRow, recordRole, syncLabels, updateProfile } from './profiles';
+import type { FamilySync, OpenProfileOptions, RuntimePorts, SessionHost, SessionKeyStore, SessionSigner, SignerTrouble, Timers } from './runtime-ports';
 import { OpeningScope, openingAborted } from '../core/opening';
 import { loadFathom } from './fathom-loader';
 export type { OpenProfileOptions } from './runtime-ports';
 import { createScheduler, type Scheduler, type SchedulerState, type SchedulerTask, type TaskResult, type Trigger, type WaitReason } from './scheduler';
 import { createSignerLane } from './signer-lane';
+import type { LookOperation } from './look-for-sync';
+import type { RestoreReading } from './runtime-outbox';
 import { createRuntimeOutboxCoordinator, lazyLiveLane, type RuntimeOutboxCoordinator, type RuntimeOutboxLease } from './runtime-outbox';
 import type { OutboxMediaPolicy } from '../core/sync/outbox-session';
 
@@ -84,9 +88,12 @@ const BUSY_DELAY_MS = 100;
 const QUEUE_WINDOW_SEC = 300;
 
 export type OpenFailure = 'device-setup-pending' | 'needs-pin' | 'wrong-pin' | 'key-lost' | 'no-device-key' | 'corrupt';
-export type OpenResult = { ok: true; session: ProfileSession } | { ok: false; reason: OpenFailure };
+/** `unnamedLock`: a PIN or passphrase opened a store whose row says it has no lock, and the row could not be put right (another tab held the change too long). The shell locks it in the background all the same. */
+export type OpenResult = { ok: true; session: ProfileSession; unnamedLock?: true } | { ok: false; reason: OpenFailure };
 
 /** Spec 01 §2: a failed reconnect is "can't reach your signer right now" (`unreachable`), never "signed out". */
+/** How many of the messages waiting for the person one press has opened (spec 05 §5): each asks their signer. */
+const MESSAGES_PER_PRESS = 16;
 export type SignerState = 'connected' | 'unreachable' | 'none';
 
 export interface SessionState {
@@ -110,6 +117,8 @@ export interface SessionState {
    * every save. The app says it is finishing the restore and holds new saves (spec 01 §4 "Resuming, in detail"); drafts are kept. Set at open, from the setting.
    */
   finishingRestore: boolean;
+  /** The family's keys are held back or refused here, or this device's own wait for what the family wrote (spec 04 §5): the header doesn't say it is up to date. */
+  keysPending?: boolean;
   scheduler: SchedulerState;
 }
 
@@ -147,7 +156,7 @@ export interface ProfileSession {
   /** This device's signing session public key, from its KeyStore; null when it has no usable connection (spec 02 §4). */
   signingSessionKey(): Promise<string | null>;
   /** Pairs this open profile with its signer again (spec 01 §2). Non-blocking: nothing else waits on it. */
-  pairAgain(ports: PairAgainPorts, signal?: AbortSignal): Promise<PairAgainResult>;
+  pairAgain(ports: PairAgainPorts, signal?: AbortSignal, o?: { /** The person puts a new link in the place of one that is there but doesn't answer, as when My Signet was on a device they are removing: the old one stays until the new one is in. Not over NIP-55, whose link is this phone's own. */ replace?: boolean }): Promise<PairAgainResult>;
   /**
    * The person's deliberate move away from a My Signet that has gone (spec 01 §2), after a confirmation. It tries the link once more, and clears it only if that still can't reach the signer, so a good link can't be deleted by it. Only the link goes: no key, no data. `pairAgain` is then open.
    */
@@ -160,10 +169,12 @@ export interface ProfileSession {
   receiveFacts(): ExplicitFiniteReceiveOperation;
   /** Explicit held ID/time disclosure for one comparison; never fetches or publishes. */
   compareFacts(options: FactComparisonOptions): ExplicitFactComparisonOperation;
+  /** Spec 05 §1 "Look for it now": with sync off in the newest version, one look on the relays of the last version with sync on. Only a person's press calls it. */
+  lookForSync(): LookOperation;
   /** One explicit metadata comparison and bounded selected fact receive. */
   fetchMissingFacts(options: MissingFactFetchOptions): ExplicitMissingFactFetchOperation;
-  /** Separate explicit metadata and outgoing fact ciphertext permission. */
-  repairFacts(options: FactRepairOptions): ExplicitFactRepairOperation;
+  /** Separate explicit metadata and outgoing fact ciphertext permission. `relay`: which configured relay, in canonical order; omitted, the first. */
+  repairFacts(options: FactRepairOptions, relay?: number): ExplicitFactRepairOperation;
   /** One separately requested held media ciphertext repair; the family record's media consent remains necessary. */
   repairMedia(options: MediaRepairOptions): ExplicitMediaRepairOperation;
   /** Whether the accepted family record's media servers allow uploads ('record') or not ('unknown'); no profile can change it (spec 05 §1). */
@@ -189,6 +200,8 @@ export interface ProfileSession {
   beginEditing(): () => void;
   /** The person asked to try again now (spec 03 §3: a refusal is retried only then). Over NIP-55 this tap may also open My Signet's screen, once (01 §2). Only a person's press calls this: `recheckPending` is for everything automatic. */
   retry(): void;
+  /** The person has the messages sealed for them opened that wait here though nothing is missing (spec 05 §5): at most sixteen a press, those that waited then. My Signet may ask. */
+  openMessages(): void;
   /** A timer, not a person, checks one piece of pending work again, even from a refusal that is only "not yet" (the join's invitation not being there). It sets no mark, so nothing it leads to can open My Signet (01 §2); it leaves the button as it is, and every other refusal stays refused (03 §3). */
   recheckPending(id: string): void;
   /** The person's own action is about to need a signature, such as a confirmation they just gave: over NIP-55 it may open My Signet's screen, once (01 §2). Starts nothing, and does nothing over NIP-46. */
@@ -204,13 +217,13 @@ export interface ProfileSession {
    * (a UI confirmation, a port) MUST stop waiting when it fires and must not write afterwards. A body that ignores it is abandoned after
    * `CLOSE_WAIT_MS`, with the session's store closed and its KeyStore locked, so it can only fail.
    */
-  addPending(id: string, run: (signal: AbortSignal) => Promise<PendingOutcome>, opts?: { needsSigner?: boolean }): () => void;
+  addPending(id: string, run: (signal: AbortSignal) => Promise<PendingOutcome>, opts?: { /** A function is asked each round, and that work still runs beside the round, since it may wait for the person. */ needsSigner?: boolean | (() => boolean) }): () => void;
   /**
    * `addPending` for work that needs the session's own parts (family.ts `runAddChild`, child-profile.ts `runRemoveChildProfile`): the body is
    * given the session's Fathom, store, unlocked KeyStore, device key and lane signer (a guardian's or adult's session only; a child's has no
    * signer, so the body is refused with detail `child-profile`). The same signal rules as `addPending` apply: it aborts when the session closes.
    */
-  addHostPending(id: string, run: (host: SessionHost, signal: AbortSignal) => Promise<PendingOutcome>, opts?: { needsSigner?: boolean }): () => void;
+  addHostPending(id: string, run: (host: SessionHost, signal: AbortSignal) => Promise<PendingOutcome>, opts?: { needsSigner?: boolean | (() => boolean) }): () => void;
   /**
    * Runs a short operation with the session's parts (see `SessionHost`): `beginAddChild`, `cancelAddChild`, `addChildStatus`, `resetChildPin`, and the like, which check the
    * family and save a flow's first progress before the work is registered. Throws once the session is closed, and for a child's session (it has no signer and holds
@@ -225,6 +238,9 @@ export interface ProfileSession {
    */
   wantFirstRun(opts?: { checkpoint?: FirstRunDeps['checkpoint'] }): () => void;
   wantRecover(args: { label?: string; platform?: string; replaces?: readonly string[] }): () => void;
+  /** What the relays' catch-up has read while a restore is finishing (spec 02 §2); null until a pass has ended under the current record. */
+  restoreReading(): RestoreReading | null;
+  subscribeRestoreReading(fn: () => void): () => void;
   /** Sets `SessionState.finishingRestore` (`resumeRecovery` in backup.ts: true while the recovery note is set, false once it is cleared). */
   setFinishingRestore(on: boolean): void;
   /**
@@ -261,6 +277,8 @@ function whenAborted(e: unknown): typeof ABORTED {
   throw e;
 }
 
+/** How long after an opening the question about a self-bound device waits for the identity inbox at most (spec 02 §2). */
+const INBOX_WAIT_MS = 120_000;
 const delay = (timers: Timers, ms: number): Promise<void> => new Promise((resolve) => void timers.schedule(ms, resolve));
 
 /** The Web Lock `openFathom` holds while a session may write (core/session.ts: `fathom-db-<database name>`; spec 05 §4 one writer). */
@@ -402,10 +420,14 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
   opening.defer(() => ks.lock());
   try {
   let unlocked: 'ok' | 'ok-pin' | OpenFailure;
+  let rowNamesLock = true;
   try {
     unlocked = await unlock(ks, profile, opts, timers, opening, ports.db);
     // The row said `none` while the store held a PIN, and the PIN opened it: the row heals (as the re-key's does), so the lock screen is asked for next time.
-    if (unlocked === 'ok-pin') await opening.wait(() => updateProfile(ports.db, profile.id, { lock: /^[0-9]+$/.test(opts.pin!) ? 'pin' : 'passphrase' }));
+    if (unlocked === 'ok-pin') rowNamesLock = await opening.wait(() => healLockRow(ports, profile.id, opts.pin!, {
+      unlockPin: (pin) => opening.wait(() => ks.unlockPin(pin)),
+      ...(ks.keyState ? { keyState: () => opening.wait(() => ks.keyState!()) } : {}),
+    }));
   } catch (e) {
     opening.cancel();
     throw e;
@@ -439,9 +461,12 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
   const key: DeviceKey = device;
   // Spec 01 §4 "Resuming, in detail": until a restored profile's recovery has finished, saves are held. A setting that cannot be read holds them too (the recovery re-reads it).
   let finishingRestore = false;
+  /** Whether that is known from the note, not assumed because it could not be read: only then may this device, still unbound, answer a relay's AUTH (05 §6). */
+  let restoreNoted = false;
   if (profile.role !== 'child') {
     try {
       finishingRestore = (await opening.wait(() => db.setting(restoreRecoverKey(profile.id)))) !== null;
+      restoreNoted = finishingRestore;
     } catch {
       opening.check();
       finishingRestore = true;
@@ -503,6 +528,14 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
     if (!Number.isFinite(next)) return;
     cancelOldRelayExpiry = timers.schedule(Math.min((next - now) * 1000, 86_400_000), () => { cancelOldRelayExpiry = null; if (!closed) refreshOldRelays(); });
   }
+  /** Spec 05 §1: the version that turned sync on again for which what was written in between is being queued, or has been. */
+  let queuedFor: string | null = null;
+  function queueWhenOnAgain(core: Fathom): void {
+    const on = core.writable ? syncAgain(core.snapshot()?.records ?? []) : null;
+    if (on === null || on === queuedFor) return;
+    queuedFor = on;
+    void import('./queue-in-between').then((module) => module.queueInBetween(core, ks, on, () => !closed && fathom === core)).then((done) => { if (!done && queuedFor === on) queuedFor = null; }, (error) => { if (queuedFor === on) queuedFor = null; if (!closed) report(error); });
+  }
   let networkLease: RuntimeOutboxLease | null = null;
   /** The record version whose farewell (2 -> 1) has been answered by every old relay, this open. */
   let farewellDoneFor: string | null = null;
@@ -553,7 +586,10 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
   /** When the person last pressed to ask the signer in this session (`retry`), in seconds: the identity inbox gives each wrap that waited on the signer before it
    * one more try (05 §6, 01 §2). */
   let pressedAt: number | null = null;
+  /** The person's last press to have the messages waiting for them opened, and how many it still has to give (`openMessages`). */
+  let waitingFor: InboxPress | null = null;
   let signerState: SignerState = 'none';
+  let keysPending = false;
   let signerCleared: SessionState['signerCleared'] = null;
   let flight: Promise<void> | null = null;
   /** How many `pairAgain` calls have not ended: while any has not, nothing reads the slots, so no second connection starts beside them. A count, so that an attempt ending never clears a later one's hold. */
@@ -572,6 +608,9 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
    * set-up (`childSource`), which takes no hold.
    */
   let sessionFactHolds = 0;
+  let rootsSeen: Snapshot | null = null; // what the last look for a replaced root saw
+  let rootsAnswered = '', owedSeen: Snapshot | null = null; // the removed devices of this person whose removal new roots answer, and what the last look for that saw
+  let owedRemovals = ''; // the unfinished removals already registered as pending work
   let sessionFactSave: Promise<unknown> = Promise.resolve();
   /** A hold has ended since the batch task last looked: a result it left behind may be `held`, which is out of date, so the next round asks again. */
   let batchHoldEnded = false;
@@ -706,7 +745,7 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
     });
     return { ...raw, waiting };
   };
-  const stateNow = (): SessionState => ({ readOnly, signer: signerState, signerCleared, signerLink, signerTrouble, signerNeedsTap: wantsTap && current !== null, editing: editors > 0, keyLost, finishingRestore, scheduler: schedulerNow() });
+  const stateNow = (): SessionState => ({ readOnly, signer: signerState, signerCleared, signerLink, signerTrouble, signerNeedsTap: wantsTap && current !== null, editing: editors > 0, keyLost, finishingRestore, keysPending, scheduler: schedulerNow() });
   const emit = (): void => {
     if (closed) return;
     const s = stateNow();
@@ -743,9 +782,24 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
   };
 
   let wasGuardian = false;
+  // Spec 02 §2: a new device that bound itself is asked about only once the identity inbox has been read since this opening, or after `INBOX_WAIT_MS`. Only where the inbox runs at all.
+  let inboxRead = false, cancelInboxWait: (() => void) | null = null;
+  const inboxUnread = (): boolean => !inboxRead && !!ports.loadOutboxTransport && ports.liveSync !== false && fathom?.snapshot()?.ledger.record.storage.mode === 2;
+  const devicesWaiting = (snap: Snapshot | null, declined: ReadonlySet<string>): boolean => hasDevicesToList(snap, profile.person, declined, deviceOffers, inboxUnread());
+  const endInboxWait = (): void => {
+    if (inboxRead || closed) return;
+    inboxRead = true; cancelInboxWait?.(); cancelInboxWait = null;
+    try {
+      const listNow = devicesWaiting(fathom?.snapshot() ?? null, devicesDeclined);
+      if (listNow && !hadDevicesToList) scheduler.trigger('change');
+      hadDevicesToList = listNow;
+    } catch (e) { report(e); }
+  };
   // Whether the last snapshot had a device for this person to list (`hasDevicesToList`), and the session's declined devices: the edge below wakes the scheduler once, not on every snapshot.
   let hadDevicesToList = false;
   let devicesDeclined: ReadonlySet<string> = new Set();
+  /** The hello each device was followed for (spec 02 §2), by device: a no given meanwhile answers it. */
+  const followedHellos = new Map<string, string>();
   let labelsRecord: string | null = null;
   let labelsSync = Promise.resolve();
   // A profile made by add-a-device (device-setup-target.ts) is registered before it holds a family, so its row has no family id or trust anchor; the picker's labels and a forgotten-lock re-key
@@ -791,13 +845,13 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
     const first = f.snapshot()?.records.at(-1);
     queueLabels(f.snapshot());
     wasGuardian = first !== undefined && recordRole(first, profile.person) === 'guardian';
-    hadDevicesToList = hasDevicesToList(f.snapshot(), profile.person, devicesDeclined, deviceOffers);
+    hadDevicesToList = devicesWaiting(f.snapshot(), devicesDeclined);
     let recordSeen = first?.eventId ?? null;
-    refreshOldRelays();
+    refreshOldRelays(); queueWhenOnAgain(f);
     const offSnapshot = f.subscribe((snap) => {
       if (closed) return;
       const recordNow = snap?.records.at(-1)?.eventId ?? null;
-      if (recordNow !== recordSeen) { recordSeen = recordNow; refreshOldRelays(); }
+      if (recordNow !== recordSeen) { recordSeen = recordNow; refreshOldRelays(); queueWhenOnAgain(f); }
       // Spec 15 §3 child pass: a record that makes this person a guardian (adding a first child) starts the pass now, not at the next open.
       const rec = snap?.records.at(-1);
       queueLabels(snap);
@@ -806,7 +860,7 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
       wasGuardian = guardianNow;
       // Spec 02 §2: another adult's device fact that reaches the managing guardian asks the "List this device?" question within a moment, not at the next 30 s tick. Only the edge, never every snapshot.
       try {
-        const listNow = hasDevicesToList(snap, profile.person, devicesDeclined, deviceOffers);
+        const listNow = devicesWaiting(snap, devicesDeclined);
         if (listNow && !hadDevicesToList) scheduler.trigger('change');
         hadDevicesToList = listNow;
       } catch (e) { report(e); } // a fault in this check never stops the style or the views below
@@ -859,9 +913,16 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
     void old?.close().catch(report);
   }
 
-  const openSession = (signal?: AbortSignal): Promise<Fathom> =>
-    sessionCore.openFathom({ ...(ports.observeOpeningRetirement ? { observeOpeningRetirement: ports.observeOpeningRetirement } : {}), store, keyStore: ks, locks, clock, rng, device: key, person: profile.person, signer: proxy, localProfiles: () => db.profiles(), batchSaveHeld: () => sessionFactHolds > 0,
+  const openSession = async (signal?: AbortSignal): Promise<Fathom> => {
+    const opened = await sessionCore.openFathom({ ...(ports.observeOpeningRetirement ? { observeOpeningRetirement: ports.observeOpeningRetirement } : {}), store, keyStore: ks, locks, clock, rng, device: key, person: profile.person, signer: proxy, onError: report, localProfiles: () => db.profiles(), batchSaveHeld: () => sessionFactHolds > 0, restoring: () => restoreNoted && !closed,
       checkProfileOpening: async () => { if (closed) throw openingAborted(); await readOrdinaryProfile(db, identity); if (closed) throw openingAborted(); }, pause: (ms) => delay(timers, ms), outboxMediaPolicy: mediaPolicy, outboxRepairRelays: oldRelays, ...(ports.outboxEndpoints ? { outboxEndpoints: ports.outboxEndpoints } : {}), ...(signal ? { signal } : {}) });
+    // Spec 02 §4: what an unfinished removal says stays removed is sent nothing, from before anything is sent.
+    try {
+      const progress = await readSealedJson(ks, DEVICE_REMOVAL_NAME).catch((e: unknown) => { report(e); return {}; });
+      if (progress !== null) opened.holdBack((await (await import('./device-removal')).staying(ks, opened.snapshot(), key.pubkey, profile.person)).map((d) => d.device));
+    } catch (e) { report(e); }
+    return opened;
+  };
 
   // ---- the signer (spec 01 §2) -------------------------------------------------------------------------------------
   // One reconnect at a time. A failure leaves `current` null and the state `unreachable`: never signed out. Stored credentials are cleared
@@ -1135,11 +1196,11 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
     priority: -10,
     async run(ctx) {
       // A person's press with no ask out (03 §3: a refusal is retried only when the person asks): the refused recovery, close-child and self-binding items are
-      // forgotten before any step runs, so those flows build them anew and ask again (review G1-01). A timer never does this.
+      // forgotten before any step runs, so those flows build them anew and ask again (review G1-01), and so is this device's own refused batch, which a removal waits for. A timer never does this.
       const pressed = ctx.trigger === 'manual' && ![...detached.values()].some((d) => d.running);
       // The first slot of every round, so an outside event is noted before any step is reached.
       outsideEvent(ctx.trigger);
-      if (pressed && proxy !== null && live() && fathom !== null && fathom.writable) await fathom.retryRefusedSigning(proxy).catch(report);
+      if (pressed && proxy !== null && live() && fathom !== null && fathom.writable) await fathom.retryRefusedSigning(proxy, finishingRestore).catch(report);
       // Only the writer tab talks to the signer (spec 05 §4); a read-only tab has nothing to sign.
       if (proxy === null || !live() || current !== null || fathom === null || !fathom.writable) return idle;
       if (!env.online()) return signerState === 'none' ? needsSigner('signer') : { waiting: [{ what: 'signer', reason: 'offline' }] };
@@ -1321,13 +1382,13 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
         });
       } catch (e) {
         check();
-        if (nameOf(e) !== 'WrongKey') throw e;
+        if (!keyWillNotOpen(e)) throw e;
         return keyLost();
       }
       profileKey.fill(0);
       check();
       const childKeys = checkedKeys(childKs);
-      const dk = await scope.acquire(() => readDeviceKey(childKeys), (value) => { value?.secretKey.fill(0); });
+      const dk = await scope.acquire(() => readChildDeviceKey(childKeys), (value) => { value?.secretKey.fill(0); });
       check();
       if (dk === null || dk.pubkey !== child.device) return keyLost();
       const childStore = await scope.acquire(() => ports.openStore(child.device), closeStore);
@@ -1335,7 +1396,7 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
       releaseProbe(probe);
       let f: Fathom;
       try {
-        f = await scope.acquire(() => sessionCore.openFathom({ ...(ports.observeOpeningRetirement ? { observeOpeningRetirement: ports.observeOpeningRetirement } : {}), checkProfileOpening: async () => { await readOrdinaryProfile(db, child); }, store: childStore, keyStore: childKs, locks, clock, rng, device: dk, person: child.person, signer: cproxy, pause: (ms) => delay(timers, ms), signal: scope.signal }), closeCore);
+        f = await scope.acquire(() => sessionCore.openFathom({ ...(ports.observeOpeningRetirement ? { observeOpeningRetirement: ports.observeOpeningRetirement } : {}), checkProfileOpening: async () => { await readOrdinaryProfile(db, child); }, store: childStore, keyStore: childKs, locks, clock, rng, device: dk, person: child.person, signer: cproxy, onError: report, pause: (ms) => delay(timers, ms), signal: scope.signal }), closeCore);
       } catch (e) {
         check();
         if (nameOf(e) !== 'MetaSealError') throw e;
@@ -1348,6 +1409,8 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
       // judged. The child's own refreshed ring is the only audience capability.
       const source = F().snapshot();
       const sourceRecord = source?.records.at(-1);
+      if (sourceRecord?.guardians.some((member) => member.pubkey === profile.person)) await scope.wait(() => handRecord({ snap: source, store, keyStore: ks }, f, child));
+      check();
       const targetRecord = f.snapshot()?.records.at(-1);
       if (!source || !sourceRecord || !targetRecord || targetRecord.familyId !== sourceRecord.familyId
         || !sourceRecord.guardians.some((member) => member.pubkey === profile.person)
@@ -1373,7 +1436,7 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
         let gave: HostedGive;
         attemptedSource = source;
         try {
-          gave = await scope.wait(() => giveHostedEpochKeys(guardianKeys, childKeys, source, sourceRecord, child.person, { device: child.device, guardian: F() }, {
+          gave = await scope.wait(() => giveHostedEpochKeys(guardianKeys, childKeys, source, sourceRecord, child.person, { device: child.device, by: profile.device, guardian: F() }, {
             audienceOwner: profile.person, requireChildRoot: false, signal: scope.signal,
             sourceCurrent: () => !scope.signal.aborted && live() && env.visible() && audienceSourceUnchanged(source, F().snapshot(), profile.person),
           }));
@@ -1495,10 +1558,23 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
       const keptBefore = keptCount;
       for (const child of (await db.profiles()).filter((p) => p.role === 'child' && p.id !== profile.id)) {
         if (!live() || !env.visible()) { wholePass = false; break; }
+        // The mark stays for good: a version that lists the device can itself be replaced (01 §5). Whether the family has the profile for now is noted beside it, for the screens that can't ask.
+        // The vault a listed profile is for is kept with it, and one the record shows to be from before the child was added again elsewhere is marked, for later and for those screens.
+        if (child.familyId === undefined || child.familyId === rec.familyId) {
+          const { vault, vaultVersion } = vaultFor(rec, child.person);
+          if (vault !== undefined && (child.vaultVersion === undefined || (child.vault !== vault && rec.version >= child.vaultVersion)) && (rec.devices[child.person] ?? []).includes(child.device)) await updateProfile(db, child.id, { vault, vaultVersion });
+          else if (!child.unlisted && unlistedChildProfile(f.snapshot()!, child)) await updateProfile(db, child.id, { unlisted: true });
+        }
+        if (child.unlisted && (child.familyId === undefined || child.familyId === rec.familyId)) {
+          const inFamily = !unlistedChildProfile(f.snapshot()!, child);
+          if (inFamily !== (child.inFamily === true)) await updateProfile(db, child.id, { inFamily });
+        }
         // Registry family metadata can skip a clearly unrelated retained profile;
         // the opened child's accepted record below remains authoritative.
         if ((child.familyId !== undefined && child.familyId !== rec.familyId)
           || !rec.children.some((member) => member.pubkey === child.person)) continue;
+        // What a given-up add left gets no keys of the child's vault, also when the child has been added again since (01 §5).
+        if (unlistedChildProfile(f.snapshot()!, child)) continue;
         const seen = watched.get(child.id);
         const now = clock.nowSeconds();
         // Opening a child's session rebuilds its whole model, so look only when something can have changed: the cadence (24 hours, or the sign
@@ -1552,7 +1628,7 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
   };
 
   // ---- retries of pending work (spec 02 §2: selfBind, recover; plan Task 8: first run) -------------------------------------------
-  function addPending(id: string, run: (signal: AbortSignal) => Promise<PendingOutcome>, o: { needsSigner?: boolean; recurring?: { when(): boolean }; unasked?: () => boolean; /** Ask for one more round when a taken empty result comes in a round whose due-check is true (a late arrival; see below). Only the list-device step, which also zeroes `wakes` when a run asks the person. */ rewake?: { wakes: number } } = {}): () => void {
+  function addPending(id: string, run: (signal: AbortSignal) => Promise<PendingOutcome>, o: { needsSigner?: boolean | (() => boolean); recurring?: { when(): boolean }; unasked?: () => boolean; /** Ask for one more round when a taken empty result comes in a round whose due-check is true (a late arrival; see below). Only the list-device step, which also zeroes `wakes` when a run asks the person. */ rewake?: { wakes: number } } = {}): () => void {
     const outcome = (out: PendingOutcome): TaskResult => {
       // A recurring task stays registered when its work is done: the next device to list will need it again.
       if (out.status === 'done') return o.recurring ? { waiting: [] } : { waiting: [], done: true };
@@ -1593,7 +1669,7 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
           detached.delete(id);
           d = undefined;
         }
-        if (!d?.running && !pickUp(d, ctx)) {
+        if (!d?.running && !pickUp(d, ctx) && !(typeof o.needsSigner === 'function' && !o.needsSigner())) {
           if (!env.online()) { shown.delete(id); return { waiting: [{ what: id, reason: 'offline' }] }; }
           await ensureSigner();
           if (current === null) { shown.delete(id); return { waiting: [{ what: id, reason: signerCleared !== null ? 'needs-signer' : 'cant-reach-signer' }] }; }
@@ -1745,6 +1821,7 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
   opening.defer(() => {
     closed = true;
     cancelOldRelayExpiry?.(); cancelOldRelayExpiry = null;
+    cancelInboxWait?.(); cancelInboxWait = null;
     cancelOutTimer?.(); cancelOutTimer = null;
     retireMedia();
     offNetworkStatus();
@@ -1791,7 +1868,7 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
   // promoted to the writer (`reopen`) owes the same work.
   if (profile.role !== 'child') scheduler.register({ id: 'removal-rotation', priority: 10, run: async () => {
     const core = fathom;
-    if (closed || core === null || !core.writable) return { waiting: [] };
+    if (closed || finishingRestore || core === null || !core.writable) return { waiting: [] };
     // Spec 09 B.6 (M-11): a removed device of this person's could read every share it held keys for; those shares are marked compromised (in any mode).
     if (heldShareCount(core.snapshot(), profile.person) > 0) { const { markCompromisedOnDeviceRemoval } = await import('./calendar-shares'); if (!closed && fathom === core) await markCompromisedOnDeviceRemoval(core); }
     if (closed || fathom !== core) return { waiting: [] };
@@ -1799,13 +1876,42 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
     await core.restageWithheldRerootLocks();
     if (closed || fathom !== core || core.snapshot()?.ledger.record.storage.mode !== 2) return { waiting: [] };
     const { rotateForRemovals } = await import('./tier-rotation');
-    if (!closed && fathom === core) await rotateForRemovals(core);
+    if (!closed && fathom === core) await rotateForRemovals(core, { device: profile.device, now: clock.nowSeconds(), read: networkLease?.familyRead().read ?? true });
+    return { waiting: [] };
+  } });
+  // Spec 04 §6: a removal made here looks again whenever something comes in, since another device can have named a root in place of its own. One that made no new roots, as after a restore or a new sign-in, is
+  // taken up as well: looked for only where this person's identity has removed a device of theirs, until every vault is found to have its new root.
+  if (profile.role !== 'child') scheduler.register({ id: 'removal-roots', priority: 10, run: async ({ trigger }) => {
+    const core = fathom, snap = core?.snapshot() ?? null;
+    if (closed || finishingRestore || !core?.writable || proxy === null || snap === null) return { waiting: [] };
+    const synced = snap.ledger.record.storage.mode === 2, ports = { clock, rng, onError: report };
+    if (synced && snap !== rootsSeen) {
+      const { settleRemoval } = await import('./settle-removal');
+      if (!closed && fathom === core) { await settleRemoval(session, ports); rootsSeen = snap; }
+    }
+    const gone = [...snap.ledger.devices].filter(([device, b]) => b.person === profile.person && device !== profile.device && snap.ledger.identityCuts(device, b.person).length > 0).map(([device]) => device).join();
+    // Some of what it waits for is the time or the reading of the family's facts, so a tick looks again too.
+    if (gone !== '' && gone !== rootsAnswered && (snap !== owedSeen || trigger === 'tick') && !closed && fathom === core) {
+      owedSeen = snap;
+      const { makeOwedRoots } = await import('./roots-after-restore');
+      if (!closed && fathom === core && await makeOwedRoots(session, ports, !synced || (networkLease?.familyRead().read ?? false))) rootsAnswered = gone;
+    }
+    return { waiting: [] };
+  } });
+  // Spec 02 §4: a child's device this device removed is finished once the guardian's own removal of it is stored, a reload later too.
+  if (profile.role !== 'child') scheduler.register({ id: 'child-removal-signature', priority: 10, run: async () => {
+    const core = fathom;
+    if (closed || finishingRestore || !live() || core === null || !core.writable || proxy === null) return { waiting: [] };
+    const { finishChildRemovals, unsignedChildRemovals } = await import('./child-devices'), snap = core.snapshot();
+    if (closed || fathom !== core || snap === null) return { waiting: [] };
+    const owed = unsignedChildRemovals(snap, profile.device, profile.person).join();
+    if (owed !== '' && owed !== owedRemovals) { owedRemovals = owed; session.addHostPending('child-removal-signature', finishChildRemovals); }
     return { waiting: [] };
   } });
   // Spec 02 §1 (M5 task 10a): this device says which session key is its own, whenever it is bound and live and the fold differs: first run, set-up, a new pairing, a restore and a re-key are all this one rule. Runs after the signer task, on every round, because a device may be bound only later in a session. A save that fails (a signer-only profile has no keys) is tried again next round.
   scheduler.register({ id: 'session-fact', priority: 10, run: async () => {
     const core = fathom;
-    if (proxy === null || !live() || core === null || !core.writable || sessionPubkey === null || sessionFactHolds > 0) return { waiting: [] };
+    if (proxy === null || finishingRestore || !live() || core === null || !core.writable || sessionPubkey === null || sessionFactHolds > 0) return { waiting: [] };
     const snap = core.snapshot();
     const request = snap === null ? null : sessionFactToWrite(snap, profile.person, profile.device, sessionPubkey);
     if (request !== null) {
@@ -1818,7 +1924,7 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
   // waiting on the network; the publish lane sends. Triggers: open, change and tick.
   if (profile.role !== 'child') scheduler.register({ id: 'private-calendar-publish', priority: 20, run: async ({ trigger }) => {
     const core = fathom;
-    if (closed || core === null || !core.writable || (trigger !== 'open' && trigger !== 'change' && trigger !== 'tick' && trigger !== 'manual')) return { waiting: [] };
+    if (closed || finishingRestore || core === null || !core.writable || (trigger !== 'open' && trigger !== 'change' && trigger !== 'tick' && trigger !== 'manual')) return { waiting: [] };
     if (heldShareCount(core.snapshot(), profile.person) === 0) return { waiting: [] };
     const { publishRound, onCalendarReadBack } = await import('./calendar-publisher');
     if (closed || fathom !== core) return { waiting: [] };
@@ -1840,8 +1946,13 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
   const firstReconnect = readOnly ? Promise.resolve() : ensureSigner();
   scheduler.trigger('open');
 
+  // Asked once: whether there is a sync transport doesn't change while a profile is open, and nothing looks at the port while the app is hidden or offline.
+  const syncs = !!ports.loadOutboxTransport;
+  if (syncs && ports.liveSync !== false && proxy !== null) cancelInboxWait = timers.schedule(INBOX_WAIT_MS, endInboxWait);
   networkLease = network.lease({
-    current: () => closed || finishingRestore ? null : fathom,
+    current: () => closed ? null : fathom,
+    // Spec 01 §4 "Resuming, in detail": while a restore is finishing the network only receives, so what the lost device sent is taken in before it is cut (02 §2).
+    receiveOnly: () => finishingRestore,
     retireMedia,
     mediaFetch: {
       // Read when a pass starts (a Runtime without an endpoint codec or a sync transport fetches nothing), never at open.
@@ -1852,20 +1963,22 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
     },
     mediaChoice: core => !closed && !finishingRestore && fathom === core && recordConsent() && !closed && !finishingRestore && fathom === core,
     // Spec 05 §6: a Runtime with a sync transport runs its lanes on its own in mode 2, including the live subscription and its catch-up.
-    clock, timers, env, automatic: !!ports.loadOutboxTransport, device: profile.device,
-    ...(ports.loadOutboxTransport && ports.liveSync !== false ? { live: lazyLiveLane } : {}),
+    clock, timers, env, automatic: syncs, device: profile.device, ...(ports.monotonic ? { monotonic: () => ports.monotonic!().ms } : {}),
+    ...(syncs && ports.liveSync !== false ? { live: lazyLiveLane } : {}),
     // Spec 05 §6 (task 12a): the paged catch-up's per-relay cursors, so a reload resumes where the last pass got to.
     pagingProgress: { read: () => readSealedJson(ks, CATCH_UP_PROGRESS_NAME).catch(() => null), write: (value: { v: number }) => writeSealedJson(ks, CATCH_UP_PROGRESS_NAME, { ...value }) },
     // Spec 05 §6 identity inbox: a guardian's profile with a signer only (the inbox checks the guardian; a child's profile has no signer of its own, and its identity cannot open wraps).
     ...(proxy === null ? {} : {
+      inboxRead: endInboxWait,
       identityProgress: {
         read: () => readSealedJson(ks, IDENTITY_INBOX_NAME).catch(() => null),
         write: (value: { v: number }) => writeSealedJson(ks, IDENTITY_INBOX_NAME, { ...value }),
       },
       // Spec 05 §6: the inbox counts a try only against a signer that was asked; one the person pairs again releases the wraps a signer refusal parked, and a
       // press releases each wrap that waited on the signer before it (backing off or parked) for one more try.
-      identitySigner: { connected: () => current !== null, pairedAt: () => pairedAt, pressedAt: () => pressedAt },
+      identitySigner: { connected: () => current !== null, pairedAt: () => pairedAt, pressedAt: () => pressedAt, waitingFor: () => waitingFor },
       identityHooks: (core: Fathom) => ({
+        declined: (device: string) => devicesDeclined.has(device) || deviceOffers.get(device)?.declined === true,
         async rootHello(hello: { vaultId: string; rootFp: string; n: number }, signal: AbortSignal): Promise<'done' | 'retry' | 'signer'> {
           if (closed || fathom !== core) return 'retry';
           const { listHelloRoot } = await import('./root-hello');
@@ -1877,6 +1990,10 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
           if (outcome.signer) return 'signer';
           if (outcome.status === 'refused') report(new Error(`root hello not listed: ${outcome.detail ?? 'refused'}`));
           return 'retry';
+        },
+        async dropRootHello(hello: { vaultId: string; rootFp: string; n: number }): Promise<void> {
+          const { dropRootHello } = await import('./root-hello');
+          if (!closed && fathom === core) await dropRootHello({ keyStore: ks }, hello);
         },
         // Spec 06 §5 (d), M4 task 6: a `devices` hello from a member's device after a camera flow; the managing guardian's device lists the new key.
         async setup(inner: string, from: string, signal: AbortSignal) {
@@ -1895,8 +2012,21 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
           if (!hello) return 'none' as const;
           if (closed || fathom !== core) return later;
           // Spec 02 §2: a hello that stands is an offer the person confirms in Fathom (the list-device flow), never signed here.
+          // Spec 02 §2, 06 §5: its facts may bind the device while the hello still waits, and the person is asked then. A no to that is the answer to this hello too.
+          if (devicesDeclined.has(hello.add) && followedHellos.get(hello.add) === hello.id) { core.endHello(hello.add); return 'done' as const; }
+          // A no from before the app was last closed answers it as well, unless the record lists the device by now (a yes on another device of this person): then its evidence is still of use.
+          if ((await readDeclinedHellos({ keyStore: ks })).includes(hello.id) && !core.snapshot()?.records.at(-1)?.devices[hello.member]?.includes(hello.add)) { if (followedHellos.get(hello.add) === hello.id) core.endHello(hello.add); return 'done' as const; }
+          if (closed || fathom !== core) return later;
           const outcome = await listHelloDevice({ profile, fathom: F, store, keyStore: ks, device: key, signer: proxy }, report, signal, hello, deviceOffers, () => scheduler.trigger('change'));
-          if (outcome.status === 'done') return 'done' as const;
+          // Only the new device itself can end its own: anyone may name its key in a message of another form.
+          if (outcome.status === 'done') { if (hello.selfBinding) core.endHello(hello.add); return 'done' as const; }
+          // Spec 02 §2: the removals it waits for are in the new device's own facts, which are fetched now, though the record doesn't list it; also once it waits for the person's answer alone, until something
+          // here binds the device. The Core judges the hello again.
+          const offer = deviceOffers.get(hello.add), declined = devicesDeclined.has(hello.add) || offer?.id === hello.id && offer.declined;
+          if (outcome.on?.on === 'removals' && hello.selfBinding && !declined && !closed && fathom === core) {
+            followedHellos.set(hello.add, hello.id);
+            core.followHello({ member: hello.member, device: hello.add, ...hello.selfBinding });
+          }
           return outcome.on ? { on: outcome.on } : later;
         },
       }),
@@ -1919,29 +2049,40 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
     },
     observe(actual) { const observe = ports.observeNetworkRetirement; observe?.call(undefined, actual); },
     acquireNetwork() {
-      if (closed || finishingRestore || fathom === null) return Promise.reject(openingAborted());
+      if (closed || fathom === null) return Promise.reject(openingAborted());
       const core = fathom, locks = ports.locks;
-      if (closed || finishingRestore || fathom !== core) return Promise.reject(openingAborted());
+      if (closed || fathom !== core) return Promise.reject(openingAborted());
       const method = locks.tryHold;
-      if (closed || finishingRestore || fathom !== core) return Promise.reject(openingAborted());
+      if (closed || fathom !== core) return Promise.reject(openingAborted());
       return method.call(locks, 'fathom-sync-network');
     },
     ...(ports.locks.hold ? { holdNetwork(signal: AbortSignal) {
-      if (closed || finishingRestore) return Promise.reject(openingAborted());
+      if (closed) return Promise.reject(openingAborted());
       const locks = ports.locks, method = locks.hold!;
       return method.call(locks, 'fathom-sync-network', signal);
     } } : {}),
     load(attachment) {
-      if (closed || finishingRestore || fathom === null) return Promise.reject(openingAborted());
+      if (closed || fathom === null) return Promise.reject(openingAborted());
       const core = fathom;
       const load = ports.loadOutboxTransport;
-      if (closed || finishingRestore || fathom !== core) return Promise.reject(openingAborted());
+      if (closed || fathom !== core) return Promise.reject(openingAborted());
       if (!load) return Promise.reject(named('NotSupportedError', 'outbox transport unavailable'));
       return load.call(undefined, attachment);
     },
     onError: reportNow,
   });
-  offNetworkStatus = networkLease.subscribe(syncStatus.transport);
+  offNetworkStatus = networkLease.subscribe((transport) => {
+    syncStatus.transport(transport);
+    const pending = keysAreOpen(transport);
+    if (pending !== keysPending) { keysPending = pending; emit(); }
+  });
+  const familySync: FamilySync = {
+    clock,
+    familyRead: () => networkLease?.familyRead() ?? { read: false, behind: [], part: [] },
+    receive: (options, observe) => networkLease!.receive(options, observe),
+    schedule: (ms, fn) => timers.schedule(ms, fn),
+    recheck: () => { if (!closed) scheduler.trigger('change'); },
+  };
   const session: ProfileSession = {
     async modelReady(digest, revision, confirm = false) {
       if (closed || !/^[a-f0-9]{64}$/.test(digest) || !/^[a-f0-9]{64}$/.test(revision)) return false;
@@ -1973,8 +2114,13 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
     raiseKeysWaiting(why) { if (!closed) networkLease!.raiseKeysWaiting(why); },
     receiveFacts() { return networkLease!.receive(); },
     compareFacts(options) { return networkLease!.compare(options); },
+    lookForSync() {
+      const said = (reason: 'offline' | 'not-now'): LookOperation => ({ result: Promise.resolve({ kind: 'refused', reason }), settled: Promise.resolve(), cancel() {} });
+      if (closed || readOnly || finishingRestore) return said('not-now');
+      return ports.env.online() ? networkLease!.look(ports.outboxEndpoints) : said('offline');
+    },
     fetchMissingFacts(options) { return networkLease!.fetchMissing(options); },
-    repairFacts(options) { return networkLease!.repair(options); },
+    repairFacts(options, relay) { return networkLease!.repair(options, relay); },
     repairMedia(options) { return networkLease!.repairMedia(options); },
     mediaConsentState: () => recordConsent() ? 'record' : 'unknown',
     subscribeBlobs(fn) { blobListeners.add(fn); return () => { blobListeners.delete(fn); }; },
@@ -2016,6 +2162,12 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
       // The identity inbox is not a scheduler task: the press frees the wraps waiting on the signer and starts a pass now, inside the tap's 30 seconds (01 §2).
       if (!closed) { pressedAt = clock.nowSeconds(); networkLease?.catchUpNow(); }
     },
+    openMessages: () => {
+      if (closed) return;
+      current?.allowOneScreen?.();
+      pressedAt = clock.nowSeconds(); waitingFor = { at: pressedAt, left: MESSAGES_PER_PRESS };
+      networkLease?.catchUpNow();
+    },
     recheckPending: (id) => {
       const d = detached.get(id);
       // A refusal the last round has yet to take would answer this round in place of the check.
@@ -2035,12 +2187,17 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
         if (!closed) scheduler.trigger('change');
       };
     },
+    restoreReading: () => (closed ? null : networkLease!.restoreReading()),
+    subscribeRestoreReading: (fn) => networkLease!.subscribeRestoreReading(fn),
     setFinishingRestore(on) {
+      restoreNoted = on;
       if (finishingRestore === on) return;
       finishingRestore = on;
       if (on) retireMedia();
       networkLease?.changed();
       emit();
+      // The work held meanwhile (rotations, this device's session, calendars) is owed now.
+      if (!on) scheduler.trigger('change');
     },
     addPending,
     addHostPending: (id, run, o) => {
@@ -2049,7 +2206,7 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
         async (signal) => {
           // A child's profile has no signer of its own (spec 15 §3); the work here is an adult's or a guardian's.
           if (proxy === null) return { status: 'refused', detail: 'child-profile' };
-          return run({ profile, fathom: F, store, keyStore: ks, device: key, signer: proxy }, signal);
+          return run({ profile, fathom: F, store, keyStore: ks, device: key, signer: proxy, ...(syncs ? { sync: familySync } : {}) }, signal);
         },
         o,
       );
@@ -2059,7 +2216,7 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
     async withHost(fn) {
       if (closed) throw new Error('this profile session is closed');
       if (proxy === null) throw new Error('a child profile has no family operations');
-      return fn({ profile, fathom: F, store, keyStore: ks, device: key, signer: proxy });
+      return fn({ profile, fathom: F, store, keyStore: ks, device: key, signer: proxy, ...(syncs ? { sync: familySync } : {}) });
     },
     wantSelfBind: (args) =>
       addPending('self-bind', async (signal) => {
@@ -2100,13 +2257,15 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
         async (signal) => {
           if (proxy === null) return { status: 'done' };
           finished = false;
-          const outcome = await runListDevices({ profile, fathom: F, store, keyStore: ks, device: key, signer: proxy }, asking, signal, declined, deviceOffers);
+          // A no ends the fetching for a device only a hello named (02 §2), whichever way the question came, and at once: the next question can stay open for days.
+          const outcome = await runListDevices({ profile, fathom: F, store, keyStore: ks, device: key, signer: proxy }, asking, signal, declined, deviceOffers,
+            { messageOf: (device) => followedHellos.get(device), ended: (device) => fathom?.endHello(device) }, inboxUnread);
           // A decline changes no snapshot: read the kept answer again, so the next device to arrive is a new edge (above, in `attach`).
-          hadDevicesToList = hasDevicesToList(fathom?.snapshot() ?? null, profile.person, declined, deviceOffers);
+          hadDevicesToList = devicesWaiting(fathom?.snapshot() ?? null, declined);
           finished = outcome.status === 'done';
           return outcome;
         },
-        { unasked: () => finished, rewake, recurring: { when: () => proxy !== null && hasDevicesToList(fathom?.snapshot() ?? null, profile.person, declined, deviceOffers) } },
+        { unasked: () => finished, rewake, recurring: { when: () => proxy !== null && devicesWaiting(fathom?.snapshot() ?? null, declined) } },
       );
       scheduler.trigger('change');
       return off;
@@ -2155,7 +2314,7 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
       }
       return release;
     },
-    async pairAgain(pairPorts, signal) {
+    async pairAgain(pairPorts, signal, o) {
       if (proxy === null || readOnly) return { ok: false, reason: 'not-writer' };
       if (closed || !live()) return { ok: false, reason: 'closed' };
       const call = ++pairCall;
@@ -2181,7 +2340,8 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
         if (call !== pairCall || signal?.aborted === true) { finish(); return { ok: false, reason: 'pairing-failed', error: 'AbortError' }; }
         if (closed || !live()) { finish(); return { ok: false, reason: 'closed' }; }
         // Only a state that asks for it: a good link out of reach (`unreachable`) has `signerCleared` null, and a pairing would delete it.
-        if (current !== null || signerCleared === null) { finish(); return { ok: false, reason: 'not-needed' }; }
+        const replace = o?.replace === true && signerCleared === null && signerLink !== 'nip55';
+        if (!replace && (current !== null || signerCleared === null)) { finish(); return { ok: false, reason: 'not-needed' }; }
         pairAttempt = attempt;
         const settled = (r: PairAgainResult): PairAgainResult => {
           // Waiting on the person: the attempt holds a connection, and the slots stay this attempt's until it ends.
@@ -2191,7 +2351,7 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
           return { ...r, retry: () => r.retry().then(settled, (e: unknown) => { finish(); throw e; }), cancel: giveUp };
         };
         return settled(await runPairAgain({
-          ks,
+          ks: replace ? stagedSlots(ks) : ks,
           rng,
           person: profile.person,
           stillOpen: live,
@@ -2202,6 +2362,7 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
             sessionPubkey = clientPubkey;
             signerState = 'connected';
             signerCleared = null;
+            signerTrouble = null; // of the link this one took the place of
             emit();
             endedSilent.clear(); // a signer connected by the person is an outside event (03 §3)
             scheduler.trigger('change');
@@ -2263,6 +2424,7 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
       if (closed) return;
       closed = true;
       cancelOldRelayExpiry?.(); cancelOldRelayExpiry = null;
+      cancelInboxWait?.(); cancelInboxWait = null;
       offNetworkStatus();
       // Start actual retirement before any foreign cancellation/draft callbacks.
       const networkDone = networkLease!.close().catch(reportNow);
@@ -2348,7 +2510,7 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
   outboxLeases.set(session, networkLease);
   mediaKicks.set(session, kickMediaFetch);
   opening.finish();
-  return { ok: true, session };
+  return { ok: true, session, ...(rowNamesLock ? {} : { unnamedLock: true as const }) };
   } catch (error) {
     opening.cancel();
     throw error;

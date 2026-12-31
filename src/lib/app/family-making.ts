@@ -8,7 +8,7 @@ import { type DeviceDb, familyMakingKey } from './device-db';
 // A removal of a child profile is noted too (kind `remove-child`, the profile being removed): its sealed progress outlives the profile's row, so the screens find it again by this.
 // Written BEFORE the sealed progress each time it moves and cleared AFTER the sealed progress is deleted, so the setting is never behind the progress: a crash between
 // the two leaves a flow the re-key finds nothing to resume (it checks what exists, as every resumable flow does, 01 §4), never a flow it cannot see.
-// JSON: `{ "v": 1, "flows": [{ "kind", "step", "vault", "child", "profile", "device", "alone" }] }`; ids are lowercase hex (32 for a vault or profile id, 64 for a key).
+// JSON: `{ "v": 1, "flows": [{ "kind", "step", "vault", "child", "profile", "device", "alone", "again"? }] }`; ids are lowercase hex (32 for a vault or profile id, 64 for a key).
 
 export type FlowKind = 'add-child' | 'child-profile' | 'remove-child';
 
@@ -26,6 +26,8 @@ export interface MakingFlow {
   device: string | null;
   /** A child-profile flow begun on its own ("Add a child to this device"), not as the end of an add-a-child (which runs it itself). */
   alone: boolean;
+  /** A removal that is followed by a new profile for the same child ("Set up again"): the new profile's id. The old one can be gone already, and then this is all a re-key sees of it. */
+  again?: string;
 }
 
 export interface FlowId {
@@ -57,7 +59,8 @@ export async function readFamilyMaking(db: DeviceDb, guardianProfileId: string):
   for (const f of o['flows'] as unknown[]) {
     if (!isObject(f) || (f['kind'] !== 'add-child' && f['kind'] !== 'child-profile' && f['kind'] !== 'remove-child') || typeof f['step'] !== 'string' || f['step'].length === 0 || f['step'].length > 32) return null;
     if (!hexOrNull(f['vault'], HEX32) || !hexOrNull(f['child'], HEX64) || !hexOrNull(f['profile'], HEX32) || !hexOrNull(f['device'], HEX64) || typeof f['alone'] !== 'boolean') return null;
-    out.push({ kind: f['kind'], step: f['step'], vault: f['vault'], child: f['child'], profile: f['profile'], device: f['device'], alone: f['alone'] });
+    if (!(f['again'] === undefined || (typeof f['again'] === 'string' && HEX32.test(f['again'])))) return null;
+    out.push({ kind: f['kind'], step: f['step'], vault: f['vault'], child: f['child'], profile: f['profile'], device: f['device'], alone: f['alone'], ...(typeof f['again'] === 'string' ? { again: f['again'] } : {}) });
   }
   return out;
 }

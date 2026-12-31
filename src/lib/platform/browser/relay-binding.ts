@@ -2,7 +2,7 @@ import { RelayPhysicalWork } from '../../core/sync/relay-physical';
 import { startBoundNegentropy, unavailableNegentropy, type BoundNegentropyOperation, type NegentropyPoolConnection } from './finite-negentropy-binding';
 import { isIdentityWrapScope, type NegentropyExchangeReply, type NegentropyQueryScope } from './finite-negentropy-types';
 import { captureNegentropyScope } from './finite-negentropy-parser';
-import type { SyncQuery } from '../../core/sync/finite-receive-types';
+import { LIVE_SUBSCRIPTIONS_MAX, type SyncQuery } from '../../core/sync/finite-receive-types';
 import type { FiniteFactBatchReply, FiniteFactReceiveSummary, FiniteFactReceiveTransportOperation } from '../../app/finite-receive';
 import { startFiniteFactsQuery, type FiniteFactsOperation } from './finite-facts';
 import { captureSyncQuery, wireBytes } from './finite-facts-parser';
@@ -110,13 +110,13 @@ interface Slot {
   received: number;
 }
 const CONNECT_TIMEOUT_MS = 10_000;
-/** An identity read or comparison waits for a physical slot through at most this many slot changes, each within `CONNECT_TIMEOUT_MS`, then reports busy. */
+/** A read or comparison that waits for a physical slot does so through at most this many slot changes, each within `CONNECT_TIMEOUT_MS`, then reports busy. */
 const SLOT_WAKES = 16;
 const MAX_CONNECTIONS = 4;
+/** Stands for a scope that did not read as one: refused (`protocol`) as any malformed scope is. */
+const NO_SCOPE = Object.freeze({}) as unknown as NegentropyQueryScope;
 const MAX_START_FRAMES = 8;
 const MAX_PUBLICATIONS = 4;
-/** Two live subscriptions (facts and device wraps) on each of up to four sockets. */
-const MAX_LIVE = 8;
 /** Spec 09 B.8: a calendar read's own deadline once its REQ has gone out. */
 const CALENDAR_READ_TIMEOUT_MS = 15_000;
 
@@ -284,11 +284,18 @@ export function createRelayBinding(ports: RelayBindingPorts): PhysicallyOwnedRel
       if (current(slot) && slot.operations.has(each)) deliver(each, raw, frame);
     }
   }
-  /** Closes the least recently used socket with nothing on it, if there is one, so the budget it holds comes free. */
+  /** Closes the least recently used socket with nothing on it, if there is one, so the budget it holds comes free. Not while another is closing: that one's slot is on its way. */
   function closeIdleSlot(): void {
+    if (retiringSlot()) return;
     const idle = [...slots.values()].filter((slot) => slot.operations.size === 0 && slot.state === 'ready')
       .sort((a, b) => a.used - b.used || a.endpoint.localeCompare(b.endpoint))[0];
     if (idle) drop(idle, { kind: 'unavailable', reason: 'closed' });
+  }
+  const retiringSlot = (): boolean => [...slots.values()].some((slot) => slot.state === 'retiring');
+  /** Spec 05 §6: whether a device read or comparison on this endpoint wants only a slot that is already on its way back: the budget is full and one of its sockets is closing
+   * (an idle one it asked to close itself, `closeIdleSlot`). With work on all four sockets nothing is coming back, and it is busy at once. */
+  function slotComing(endpoint: string): boolean {
+    return !stopped && !poisoned && !slots.has('device\0' + endpoint) && slots.size >= MAX_CONNECTIONS && retiringSlot();
   }
   function acquire(endpoint: string, owner?: Operation, role: ConnectionRole = 'device'): Slot | null {
     const key = role + '\0' + endpoint;
@@ -471,7 +478,7 @@ export function createRelayBinding(ports: RelayBindingPorts): PhysicallyOwnedRel
     let answer!: (value: FiniteFactReceiveSummary) => void, settle!: () => void;
     const result = new Promise<FiniteFactReceiveSummary>((done) => { answer = done; }), settled = new Promise<void>((done) => { settle = done; });
     const empty = (stop: FiniteFactReceiveSummary['stop']): FiniteFactReceiveSummary => ({ stop, receivedEvents: 0, receivedBytes: 0, deliveredEvents: 0, relayComplete: 'unverified' });
-    if (!live && queryOccupied || live && lives >= MAX_LIVE || stopped || poisoned) { answer(empty({ kind: 'unavailable', reason: stopped || poisoned ? 'closed' : 'busy' })); settle(); return { result, settled, cancel() {} }; }
+    if (!live && queryOccupied || live && lives >= LIVE_SUBSCRIPTIONS_MAX || stopped || poisoned) { answer(empty({ kind: 'unavailable', reason: stopped || poisoned ? 'closed' : 'busy' })); settle(); return { result, settled, cancel() {} }; }
     const reservation = {}; if (live) lives++; else queryOccupied = reservation;
     const input = captureSyncQuery(source);
     let slot: Slot | null = null, machine: FiniteFactsOperation | null = null, done = false, physical = false, started = false, acquiring = false;
@@ -520,6 +527,8 @@ export function createRelayBinding(ports: RelayBindingPorts): PhysicallyOwnedRel
         const role: ConnectionRole = identity ? 'identity-publication' : 'device';
         // Spec 05 §6 identity inbox: an identity read waits (bounded) for a physical slot to free rather than failing busy. The live lane holds device sockets on
         // the first three relays, so a fourth socket is all there is; each identity read retires its socket when done, and the next relay's read waits for it.
+        // A device read waits only for a socket that is already closing (`slotComing`): with five relays the fourth's idle socket holds the slot the fifth needs.
+        const admittedRevision = pauseRevision;
         let wakes = SLOT_WAKES;
         const take = (): void => {
           if (stopped || poisoned) { finish(empty({ kind: 'unavailable', reason: 'closed' })); return; }
@@ -530,10 +539,12 @@ export function createRelayBinding(ports: RelayBindingPorts): PhysicallyOwnedRel
             else physicalDone();
             return;
           }
-          if (!slot && identity && wakes-- > 0 && waitable(input.endpoint, role)) {
+          if (!slot && !live && wakes-- > 0 && (identity ? waitable(input.endpoint, role) : slotComing(input.endpoint))) {
             void nextSlotChange(CONNECT_TIMEOUT_MS, signal).then(changed => {
               if (done) return;
               if (!changed) { finish(empty({ kind: 'unavailable', reason: signal.aborted ? 'cancelled' : 'busy' })); return; }
+              // The pool was paused meanwhile: what waited opens nothing afterwards.
+              if (!identity && pauseRevision !== admittedRevision) { finish(empty({ kind: 'unavailable', reason: 'cancelled' })); return; }
               try { take(); } catch { finish(empty({ kind: 'error', code: 'connection' })); }
             });
             return;
@@ -601,15 +612,16 @@ export function createRelayBinding(ports: RelayBindingPorts): PhysicallyOwnedRel
   }
   function negentropyInPool(scope: NegentropyQueryScope, initial: Uint8Array, callbacks: Parameters<NonNullable<RelayBinding['negentropy']>>[2], signal: AbortSignal, identity = false): BoundNegentropyOperation {
     if (stopped || poisoned || queryOccupied) return unavailableNegentropy(stopped || poisoned ? 'closed' : 'busy');
-    // Each role compares only its own scope: family facts on the device socket, the identity's gift wraps on the identity socket (spec 05 §6).
-    let identityScope: boolean;
-    try { identityScope = isIdentityWrapScope(scope); } catch { identityScope = false; }
-    if (identityScope !== identity) return { result: Promise.resolve({ stop: { kind: 'error', code: 'protocol' }, sentFrames: 0, receivedFrames: 0, binaryBytes: 0 }), settled: Promise.resolve(), cancel() {} };
+    // Reserved before the scope is read: a getter on it could otherwise start another operation in this one's place.
     const reservation = {}, admittedRevision = pauseRevision; queryOccupied = reservation;
+    // Read once, here: the scope that is judged is the scope that is asked for. Each role compares only its own: family facts on the device socket, the identity's gift
+    // wraps on the identity socket (spec 05 §6).
+    const captured = captureNegentropyScope(scope);
+    if (!captured || isIdentityWrapScope(captured) !== identity) { queryOccupied = null; return { result: Promise.resolve({ stop: { kind: 'error', code: 'protocol' }, sentFrames: 0, receivedFrames: 0, binaryBytes: 0 }), settled: Promise.resolve(), cancel() {} }; }
     let connection: Slot | null = null, owner: Operation | null = null;
     const nativeAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;
     const owns = (): boolean => connection !== null && owner !== null && current(connection) && connection.operations.has(owner);
-    return startBoundNegentropy(scope, initial, callbacks, {
+    return startBoundNegentropy(captured, initial, callbacks, {
       active: () => !stopped && !poisoned && queryOccupied === reservation && pauseRevision === admittedRevision,
       acquire(endpoint, events): NegentropyPoolConnection | null {
         owner = { query: true, queryMachine: events, starting: false, early: [], retire: events.retire, finish(outcome) {
@@ -697,38 +709,60 @@ export function createRelayBinding(ports: RelayBindingPorts): PhysicallyOwnedRel
     if (stopped || poisoned) return queryInPool(source, only, signal, false, true);
     return ownPoolOperation(() => queryInPool(source, only, signal, false, true));
   }
-  function negentropy(...args: Parameters<NonNullable<RelayBinding['negentropy']>>): BoundNegentropyOperation {
-    if (stopped || poisoned) return negentropyInPool(...args);
-    return ownPoolOperation(() => negentropyInPool(...args));
+  /** A comparison's scope, read once, for one that may have to wait. The one finite read is held meanwhile, so an operation started by a getter on the scope is refused
+   * busy, as it is once the comparison runs. Null when it is no scope. */
+  function readScope(scope: NegentropyQueryScope): NegentropyQueryScope | null {
+    const reading = {}; queryOccupied ??= reading;
+    try { return captureNegentropyScope(scope); } finally { if (queryOccupied === reading) queryOccupied = null; }
+  }
+  /** Spec 05 §6: as a device read (`queryInPool`), a comparison waits for a slot only while a socket that gives it one is closing. */
+  function negentropy(...[scope, initial, callbacks, signal]: Parameters<NonNullable<RelayBinding['negentropy']>>): BoundNegentropyOperation {
+    const begin = (source: NegentropyQueryScope): BoundNegentropyOperation => stopped || poisoned ? negentropyInPool(source, initial, callbacks, signal) : ownPoolOperation(() => negentropyInPool(source, initial, callbacks, signal));
+    // Nothing to wait for: the scope is first read once the comparison has its place.
+    if (stopped || poisoned || queryOccupied || slots.size < MAX_CONNECTIONS) return begin(scope);
+    // What is no scope is refused as one: `begin` never reads the caller's again.
+    const captured = readScope(scope), query = captured ?? NO_SCOPE;
+    if (!captured || stopped || poisoned || slots.has('device\0' + captured.endpoint) || slots.size < MAX_CONNECTIONS) return begin(query);
+    return beginWithSlot(captured.endpoint, 'device', () => begin(query), signal);
   }
   /** Spec 05 §6 identity inbox: a windowless comparison of the identity's gift wraps on the identity socket, never authenticated. Like an identity read, it waits
    * (bounded) for a physical slot rather than failing busy, and retires its socket when done. */
   function identityNegentropy(scope: NegentropyQueryScope, initial: Uint8Array, callbacks: { exchange(frame: Uint8Array, signal: AbortSignal): Promise<NegentropyExchangeReply> }, signal: AbortSignal): BoundNegentropyOperation {
     const only = { exchange: callbacks.exchange };
-    const begin = (): BoundNegentropyOperation => stopped || poisoned ? negentropyInPool(scope, initial, only, signal, true) : ownPoolOperation(() => negentropyInPool(scope, initial, only, signal, true));
-    let endpoint: string | null;
-    try { const captured = captureNegentropyScope(scope); endpoint = captured && isIdentityWrapScope(captured) ? captured.endpoint : null; } catch { endpoint = null; }
-    if (endpoint === null || stopped || poisoned || !waitable(endpoint, 'identity-publication')) return begin();
+    const captured = readScope(scope), query = captured ?? NO_SCOPE;
+    const begin = (): BoundNegentropyOperation => stopped || poisoned ? negentropyInPool(query, initial, only, signal, true) : ownPoolOperation(() => negentropyInPool(query, initial, only, signal, true));
+    if (!captured || !isIdentityWrapScope(captured) || stopped || poisoned || !waitable(captured.endpoint, 'identity-publication')) return begin();
+    return beginWithSlot(captured.endpoint, 'identity-publication', begin, signal);
+  }
+  /** Begins a comparison once the pool has a slot for it, or once waiting is no use (it then reports busy). */
+  function beginWithSlot(at: string, role: 'device' | 'identity-publication', begin: () => BoundNegentropyOperation, signal: AbortSignal): BoundNegentropyOperation {
     let inner: BoundNegentropyOperation | null = null, over = false, answer!: (value: Awaited<BoundNegentropyOperation['result']>) => void, settle!: () => void, fail!: (cause: unknown) => void;
     const result = new Promise<Awaited<BoundNegentropyOperation['result']>>(yes => { answer = yes; }), settled = new Promise<void>((yes, no) => { settle = yes; fail = no; });
     void settled.catch(() => {});
-    const waiting = new AbortController(), at = endpoint;
+    const waiting = new AbortController(), admittedRevision = pauseRevision, stopWaiting = (): void => waiting.abort();
+    const unavailable = (reason: 'cancelled' | 'closed'): void => {
+      over = true; answer({ stop: { kind: 'unavailable', reason }, sentFrames: 0, receivedFrames: 0, binaryBytes: 0 }); settle();
+    };
+    signal.addEventListener('abort', stopWaiting, { once: true });
     void (async () => {
-      for (let wakes = SLOT_WAKES; !over && !signal.aborted && !stopped && !poisoned && waitable(at, 'identity-publication') && wakes > 0; wakes--) {
-        // As `acquire` does for an identity read: a socket with nothing on it gives way (a finished identity publication leaves one). Otherwise no slot changes, this
-        // waits out the limit and reports busy, and the inbox leaves this relay until its next pass.
+      for (let wakes = SLOT_WAKES; !over && !signal.aborted && !stopped && !poisoned && wakes > 0; wakes--) {
+        // As `acquire` does for a read: a socket with nothing on it gives way (a finished publication, or another relay's turn, leaves one). Otherwise an identity
+        // comparison waits out the limit for a slot to change and reports busy (the inbox leaves this relay until its next pass), and a device one is busy at once.
         // One socket at a time: a retiring one is already freeing the slot, and its retirement wakes this loop.
-        if (!slots.has('identity-publication\0' + at) && slots.size >= MAX_CONNECTIONS && ![...slots.values()].some((slot) => slot.state === 'retiring')) closeIdleSlot();
+        if (!slots.has(role + '\0' + at) && slots.size >= MAX_CONNECTIONS) closeIdleSlot();
+        if (!(role === 'device' ? slotComing(at) : waitable(at, role))) break;
         if (!await nextSlotChange(CONNECT_TIMEOUT_MS, waiting.signal)) break;
       }
+      signal.removeEventListener('abort', stopWaiting);
       if (over) return;
+      // The pool was paused meanwhile: what waited opens nothing afterwards.
+      if (role === 'device' && !stopped && !poisoned && pauseRevision !== admittedRevision) { unavailable('cancelled'); return; }
       inner = begin();
       void inner.result.then(answer); void inner.settled.then(settle, fail);
     })();
     return { result, settled, cancel(reason) {
       if (inner) { inner.cancel(reason); return; }
-      if (over) return; over = true; waiting.abort();
-      answer({ stop: { kind: 'unavailable', reason: reason ?? 'cancelled' }, sentFrames: 0, receivedFrames: 0, binaryBytes: 0 }); settle();
+      if (over) return; waiting.abort(); unavailable(reason ?? 'cancelled');
     } };
   }
   /** Spec 09 B.8: the reader's finite read on the calendar socket. It never authenticates (challenges are dropped before they reach it); a relay that closes the

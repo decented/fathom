@@ -17,7 +17,8 @@ export interface RecordPublicationContext {
   rawStore: Store; vault: MetaVault; device: DeviceKey; person: string; scopes: Set<OpeningScope>;
   keyAccessRevision(): string;
   configurationKey(): string;
-  source(snapshot: Snapshot): VerifiedEvent | null;
+  /** The accepted chain, oldest first. */
+  chain(snapshot: Snapshot): readonly VerifiedEvent[] | null;
   /** Only the actual Core key owner supplies this independent epoch authority. */
   epoch?: { keyStore: KeyStore; keyPrimitives: EpochKeyPrimitives; ring(): KeyRing | null; configs(): ReadonlyMap<string, unknown> };
   /** The managing guardian's attested devices (M4 task 11c, attested-devices.ts): local evidence the epoch proof judges against the current ledger. */

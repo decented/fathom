@@ -21,13 +21,13 @@ export async function until(check: () => boolean | Promise<boolean>) { for (let 
 /** Real Core/crypto/Runtime and memory storage. Transport is a controlled port, not a native Worker. */
 /** The Runtime publishes on its own in mode 2. `automatic: false` (the default here) stops the publish lane at open, as Settings
  * "Stop sending" does, and forgets what that start recorded, so a test drives one operation at a time; requestOutbox() starts it again. */
-export async function runtimeOutboxFixture(cleanup: (() => Promise<unknown>)[], mode: 1 | 2 = 2, options: { automatic?: boolean; recordMediaConsent?: boolean; batchedRecently?: boolean } = {}) {
+export async function runtimeOutboxFixture(cleanup: (() => Promise<unknown>)[], mode: 1 | 2 = 2, options: { automatic?: boolean; recordMediaConsent?: boolean; batchedRecently?: boolean; relays?: readonly string[] } = {}) {
   const s = scenario(); s.standardFamily();
   const clock = fakeClock(NOW * 1000), locks = inProcessLocks(), rng = insecureSeededRng('runtime-outbox'), db = memoryDeviceDb(), hub = channelHub();
   const stores = { mum: memoryStore(), dad: memoryStore() }, keys = { mum: memoryKeyStore(), dad: memoryKeyStore() };
   const errors: unknown[] = [], attachments: OutboxTransportAttachment[] = [], liveAttachments: OutboxTransportAttachment[] = [], observations: Promise<void>[] = [];
   const sends: { input: Parameters<OutboxTransport['send']>[0]; signal: AbortSignal }[] = [];
-  const storage = (value: 1 | 2): Storage => value === 1 ? { mode: 1 } : { mode: 2, relays: [RELAY], media: [] };
+  const storage = (value: 1 | 2): Storage => value === 1 ? { mode: 1 } : { mode: 2, relays: [...options.relays ?? [RELAY]], media: [] };
   let records = [...s.fx.recordEvents];
   function record(value: Storage) { return s.fx.signAs('mum', { kind: 4464, created_at: NOW, tags: [], content: JSON.stringify({ ...JSON.parse(records.at(-1)!.content), version: records.length + 1, storage: value }) }); }
   records.push(record(storage(mode)));

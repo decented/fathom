@@ -93,13 +93,13 @@ describe('a poisoned pool and the live lane', () => {
     expect(x.lease.state()).toMatchObject({ network: 'held', poolFailed: true, live: 'off', relays: [] });
     await turn(); expect(x.workers).toHaveLength(1);
     trigger(x);
-    await until(() => x.workers.length === 2 && x.workers[1]!.lives().length === 2);
+    await until(() => x.workers.length === 2 && x.workers[1]!.lives().length === 3);
     expect(x.lease.state()).toMatchObject({ poolFailed: false, live: 'on' });
     expect(x.seen.filter(saysConnected)).toEqual([]);
     // The relay line reads as waiting until the new subscription's relay has answered.
     expect(x.lease.state().relays.map(relay => relay.state)).toEqual(['waiting']);
     x.workers[1]!.eose(); await until(() => x.connected());
-    expect(first.sent.filter(message => message.type === 'live-start')).toHaveLength(2);
+    expect(first.sent.filter(message => message.type === 'live-start')).toHaveLength(3);
     await x.lease.close();
   });
   it('a poisoned pool clears the relay line at once, even while the lane is still finishing an ingest', async () => {
@@ -134,7 +134,7 @@ describe('a poisoned pool and the live lane', () => {
     await until(() => x.lease.state().live === 'off');
     expect(x.lease.state()).toMatchObject({ network: 'held', poolFailed: true, relays: [] });
     x.lease.request();
-    await until(() => x.workers.length === 2 && x.workers[1]!.lives().length === 2);
+    await until(() => x.workers.length === 2 && x.workers[1]!.lives().length === 3);
     await x.lease.close();
   });
   const eoseResult = { stop: { kind: 'eose', hints: { finish: true, more: false, auth: false } }, receivedEvents: 0, receivedBytes: 0, deliveredEvents: 0, relayComplete: 'unverified' };
@@ -161,7 +161,7 @@ describe('a poisoned pool and the live lane', () => {
       const answered = await read.result;
       expect(answered.kind === 'finished' ? answered.summary.stop : answered).toMatchObject(answered.kind === 'finished' ? { kind: 'unavailable', reason: 'cancelled' } : { kind: 'refused', reason: 'cancelled' });
       x.lease.request();
-      await until(() => x.workers.length === 2 && x.workers[1]!.lives().length === 2);
+      await until(() => x.workers.length === 2 && x.workers[1]!.lives().length === 3);
       await until(() => x.connected());
       const later = x.lease.receive();
       await soon(() => x.workers[1]!.sent.some(message => message.type === 'query-start'));
@@ -336,7 +336,7 @@ describe('a poisoned pool and the live lane', () => {
       await next.close();
     });
     it('a Worker\'s own retirement failure, whose termination succeeds, does not count', async () => {
-      const x = await pooled(() => ({ eose: true, neg() {} }));
+      const x = await pooled(() => ({ eose: true, query: answerQuery, neg() {} }));
       for (const round of [0, 1, 2]) {
         await soon(() => x.workers.length === round + 1 && x.workers[round]!.sent.some(message => message.type === 'neg-start'));
         const worker = x.workers[round]!, neg = worker.sent.find(message => message.type === 'neg-start')!;
@@ -357,7 +357,7 @@ describe('a poisoned pool and the live lane', () => {
   ])('a comparison caught by %s', (_name, poison) => {
     it('does not hold the network, gives no verdict, and the next trigger compares on a fresh Worker', async () => {
       const saved: { progress: { facts?: Record<string, { paged?: number; slow?: number }> } | null } = { progress: null };
-      const x = await pooled(index => ({ eose: index === 0 }), { pagingProgress: { read: async () => saved.progress, write: async value => { saved.progress = value as typeof saved.progress; } } });
+      const x = await pooled(index => ({ eose: index === 0, query: answerQuery }), { pagingProgress: { read: async () => saved.progress, write: async value => { saved.progress = value as typeof saved.progress; } } });
       await soon(() => x.connected() && x.workers[0]!.sent.some(message => message.type === 'neg-start'));
       x.seen.length = 0;
       const first = x.workers[0]!; poison(first);

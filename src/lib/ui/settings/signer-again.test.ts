@@ -10,7 +10,8 @@ const screen = (over: Partial<SignerAgainPorts> = {}) => {
   const ports: SignerAgainPorts = { pairAgain: async () => ({ ok: true }), rememberDisconnect: async (s) => { saved.push(s); }, ...over };
   return { saved, s: createSignerAgain(ports) };
 };
-const FAILED = { kind: 'failed', error: 'setup.signin.failed.unknown' };
+// Not "Nothing was saved": an attempt that threw may have saved something.
+const FAILED = { kind: 'failed', error: 'setup.signin.failed.unclear' };
 
 describe('the pair screen (W3): an error thrown out of an attempt does not leave it on "Getting ready"', () => {
   it('the attempt rejects: the screen fails, with Try again', async () => {

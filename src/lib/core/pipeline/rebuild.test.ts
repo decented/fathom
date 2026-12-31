@@ -20,6 +20,7 @@ function input(s: Scenario, events: readonly VerifiedEvent[], seedRecords: reado
   return {
     events,
     seedRecords,
+    removals: [],
     anchor: s.fx.people.mum.pubkey,
     familyId: s.fx.familyId,
     keys: keys ?? (async () => ({ keyFor: s.fx.keyFor, tierIndex: s.fx.tierIndex })),

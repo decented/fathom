@@ -1,4 +1,5 @@
 import { type Batch, parseBatch, verifyChain } from '../batches/batch';
+import { readFactHeader } from '../crypto/fact-cipher';
 import {
   cutJudge,
   cachedRemoval,
@@ -13,12 +14,14 @@ import {
   type TrustView,
   trustMeet,
 } from '../bindings/bindings';
+import type { KeptRemoval } from '../bindings/kept-removals';
 import { deepFreeze } from '../bytes';
 import { type VerifiedEvent, type VerifyCache, verifySignedEvent } from '../events/event';
 import { KIND_FACT, readFactTags } from '../events/fact-event';
-import { canRead, type KeyLookup, openFactMemo, type OpenResult, type UnreadableMemo } from '../events/seal';
+import { canRead, type KeyLookup, openFactMemo, openOwnFact, type OpenResult, type UnreadableMemo } from '../events/seal';
 import { authorityFor, type TierName } from '../facts/authority';
 import type { FactContent } from '../facts/content';
+import type { FactType } from '../facts/types';
 import { deviceItemId, validateFactFields } from '../facts/fields';
 import { byKey, checkDeviceSequence, compareFacts, isCanonicalL, maxL } from '../facts/order';
 import { allowedSigners, type FamilyRecord, familyViewOf, linkedGuardians, parseFamilyRecord } from '../family/record';
@@ -29,12 +32,18 @@ export interface LedgerInput {
   tierIndex(tierId: string): { vaultOwner: string; tierName: TierName } | null;
   /** The accepted chain of family records, oldest first; at least one. */
   records: readonly FamilyRecord[];
+  /** The identity removals this device keeps (spec 02 §4 "Kept removals"): they count whether or not a fact that carries them is here and opens. Required, so that no reader forgets them. */
+  removals: readonly KeptRemoval[];
+  /** The devices an unfinished removal on this device says stay removed (spec 02 §4): handed on as they are, and looked at only where something would be sent to one. They change no verdict here. */
+  heldBack?: ReadonlySet<string>;
   /**
    * Facts this device erased (its `deleted` rows that record `l`): predecessors in the per-device sequence and
    * duplicate-counter checks only, never folded or accepted (spec 05 §7 "The barrier follows its cause"). The caller
    * passes only rows whose cause is accepted (spec 05 §9 Restore), so a forged barrier row changes no verdict.
    */
   erased?: readonly ErasedFact[];
+  /** This device, and the keys it keeps for its own facts alone (spec 04 §5): tried for those no other key here opens. `roots`: the keys of kept roots nothing names, for its own words only. */
+  own?: { device: string; keys(tierId: string, epochId: string): Uint8Array[]; roots?(tierId: string, epochId: string): Uint8Array[] };
 }
 
 /** An erased fact as its barrier row records it (spec 05 §7). */
@@ -77,6 +86,8 @@ export interface HeldFact {
   status: FactStatus;
   /** Whether a cut of its author leaves it out. A fact that did not open gets no `beyond-cut` status, and is placed against the cuts by its id and counter here. A fact refused for its counter or sequence is not: of two at one counter, the one kept is the one told. */
   beyondCut: boolean;
+  /** Beyond a cut only because the batch it names isn't here, so that it can still turn out to count. */
+  open?: true;
 }
 
 export interface Ledger {
@@ -104,6 +115,10 @@ export interface Ledger {
    * opened carrier (spec 02 §4 rule 1: no create for the device is needed), sorted. Applies to a device with no binding too.
    */
   identityCuts(device: string, person: string): readonly string[];
+  /** Every identity removal this ledger was judged with: those kept, and those an opened fact carries, whoever signed them. */
+  removals: readonly KeptRemoval[];
+  /** `LedgerInput.heldBack`: these are sent no root and no key, whatever the ledger says of them. */
+  heldBack?: ReadonlySet<string>;
   /**
    * Whether the `device` fact that creates `device` (item `deviceItemId(device)`, op `create`) opened in `person`'s vault,
    * whatever its status (accepted, parked or refused by a later rule). False only when that fact never arrived or never
@@ -128,6 +143,12 @@ export interface Ledger {
    * can't be placed, and isn't listed. Erased facts aren't held, so they aren't listed either (spec 05 §7).
    */
   heldFacts(device: string): readonly HeldFact[];
+  /** The authors of the facts held under this tier that didn't open, whatever the reason: no key, a key that doesn't fit, a newer Fathom, bad bytes. Anything may be in them, a removal too. */
+  unopened(tierId: string): ReadonlySet<string>;
+  /** The epochs under which facts held under this tier lie that have no key here. */
+  unopenedEpochs(tierId: string): ReadonlySet<string>;
+  /** This device's own facts that lie under a key which gave way (spec 04 §5): opened here with the one kept for them, or not at all. Nobody else can read them. Not its batches and configs, which aren't read that way. */
+  ownApart: ReadonlySet<string>;
 }
 
 interface Evaluated {
@@ -151,6 +172,8 @@ export interface LedgerOptions {
    * still goes through the key lookup each time, so a key that has arrived opens the fact; only the decoding is skipped.
    */
   unreadable?: UnreadableMemo;
+  /** Told when a fact's shape check throws, which is a fault in Fathom: the fact's id and the kind of error, never the error itself, whose message can quote the fact. */
+  onError?: (error: Error) => void;
 }
 
 // spec 02 §4 rule 6.
@@ -171,6 +194,12 @@ interface Phantom {
 }
 const isPhantom = (f: LedgerFact | Phantom): f is Phantom => 'phantom' in f;
 
+/** What a person writes: all that is read with a root nothing names any more (spec 04 §5). Never what says who counts, which keys there are or what a batch covers. */
+const WORDS: ReadonlySet<FactType> = new Set<FactType>(['entry', 'project', 'todo', 'habit', 'habit.check', 'plan.block', 'cal.event', 'cal.override', 'cal.calendar']);
+/** What is never read with a key kept for this device's own facts (spec 04 §5): nobody else can read it, so for them its chain ends before such a batch. The next batch covers the same facts again, where all can read it. */
+const NOT_KEPT: ReadonlySet<FactType> = new Set<FactType>(['batch', 'vault.config']);
+const ownWords = (r: Extract<OpenResult, { ok: true }> | null): Extract<OpenResult, { ok: true }> | null => (r && WORDS.has(r.fact.content.type) ? r : null);
+
 const byId = (a: { id: string }, b: { id: string }) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 const stateKey = (s: BindState) => JSON.stringify([[...s.bindings.entries()].sort(byKey), [...s.conflicts].sort()]);
 
@@ -188,6 +217,8 @@ export function buildLedger(input: LedgerInput, opts: LedgerOptions = {}): Ledge
   let openedHighWater = '0';
   const openedContent = new Map<string, FactContent>();
   const heldBy = new Map<string, { id: string; counter: number }[]>();
+  const unopenedBy = new Map<string, Set<string>>(), keyless = new Map<string, Set<string>>();
+  const ownApart = new Set<string>();
   for (const ev of [...input.events].sort(byId)) {
     if (seen.has(ev.id)) continue;
     seen.add(ev.id);
@@ -208,10 +239,23 @@ export function buildLedger(input: LedgerInput, opts: LedgerOptions = {}): Ledge
       if (r.ok) {
         deepFreeze(r.fact.content);
         opts.openCache?.set(ev.id, r);
+      } else if (tags && ev.pubkey === input.own?.device && (r.reason === 'no-key' || r.reason === 'decrypt-failed')) {
+        // Never cached: a cached result stands for a key that anybody's facts are read with.
+        const misses = r.reason === 'decrypt-failed', own = openOwnFact(ev, input.own.keys), kept = (own && !NOT_KEPT.has(own.fact.content.type) ? own : null) ?? (input.own.roots ? ownWords(openOwnFact(ev, input.own.roots)) : null);
+        if (kept) { deepFreeze(kept.fact.content); r = kept; }
+        // One left unread on purpose isn't lost.
+        if (kept || misses && !own) ownApart.add(ev.id);
       }
     }
     if (!r.ok) {
       if (r.reason === 'not-a-fact') continue;
+      if (tags) {
+        const by = unopenedBy.get(tags.tierId);
+        if (by) by.add(ev.pubkey);
+        else unopenedBy.set(tags.tierId, new Set([ev.pubkey]));
+        // The verdict remembers the epoch, so the row isn't decoded again (spec 05 §4).
+        if (r.reason === 'no-key') { const seen = opts.unreadable?.get(ev.id), { epochId } = seen?.reason === 'no-key' ? seen : readFactHeader(ev.content), under = keyless.get(tags.tierId); if (under) under.add(epochId); else keyless.set(tags.tierId, new Set([epochId])); }
+      }
       openedStatus.set(
         ev.id,
         r.reason === 'no-key' || r.reason === 'newer-version' ? { kind: 'parked', reason: r.reason } : { kind: 'refused', reason: `open:${r.reason}` },
@@ -226,7 +270,15 @@ export function buildLedger(input: LedgerInput, opts: LedgerOptions = {}): Ledge
       continue;
     }
     // spec 06 §4 feature field shapes: `owner` is the vault owner and `shared` is refused in a child's vault.
-    if (!validateFactFields(r.fact.content, { owner: place.vaultOwner, child: view.children.has(place.vaultOwner) }, r.fact.createdAt)) {
+    // spec 05 §3: one signed fact never stops a rebuild, so a shape check that throws refuses that fact alone. Nothing else is caught here.
+    let shaped = false;
+    try {
+      shaped = validateFactFields(r.fact.content, { owner: place.vaultOwner, child: view.children.has(place.vaultOwner) }, r.fact.createdAt);
+    } catch (cause) {
+      const error = Object.assign(new Error(`the shape check of fact ${ev.id} threw ${cause instanceof Error ? cause.name : typeof cause}`), { name: 'FactShapeFault' });
+      try { opts.onError?.(error); } catch { /* a reporter's own failure changes no verdict */ }
+    }
+    if (!shaped) {
       openedStatus.set(ev.id, { kind: 'refused', reason: 'bad-fields' });
       continue;
     }
@@ -341,15 +393,24 @@ export function buildLedger(input: LedgerInput, opts: LedgerOptions = {}): Ledge
   const removalCache: RemovalCache = new Map();
   const namedCuts = new Set<string>();
   const removalsOf = new Map<string, { signer: string; cut: string }[]>();
-  for (const f of opened.values()) {
-    if (f.content.type !== 'device') continue;
-    const r = carriedIdentityRemoval(f.content, (raw, device) => cachedRemoval(removalCache, raw, device, opts.verifyCache));
-    if (!r) continue;
+  const judged = new Map(input.removals.map((r) => [r.event.id, r] as const));
+  const count = (r: { device: string; signer: string; cut: string }): void => {
     namedCuts.add(`${r.device}|${r.signer}|${r.cut}`);
     const removals = removalsOf.get(r.device);
     if (removals) removals.push({ signer: r.signer, cut: r.cut });
     else removalsOf.set(r.device, [{ signer: r.signer, cut: r.cut }]);
+  };
+  input.removals.forEach(count);
+  for (const f of opened.values()) {
+    if (f.content.type !== 'device') continue;
+    const r = carriedIdentityRemoval(f.content, (raw, device) => cachedRemoval(removalCache, raw, device, opts.verifyCache));
+    if (!r) continue;
+    count(r);
+    const had = judged.get(r.eventId);
+    if (had && (had.from.length === 0 || had.from.includes(f.author))) continue;
+    judged.set(r.eventId, had ? { ...had, from: [...had.from, f.author] } : { event: r.event, device: r.device, signer: r.signer, cut: r.cut, from: [f.author] });
   }
+  const removals = [...judged.values()];
   // spec 02 §4 rules 1, 7: the identity removals of a device that apply for `person`, wherever they are carried.
   const identityCuts = (device: string, person: string): readonly string[] => {
     const ok = allowed(person);
@@ -459,7 +520,7 @@ export function buildLedger(input: LedgerInput, opts: LedgerOptions = {}): Ledge
   // over the chains of `src` (the batches held plus the closing batches admitted in this round).
   const bind = (deviceFacts: DeviceFactVersion[], blocked: ReadonlySet<string>, src: Sources): BindState => {
     const r = resolveBindingsWithConflicts(
-      { records: input.records, deviceFacts, chainFor: src.chainFor, contestChainFor: base.chainFor, batchesFor: src.batchesFor },
+      { records: input.records, deviceFacts, removals: input.removals, chainFor: src.chainFor, contestChainFor: base.chainFor, batchesFor: src.batchesFor },
       { keepCuts: keptCuts, removalCache, verifyCache: opts.verifyCache },
     );
     const bindings = new Map([...r.bindings].filter(([d]) => !blocked.has(d)));
@@ -669,7 +730,8 @@ export function buildLedger(input: LedgerInput, opts: LedgerOptions = {}): Ledge
             const status = ev2.status.get(id);
             if (!status) continue;
             const unplaced = !opened.has(id) && binding !== undefined && cuts.length > 0 && settled.judge.place(device, binding.person, cuts, { id, author: device, counter }) === null;
-            out.push({ id, counter, content: openedContent.get(id) ?? null, status, beyondCut: status.kind === 'beyond-cut' || unplaced });
+            const beyondCut = status.kind === 'beyond-cut' || unplaced, open = beyondCut && binding !== undefined && settled.judge.open(device, binding.person, cuts, { id, author: device, counter });
+            out.push({ id, counter, content: openedContent.get(id) ?? null, status, beyondCut, ...(open ? { open } : {}) });
           }
           return out;
         };
@@ -682,11 +744,16 @@ export function buildLedger(input: LedgerInput, opts: LedgerOptions = {}): Ledge
           chainFor: settled.chainFor,
           openedHighWater,
           identityCuts,
+          removals,
+          ...(input.heldBack ? { heldBack: input.heldBack } : {}),
           deviceFactSeen,
           selfBindAnchor,
           sequenceTail: (device: string) => ev2.tails.get(device) ?? null,
           openedContent,
           heldFacts,
+          unopened: (tierId: string) => unopenedBy.get(tierId) ?? new Set<string>(),
+          unopenedEpochs: (tierId: string) => keyless.get(tierId) ?? new Set<string>(),
+          ownApart,
         };
       }
       previous = { state, ev };

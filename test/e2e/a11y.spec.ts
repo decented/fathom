@@ -2,7 +2,7 @@ import { type Page } from '@playwright/test';
 import { expect, test } from './base';
 import { expectFocusVisible, expectNoSeriousViolations, expectControlsClearOfBars, expectNoSeriousViolationsWholePage } from './axe';
 import { makeFixture, tempDir } from './fixtures/exports';
-import { firstRun, nav, plantRotted, setPin, startRestore, writeEntry } from './helpers';
+import { confirmDownload, firstRun, nav, plantRotted, setPin, startRestore, writeEntry } from './helpers';
 
 // Plan Task 21, spec 16 §9: axe, in light and dark, on Today, Log, new entry, Plan, Timeline and every Settings page, with zero serious or critical violations.
 
@@ -14,7 +14,15 @@ for (const scheme of ['light', 'dark'] as const) {
       await firstRun(page, { name: 'Mum' });
       await writeEntry(page, { title: 'Something to list', text: 'So the Log has a row.' });
 
+      // A to-do due today, so Today has a row with Edit and Delete for the check to measure.
+      await nav(page, '/plan');
+      await page.getByRole('textbox', { name: 'To-do' }).fill('Buy seeds');
+      await page.locator('#quick-date').fill(await page.evaluate(() => new Date().toLocaleDateString('en-CA')));
+      await page.getByRole('button', { name: 'Add', exact: true }).click();
+      await expect(page.getByRole('checkbox', { name: 'Buy seeds' })).toBeVisible();
+
       await nav(page, '/');
+      await expect(page.getByRole('button', { name: 'Edit Buy seeds' })).toBeVisible();
       await expectNoSeriousViolations(page, `Today (${scheme})`);
 
       await nav(page, '/log');
@@ -70,7 +78,9 @@ for (const scheme of ['light', 'dark'] as const) {
       await expectNoSeriousViolations(page, `Backup, never exported (${scheme})`);
       const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'Export now' }).click()]);
       expect(download.suggestedFilename()).toMatch(/\.fathom$/);
-      await expect(page.getByText(/^Saved fathom-.*\.fathom/)).toBeVisible();
+      await expect(page.getByRole('button', { name: 'The file is there' })).toBeVisible();
+      await expectNoSeriousViolations(page, `Backup, download started (${scheme})`);
+      await confirmDownload(page);
       await expectNoSeriousViolations(page, `Backup, exported (${scheme})`);
     });
 

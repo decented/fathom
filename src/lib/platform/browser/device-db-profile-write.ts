@@ -1,6 +1,6 @@
 import { acceptsFamilyLabels } from '../../app/family-label-stamp';
 import { removedWithProfileKeys, type ProfileAdvance } from '../../app/device-db';
-import { assertNoDeviceSetupRemoval, assertDeviceSetupProfileAdmission, assertProfilePatch, captureDeviceSetupReservation } from '../../app/device-db-profile-policy';
+import { assertNoDeviceSetupRemoval, assertDeviceSetupProfileAdmission, assertProfilePatch, replacedRows, captureDeviceSetupReservation } from '../../app/device-db-profile-policy';
 import { familyLabelsKey, type FamilyLabels, DuplicateProfile, setupSeq, type ProfileInsert, type ProfilePatch, type SetupPatch, type UpdateSetupResult } from '../../app/device-db';
 import type { ProfileRow } from '../../app/profiles';
 
@@ -19,13 +19,24 @@ function committed(tx: IDBTransaction): Promise<void> {
   });
   done.catch(() => {}); return done;
 }
-export async function insertProfile(db: IDBDatabase, row: ProfileInsert, reservation?: { value: string }): Promise<ProfileRow> {
+/** A profile leaves the list: its row, what is held back for it, and its own settings (spec 05 §4: profile ids are never reused, so they would only linger). */
+function dropRow(tx: IDBTransaction, range: typeof IDBKeyRange, id: string): void {
+  tx.objectStore('profiles').delete(id);
+  tx.objectStore('held').delete(range.bound([id, 0], [id, Infinity]));
+  for (const key of removedWithProfileKeys) tx.objectStore('settings').delete(key(id));
+}
+export async function insertProfile(db: IDBDatabase, range: () => typeof IDBKeyRange, row: ProfileInsert, reservation?: { value: string }): Promise<ProfileRow> {
   const marker = reservation ? captureDeviceSetupReservation(reservation.value) : undefined;
-  const tx = db.transaction(['profiles', 'meta'], 'readwrite'), done = committed(tx), profiles = tx.objectStore('profiles');
+  // One that takes another's place asks to be on disk before it reports done: the other's database and keys are deleted on the strength of it.
+  const swap = (row.replaced ?? []).length > 0;
+  const tx = swap ? db.transaction(['profiles', 'meta', 'held', 'settings'], 'readwrite', { durability: 'strict' }) : db.transaction(['profiles', 'meta'], 'readwrite');
+  const done = committed(tx), profiles = tx.objectStore('profiles');
   try {
     const existing = await req(profiles.getAll()) as ProfileRow[];
     if (existing.some(profile => profile.id === row.id)) throw new DuplicateProfile(row.id);
-    assertDeviceSetupProfileAdmission(existing, row, marker !== undefined);
+    const { gone, rest } = replacedRows(existing, row);
+    assertDeviceSetupProfileAdmission(rest, row, marker !== undefined);
+    for (const p of gone) dropRow(tx, range(), p.id);
     const head = ((await req(tx.objectStore('meta').get('head'))) as number | undefined) ?? 0;
     const profile: ProfileRow = { ...row, ...(marker !== undefined ? { deviceSetup: marker } : {}), cursor: head, published: 0 };
     await req(profiles.add(profile)); await done; return profile;
@@ -97,10 +108,7 @@ export async function removeProfile(db: IDBDatabase, range: typeof IDBKeyRange, 
   try {
     const profiles = tx.objectStore('profiles');
     assertNoDeviceSetupRemoval(await req(profiles.get(id) as IDBRequest<ProfileRow | undefined>));
-    profiles.delete(id);
-    tx.objectStore('held').delete(range.bound([id, 0], [id, Infinity]));
-    // spec 05 §4: the profile's own settings go with it (profile ids are never reused, so they would only linger).
-    for (const key of removedWithProfileKeys) tx.objectStore('settings').delete(key(id));
+    dropRow(tx, range, id);
     await done;
   } catch (error) { try { tx.abort(); } catch { /* terminal retained below */ } try { await done; } catch { /* preserve first error */ } throw error; }
 }

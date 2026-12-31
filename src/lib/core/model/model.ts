@@ -6,21 +6,18 @@ import type { FactType } from '../facts/types';
 import { familyViewOf } from '../family/record';
 import type { FactStatus, Ledger, LedgerFact } from './ledger';
 import { itemKey } from './context';
+import { jsonCopy, presentState } from './present';
 export { authorityContextOf, itemKey } from './context';
 
 /** Types whose facts feed the ledger; a purge never applies their ids (spec 06 §4: none has a tombstone rule). */
 const UNPURGEABLE: ReadonlySet<FactType> = new Set(['device', 'batch', 'family']);
-
-/** A deep copy of parsed JSON content (`set` comes from JSON.parse, spec 05 §6 step 5), so a JSON round trip is exact. */
-function jsonCopy<T>(x: T): T {
-  return JSON.parse(JSON.stringify(x)) as T;
-}
 
 export interface ModelItem {
   key: string;
   vaultOwner: string;
   item: string;
   type: FactType;
+  /** The full fold's verdicts (`held`, `refused`, `ignored`) with the state the item shows: its present tier's alone (spec 06 §3 "What an item shows"). */
   result: FoldResult;
 }
 
@@ -169,8 +166,8 @@ export function buildModel(ledger: Ledger): FamilyModel {
 
   const items = new Map<string, ModelItem>();
   for (const [key, result] of [...results.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
-    const f0 = groups.get(key)![0]!;
-    items.set(key, { key, vaultOwner: f0.vaultOwner, item: f0.content.item, type: f0.content.type, result });
+    const facts = groups.get(key)!, f0 = facts[0]!, state = result.state && presentState(facts, result.state);
+    items.set(key, { key, vaultOwner: f0.vaultOwner, item: f0.content.item, type: f0.content.type, result: state === result.state ? result : { ...result, state } });
   }
   // A refused purge is shown in `status` as refused; the ledger's own map is copied, never mutated.
   const status = new Map(ledger.status);

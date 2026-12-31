@@ -2,12 +2,15 @@ import { describe, expect, it, vi } from 'vitest';
 import { generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import { ADA, addChild, familyWorld, type FamilyWorld, SAM, until } from '../../../test/fakes/family-world';
 import { fakeSigner } from '../../../test/fake-signer';
-import { itemKey, newRoot, type SaveRequest, openRootLock, parseWire, rootFingerprint, rootKeyName, storeRoot, toHex, verifySignedEvent, type FamilyRecord, type VerifiedEvent } from '../core';
+import { markRootRead } from '../core/keys/roots-read';
+import { itemKey, newDeviceKey, newId, newRoot, type SaveRequest, openRootLock, parseWire, rootFingerprint, rootKeyName, storeRoot, tierKey, toHex, verifySignedEvent, type FamilyRecord, type VerifiedEvent } from '../core';
+import { openFact } from '../core/events/seal';
+import { guardianJoinPlaintext, type GuardianHello } from '../core/family/guardian-join';
 import { successorConfig } from './device-removal';
 import type { ProfileSession } from './runtime';
 import type { AddChildInput } from './family';
 import { browserEndpointCodec } from '../platform/browser/sync-endpoint';
-import { ADD_GUARDIAN_FLOW, addGuardianStatus, beginAddGuardian, missingChildRoots, readIssuedInvites, runAddGuardian } from './add-guardian';
+import { ADD_GUARDIAN_FLOW, addGuardianStatus, beginAddGuardian, type GuardianOffers, judgeGuardianHello, missingChildRoots, readIssuedInvites, runAddGuardian, runListGuardianVaults } from './add-guardian';
 import { rotationConfig } from './tier-rotation';
 import { createWrapPublisher } from './wrap-publisher';
 import { childrenOnWire, familyFact, latestRecordEvent, nextRecord, type RecordChange, signRecord } from './records';
@@ -136,6 +139,26 @@ describe('adding a guardian to a family with children (spec 01 §6)', () => {
       expect(prepared.kind).toBe('ready');
       if (prepared.kind === 'ready') port.releaseRerootPublication(prepared.token);
     }
+    // Repair (05 §6): a relay may prune a lock it took. Its receipt keeps the ordinary round from sending it again; repair sends the same bytes.
+    const head = s.snapshot()!.ledger.record.eventId, sent: { eventId: string; eventWire: string }[] = [];
+    const relay = { send: () => { throw new Error('a lock to an identity never goes on the device connection'); },
+      publishIdentity: (input: { eventId: string; eventWire: string }) => { sent.push({ eventId: input.eventId, eventWire: input.eventWire }); return { result: Promise.resolve({ kind: 'accepted' as const }), settled: Promise.resolve() }; } };
+    for (const wrap of toBea) {
+      const options = { expectedRecord: head, wrapId: wrap.id, endpoint };
+      for (const prepare of [port.prepareRerootPublication, port.prepareRootLockRepair]) {
+        const prepared = await prepare(options); expect(prepared.kind).toBe('ready'); if (prepared.kind !== 'ready') continue;
+        const operation = port.beginRerootPublication(prepared.token, relay);
+        expect(await operation.result).toMatchObject({ kind: 'completed', outcome: { kind: 'accepted' } }); await operation.settled;
+        expect(await port.prepareRerootPublication(options)).toEqual({ kind: 'refused', reason: 'already-accepted' });
+      }
+    }
+    expect(sent).toHaveLength(2 * toBea.length);
+    for (const wrap of toBea) expect(new Set(sent.filter((value) => value.eventId === wrap.id).map((value) => value.eventWire)).size).toBe(1);
+    // What repair is told to offer: the locks to guardians' identities, never one to a child's (04 §3), nor any other wrap.
+    const locks = await port.identityRootLocks(), guardians = [s.profile.person, bea];
+    expect(locks).toEqual(expect.arrayContaining(toBea.map((wrap) => wrap.id)));
+    const addressed = (await s.withHost((host) => host.store.events())).filter((row) => locks.includes(row.id)).map((row) => (JSON.parse(row.wire) as { tags: string[][] }).tags[0]![1]!);
+    expect(addressed).toHaveLength(locks.length); expect(addressed.every((who) => guardians.includes(who))).toBe(true);
     // 06 §6: Bea is in each child's `own` and `keepers` member lists now; the tiers' epochs are as they were.
     for (const v of childVaults) {
       const tiers = s.snapshot()!.model.items.get(itemKey(v.pubkey, v.vaultId, 'vault.config'))!.result.state!.fields['tiers'] as Record<string, { members: string[]; epochs: unknown[] }>;
@@ -226,8 +249,10 @@ describe('adding a guardian to a family with children (spec 01 §6)', () => {
     // Only Ada's root went to Bea; Sam's current root is not held here, so nothing (and never the replaced root) went for Sam.
     expect(await queuedRootsToBea(s)).toEqual([`${ada.vaultId}:${ada.rootFp}`]);
     expect(await sweep(s)).toEqual({ ok: true, stored: 0, remaining: false });
-    // The root reaches this device: the sweep locks it.
-    await s.withHost((host) => storeRoot(host.keyStore, sam.vaultId, root));
+    // The root reaches this device: the sweep locks it, but not while it is here only to be read with.
+    await s.withHost(async (host) => { await markRootRead(host.keyStore, sam.vaultId, fp, true); await storeRoot(host.keyStore, sam.vaultId, root); });
+    expect(await sweep(s)).toEqual({ ok: true, stored: 0, remaining: false });
+    await s.withHost((host) => markRootRead(host.keyStore, sam.vaultId, fp, false));
     expect(await sweep(s)).toEqual({ ok: true, stored: 1, remaining: false });
     expect(await queuedRootsToBea(s)).toEqual([`${ada.vaultId}:${ada.rootFp}`, `${sam.vaultId}:${fp}`].sort());
     await s.close();
@@ -422,6 +447,97 @@ describe('adding a guardian to a family with children (spec 01 §6)', () => {
     await s.withHost((host) => host.keyStore.delete(rootKeyName(sam.vaultId, sam.fp)));
     expect(await s.withHost((host) => missingChildRoots(host, host.fathom().snapshot()!))).toEqual([samKey]);
     expect(await s.withHost((host) => beginAddGuardian(host, w.rng, { guardian: bea, name: 'Bea', colour: 'blue' }))).toEqual({ ok: false, reason: 'child-root-missing' });
+    await s.close();
+  });
+});
+
+describe('inviting again a guardian who has not joined, in a family with children (spec 01 §6)', () => {
+  /** The code of the one invitation this device keeps, to Bea and open. */
+  async function codeOf(s: ProfileSession): Promise<string> {
+    const invites = await s.withHost((host) => readIssuedInvites(host));
+    expect(invites.map((invite) => [invite.guardian, invite.spent])).toEqual([[bea, false]]);
+    return invites[0]!.code;
+  }
+  async function inviteAgain(w: FamilyWorld, s: ProfileSession): Promise<string> {
+    expect(await s.withHost((host) => beginAddGuardian(host, w.rng, { guardian: bea, name: 'Bea', colour: 'blue' }))).toEqual({ ok: true });
+    expect(await s.withHost((host) => runAddGuardian(host, w.familyPorts, new AbortController().signal))).toEqual({ status: 'done' });
+    return codeOf(s);
+  }
+  /** Bea's device answers an invitation with `code` (06 §5 (b)), and the managing guardian says yes to whatever is offered: how the answer was judged, and whether her vault is listed now. */
+  async function answer(w: FamilyWorld, s: ProfileSession, code: string): Promise<{ outcome: string; offered: number; listed: boolean }> {
+    const rec = s.snapshot()!.records.at(-1)!, device = newDeviceKey(w.rng).pubkey, offers: GuardianOffers = new Map(), signal = new AbortController().signal;
+    const vault = { vaultId: newId(w.rng), tiers: { private: newId(w.rng), family: newId(w.rng) }, rootFp: rootFingerprint(newRoot(w.rng)) };
+    const hello: GuardianHello = { id: toHex(w.rng.bytes(32)), sender: device, code, vault, proof: await beaSigner.nip44.encrypt(rec.managing, guardianJoinPlaintext(rec.familyId, code, vault, device)) };
+    const outcome = await s.withHost((host) => judgeGuardianHello(host, w.clock, w.clock, signal, hello, offers, () => undefined)), offered = offers.size;
+    expect(await s.withHost((host) => runListGuardianVaults(host, w.familyPorts, signal, offers))).toEqual({ status: 'done' });
+    return { outcome, offered, listed: s.snapshot()!.records.at(-1)!.vaults.some((v) => v.pubkey === bea && v.vaultId === vault.vaultId) };
+  }
+  /** Whether Bea reads what is written in a child's space now (here a to-do the managing guardian puts there), with the roots in the locks that go out to her. */
+  async function reads(w: FamilyWorld, s: ProfileSession, persona: string): Promise<boolean> {
+    const rec = s.snapshot()!.records.at(-1)!, child = rec.vaults.find((v) => v.pubkey === w.persona(persona).key.pubkey)!, port = s.fathom().wrapPublication();
+    const endpoint = (await s.fathom().outbox().read()).configuration.relays[0]!.id, roots: string[] = [];
+    for (const wrap of await wrapsTo(s, bea)) {
+      const sent = await port.prepareRerootPublication({ expectedRecord: rec.eventId, wrapId: wrap.id, endpoint });
+      if (sent.kind !== 'ready') continue;
+      port.releaseRerootPublication(sent.token);
+      const lock = await openRootLock({ wrap, signer: beaSigner });
+      if (lock.ok && lock.vaultId === child.vaultId) roots.push(lock.root);
+    }
+    const saved = await s.fathom().save({ vaultOwner: child.pubkey, tierName: 'own', content: { type: 'todo', item: newId(w.rng), op: 'create', set: { title: 'After Bea joined', owner: child.pubkey, deadline: { kind: 'soft', date: '2027-01-01' } } } });
+    if (!saved.ok) throw new Error(JSON.stringify(saved));
+    return openFact(saved.event, (tier, epoch) => {
+      const root = tier === child.tiers['own'] ? roots.find((r) => epoch.endsWith(rootFingerprint(r).slice(0, 8))) : undefined;
+      return root === undefined ? null : tierKey(root, epoch, tier);
+    }).ok;
+  }
+
+  it('once the 7 days are over: a new code, no new version, nothing asked and nothing signed; the old code opens nothing, by the new one they join and read what is written in a child\'s space', async () => {
+    const { w, s } = await family();
+    await addBea(w, s);
+    const old = await codeOf(s), version = s.snapshot()!.records.at(-1)!.version, locks = (await wrapsTo(s, bea)).length;
+    await w.clock.advance(7 * 86_400_000 + 1_000);
+    await s.settled();
+    const signed = w.count(w.guardianSigner, 'sign_event'), asked = w.confirms.length, fresh = await inviteAgain(w, s);
+    expect(fresh).not.toBe(old);
+    expect([w.count(w.guardianSigner, 'sign_event') - signed, w.confirms.length - asked, s.snapshot()!.records.at(-1)!.version - version]).toEqual([0, 0, 0]);
+    // The locks made for the first invitation still open to the current roots: no second ones.
+    expect(await wrapsTo(s, bea)).toHaveLength(locks);
+    expect(await answer(w, s, old)).toEqual({ outcome: 'done', offered: 0, listed: false });
+    expect(await answer(w, s, fresh)).toEqual({ outcome: 'waiting', offered: 1, listed: true });
+    expect(await reads(w, s, 'sam')).toBe(true);
+    expect(await s.withHost((host) => beginAddGuardian(host, w.rng, { guardian: bea, name: 'Bea', colour: 'blue' }))).toEqual({ ok: false, reason: 'already-member' });
+    expect(w.errors).toEqual([]);
+    await s.close();
+  });
+
+  it('with a child added and another child\'s vault on a new root since: they are linked to every child, and read what is written in each space after they joined', async () => {
+    const { w, s } = await family();
+    await addBea(w, s);
+    await addChild(w, s, 'kit', { name: 'Kit', birth: '2019-02', colour: 'red', links: 'sign' });
+    await w.clock.advance(8 * 86_400_000);
+    await s.settled();
+    const sam = await rerootChild(w, s, 'sam', { locks: true });
+    expect(await queuedRootsToBea(s)).not.toContain(`${sam.vaultId}:${sam.fp}`);
+    const fresh = await inviteAgain(w, s);
+    expect(await queuedRootsToBea(s)).toContain(`${sam.vaultId}:${sam.fp}`);
+    expect(s.snapshot()!.records.at(-1)!.children.map((c) => c.links.some((l) => l.guardian === bea))).toEqual([true, true, true]);
+    expect((await answer(w, s, fresh)).listed).toBe(true);
+    for (const child of ['sam', 'ada', 'kit']) expect(await reads(w, s, child), child).toBe(true);
+    await s.close();
+  });
+
+  it('also from a device that lacks a child\'s current root, since the family names them already: the sweep locks it to them once it is here', async () => {
+    const { w, s } = await family();
+    await addBea(w, s);
+    await w.clock.advance(8 * 86_400_000);
+    await s.settled();
+    const sam = await rerootChild(w, s, 'sam', { locks: true }), name = rootKeyName(sam.vaultId, sam.fp), root = (await s.withHost((host) => host.keyStore.get(name)))!;
+    await s.withHost((host) => host.keyStore.delete(name));
+    await inviteAgain(w, s);
+    expect(await queuedRootsToBea(s)).not.toContain(`${sam.vaultId}:${sam.fp}`);
+    await s.withHost((host) => host.keyStore.put(name, root));
+    expect(await sweep(s)).toMatchObject({ ok: true, stored: 1 });
+    expect(await queuedRootsToBea(s)).toContain(`${sam.vaultId}:${sam.fp}`);
     await s.close();
   });
 });

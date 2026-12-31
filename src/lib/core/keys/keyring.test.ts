@@ -4,6 +4,7 @@ import { fromHex, toHex } from '../bytes';
 import { openFact } from '../events/seal';
 import { insecureSeededRng, memoryKeyStore } from '../ports';
 import { createVault, epochIndexName, epochKeyName, loadKeyRing, readRootsIndex, RootsIndexMalformed, rootKeyName, rootsIndexName, storeEpochKey, storeRoot } from './keyring';
+import { rootsApartName } from './roots-read';
 import { epochId, newRoot, rootFingerprint, tierKey } from './vault';
 
 const f = makeFixtureFamily();
@@ -183,6 +184,17 @@ describe('writeTier under the current root (spec 06 §6)', () => {
     expect(moved.writeTier(v.owner, 'private')).toBeNull();
   });
 
+  it.each([[[1, 999_999_999], 1], [[999_999_999, 1, 2], 2], [[1, 1001, 1002], 1002], [[1, 1002], 1], [[1, 2, 3], 3], [[5, 1], 5], [[1000], 1000], [[1001], 1001], [Array.from({ length: 60 }, (_, i) => i * 1000 + 1), 59_001]] as [number[], number][])(
+    'with the root or with the keys alone, a device that has the epochs %j writes under number %i', async (numbers, last) => {
+      const withRoot = memoryKeyStore(), withKeys = memoryKeyStore(), family = v.tiers.family!, epochs = numbers.map((n) => ep(n, v.root)); await holdRoot(withRoot, v.root);
+      for (const { id } of epochs) await withKeys.put(epochKeyName(family, id), tierKey(v.root, id, family)); await withKeys.put(epochIndexName(family), new TextEncoder().encode(JSON.stringify(epochs.map(({ id }) => id))));
+      const config = { vault: entry.vaultId, roots: {}, tiers: { [family]: { name: 'family', members: [], epochs } } };
+      const one = await loadKeyRing({ records: [f.record], keyStore: withRoot, record: f.record, vaultConfigs: new Map([[entry.vaultId, config]]) }), other = await loadKeyRing({ records: [f.record], keyStore: withKeys, record: f.record, vaultConfigs: NO_CONFIGS });
+      expect([one, other].map((ring) => ring.writeTier(v.owner, 'family')?.epochId)).toEqual([epochId(last, v.root), epochId(last, v.root)]);
+      // What lies under any of them opens as before.
+      for (const { id } of epochs) for (const ring of [one, other]) expect(ring.keyFor(family, id)).toEqual(tierKey(v.root, id, family));
+    });
+
   it('a successor note moves writing to the new root, using its highest-n epoch', async () => {
     const ks = memoryKeyStore();
     await holdRoot(ks, v.root);
@@ -240,6 +252,15 @@ describe('held older roots of a re-rooted vault (spec 04 §6: read, never writte
     const w = ring.writeTier(v.owner, 'private')!;
     expect(w.epochId).toBe(epochId(1, newRootHex));
     expect(w.key).toEqual(tierKey(newRootHex, epochId(1, newRootHex), tierId));
+  });
+
+  it('reads with a root taken off that index as with one on it, and an index of such roots that can\'t be read stops nothing (04 §6 "A root that was never named")', async () => {
+    const ks = memoryKeyStore(), old = epochId(1, v.root), load = () => loadKeyRing({ records: [], keyStore: ks, record: withEntry(rootFingerprint(newRootHex), 2), vaultConfigs: NO_CONFIGS });
+    await storeRoot(ks, entry.vaultId, v.root); await storeRoot(ks, entry.vaultId, newRootHex); const put = (name: string, value: string) => ks.put(name, new TextEncoder().encode(value));
+    await put(rootsIndexName(entry.vaultId), JSON.stringify([rootFingerprint(newRootHex)])); expect((await load()).keyFor(tierId, old)).toBeNull();
+    await put(rootsApartName(entry.vaultId), JSON.stringify([rootFingerprint(v.root)])); const ring = await load();
+    expect(ring.keyFor(tierId, old)).toEqual(tierKey(v.root, old, tierId)); expect(ring.writeTier(v.owner, 'private')!.epochId).toBe(epochId(1, newRootHex));
+    await put(rootsApartName(entry.vaultId), 'no list'); expect((await load()).writeTier(v.owner, 'private')!.epochId).toBe(epochId(1, newRootHex));
   });
 
   it('with root_n above 1, never writes under an older held root when the record\'s root is not held', async () => {

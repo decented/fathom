@@ -62,6 +62,8 @@ describe('the child-persona pairing reached the wrong person (spec 01 §5 step 2
     const npub = await s.withHost((h) => wrongPairingNpub(h.keyStore, waitingFor()));
     expect(npub).toBe(shortNpub(key.pubkey));
     expect(await s.withHost((h) => wrongPairingNpub(h.keyStore, { detail: 'already-member' }))).toBe(npub);
+    // The child asked for was paired, and another device had added them meanwhile: nothing to disconnect.
+    expect(await s.withHost((h) => wrongPairingNpub(h.keyStore, { detail: 'added-elsewhere' }))).toBeNull();
     // Any other state of the flow does not name one.
     expect(await s.withHost((h) => wrongPairingNpub(h.keyStore, undefined))).toBeNull();
     expect(await s.withHost((h) => wrongPairingNpub(h.keyStore, {}))).toBeNull();

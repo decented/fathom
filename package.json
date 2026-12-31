@@ -1,6 +1,6 @@
 {
   "name": "fathom",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "description": "Plan and document your projects, and build proof of the work you did: offline-first, on Signet identities",
   "license": "MIT",
@@ -52,6 +52,7 @@
     "size": "node scripts/size.mjs",
     "check:sync-worker": "node scripts/sync-worker-build.mjs",
     "test:source-large": "FATHOM_LARGE=1 vitest run src/lib/core/sync/device-setup-source-large.test.ts --testTimeout=1800000",
+    "test:target-large": "FATHOM_LARGE=1 vitest run src/lib/app/device-setup-many-facts.test.ts --testTimeout=1800000",
     "test:catch-up-large": "FATHOM_LARGE=1 vitest run src/lib/app/catch-up-honest.test.ts --testTimeout=1800000",
     "test:export-size": "vitest run --config test/export-size/vitest.config.ts",
     "test:camera": "node test/camera/run.mjs",
@@ -63,7 +64,7 @@
     "build:android": "VITE_FATHOM_TARGET=android vite build && node scripts/android-build-check.mjs && npm run check:sync-worker && node node_modules/@capacitor/cli/bin/capacitor sync android && npm run notices:android && npm run check:notices && node node_modules/@capacitor/cli/bin/capacitor copy android",
     "apk:trial": "node scripts/android-trial.mjs",
     "check:apk-repro": "node scripts/android-repro.mjs",
-    "desktop:web": "VITE_FATHOM_TARGET=desktop vite build && npm run notices:desktop && npm run check:notices && npm run check:desktop-package && npm run check:bundle && npm run check:sync-worker",
+    "desktop:web": "VITE_FATHOM_TARGET=desktop vite build && node scripts/desktop-build-check.mjs && npm run notices:desktop && npm run check:notices && npm run check:desktop-package && npm run check:sync-worker",
     "desktop:build": "node scripts/desktop-build.mjs",
     "desktop:bundle:linux": "node scripts/desktop-build.mjs --bundles deb",
     "desktop:dev": "tauri dev --no-watch",
@@ -90,8 +91,8 @@
     "@inlang/plugin-message-format": "4.4.4",
     "@noble/curves": "2.0.1",
     "@playwright/test": "1.64.0",
-    "@sveltejs/adapter-static": "3.0.10",
-    "@sveltejs/kit": "2.70.3",
+    "@sveltejs/adapter-static": "3.0.11",
+    "@sveltejs/kit": "2.70.4",
     "@sveltejs/vite-plugin-svelte": "7.3.1",
     "@tauri-apps/cli": "^2.12.4",
     "@types/node": "22.20.5",
@@ -104,8 +105,8 @@
     "svelte": "5.57.1",
     "svelte-check": "4.7.6",
     "typescript": "npm:@typescript/typescript6@6.0.2",
-    "vite": "8.3.2",
+    "vite": "8.4.5",
     "vitest": "5.0.3",
-    "ws": "8.22.0"
+    "ws": "8.23.4"
   }
 }

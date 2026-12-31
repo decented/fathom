@@ -14,7 +14,7 @@ export interface RecordPublicationRelay {
 }
 export type RecordCapabilityRefusal = RecordPublicationRefusal | 'invalid-token' | 'stale-capability' | 'attempt-limit' | 'attempt-in-flight'
   | 'retry-not-due' | 'already-accepted' | 'invalid-clock' | 'transport-unavailable' | 'retirement-failed';
-export type PrepareRecordPublicationResult = { kind: 'ready'; token: RecordPublicationToken } | { kind: 'refused'; reason: RecordCapabilityRefusal };
+export type PrepareRecordPublicationResult = { kind: 'ready'; token: RecordPublicationToken; /** The key it is addressed to, as proved. */ recipient: string } | { kind: 'refused'; reason: RecordCapabilityRefusal };
 export type RecordPublicationResult = { kind: 'completed'; outcome: RecordRelayOutcome; receipt: 'applied' | 'ignored' | 'storage-error' }
   | { kind: 'unavailable'; reason: RecordCapabilityRefusal };
 export interface RecordPublicationOperation { readonly result: Promise<RecordPublicationResult>; readonly settled: Promise<void> }

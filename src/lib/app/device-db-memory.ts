@@ -1,6 +1,6 @@
 import { acceptsFamilyLabels } from './family-label-stamp';
 import { familyLabelsKey, type DeviceDb, DuplicateProfile, type ErasedRowIds, type ExchangeRow, type NewExchangeRow, removedWithProfileKeys, rowBytes, setupSeq, withinBytes } from './device-db';
-import { assertNoDeviceSetupRemoval, assertDeviceSetupProfileAdmission, assertProfilePatch, captureDeviceSetupReservation } from './device-db-profile-policy';
+import { assertNoDeviceSetupRemoval, assertDeviceSetupProfileAdmission, assertProfilePatch, captureDeviceSetupReservation, replacedRows } from './device-db-profile-policy';
 import type { ProfileRow } from './profiles';
 import { assertNoDeviceSetupMarker, captureProfilePatch, type ProfileInsert } from './device-db';
 
@@ -21,11 +21,19 @@ export function memoryDeviceDb(): DeviceDb {
   const held = new Map<string, Set<number>>();
   const out = (r: ExchangeRow): ExchangeRow => ({ ...copyRow(r), seq: r.seq }) as ExchangeRow;
 
+  const drop = (id: string): void => {
+    profiles.delete(id);
+    held.delete(id);
+    for (const key of removedWithProfileKeys) settings.delete(key(id));
+  };
+
   const insert = (input: ProfileInsert, reservation?: string): ProfileRow => {
     assertNoDeviceSetupMarker(input); const row = { ...input }; assertNoDeviceSetupMarker(row);
     row.setup = row.setup === null ? null : { ...row.setup };
     if (profiles.has(row.id)) throw new DuplicateProfile(row.id);
-    assertDeviceSetupProfileAdmission([...profiles.values()], row, reservation !== undefined);
+    const { gone, rest } = replacedRows([...profiles.values()], row);
+    assertDeviceSetupProfileAdmission(rest, row, reservation !== undefined);
+    for (const p of gone) drop(p.id);
     const p: ProfileRow = { ...row, ...(reservation !== undefined ? { deviceSetup: reservation } : {}), cursor: head, published: 0 };
     profiles.set(p.id, copyProfile(p)); return copyProfile(p);
   };
@@ -109,9 +117,7 @@ export function memoryDeviceDb(): DeviceDb {
     },
     async removeProfile(id) {
       assertNoDeviceSetupRemoval(profiles.get(id));
-      profiles.delete(id);
-      held.delete(id);
-      for (const key of removedWithProfileKeys) settings.delete(key(id));
+      drop(id);
     },
     async setting(key) {
       return settings.get(key) ?? null;

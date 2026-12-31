@@ -13,6 +13,8 @@ export interface DeviceSetupSourceState {
   readonly bound: KnownDeviceSetupSourceBound | null; readonly staged: KnownDeviceSetupSourceStaged | null; readonly error: unknown;
   readonly preparations: readonly DeviceSetupSourcePreparation[]; readonly selected: DeviceSetupSourcePreparation | null;
   readonly retirement: 'cancelled' | 'ignored' | 'held' | null;
+  /** The code's 10 minutes passed with nothing bound (02 §3): `checking` while this device was still judging the hello or the confirmation, `waiting` otherwise. Never set once a binding is known. */
+  readonly lapsed: 'waiting' | 'checking' | null;
 }
 
 /** Root-mounted source dialogue. The accepted core owns ceremony/hello/confirmation
@@ -22,7 +24,7 @@ export interface DeviceSetupSourceState {
  * committing a binding revokes that lease before returning known durable success. */
 export function createDeviceSetupSource(core: Source, clock: Clock) {
   const owner = {}, scope = new AbortController();
-  let state = $state.raw<DeviceSetupSourceState>(Object.freeze({ phase: 'idle', qr: null, words: null, expiresAt: null, bound: null, staged: null, error: null, retirement: null, preparations: Object.freeze([]), selected: null }));
+  let state = $state.raw<DeviceSetupSourceState>(Object.freeze({ phase: 'idle', qr: null, words: null, expiresAt: null, bound: null, staged: null, error: null, retirement: null, lapsed: null, preparations: Object.freeze([]), selected: null }));
   let closed = false, started = false, running: Promise<unknown> | null = null, closing: Promise<void> | null = null;
   let issued: IssuedDeviceSetupSource | null = null, candidate: DeviceSetupSourceCandidateView | null = null;
   let bound: KnownDeviceSetupSourceBound | null = null, detach = (): void => {}, highWater = 0;
@@ -33,6 +35,15 @@ export function createDeviceSetupSource(core: Source, clock: Clock) {
   // collector stops on it and releases the network lock at once, even when the controller closed itself (QR expiry, clock rollback, the private-setup facade).
   const judging = new AbortController();
   const ended = (): void => { if (!judging.signal.aborted) judging.abort(); };
+  // Why the code can no longer be used, kept apart from the state until nothing is running: a confirmation in flight may still land its binding, and then nothing ran out.
+  let lapse: DeviceSetupSourceState['lapsed'] = null;
+  const aborting = (error: unknown): boolean => typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'AbortError';
+  /** The core judges the time itself and refuses a hello or a confirmation that comes too late with a plain reason, which can reach this screen before its own next look at the clock. */
+  const refusedLate = (reason: DeviceSetupSourceRefusal): void => {
+    if (!issued || bound || reason !== 'state-not-ready' && reason !== 'stale-scope') return;
+    let now: number; try { now = clock.nowSeconds(); } catch { return; }
+    if (Number.isSafeInteger(now) && now >= issued.expiresAt) { lapse = 'checking'; state = Object.freeze({ ...state, lapsed: lapse }); }
+  };
   const held = (error: unknown): void => { state = Object.freeze({ ...state, phase: closed ? 'closing' : 'held', qr: null, words: null, error }); ended(); };
   const live = (): boolean => !closed && !scope.signal.aborted && issued !== null && !issued.signal.aborted;
   const observe = (lease: IssuedDeviceSetupSource): void => {
@@ -60,6 +71,8 @@ export function createDeviceSetupSource(core: Source, clock: Clock) {
     if (running) return Promise.resolve(refused('busy'));
     publication = null;
     const actual = Promise.resolve().then(work).catch((error: unknown) => {
+      // An end this controller did not ask for says nothing about the time: the step failed, and says that.
+      if (!aborting(error)) lapse = null;
       held(error);
       if (preserveBound && bound) { state = Object.freeze({ ...state, bound, phase: closed ? 'closing' : 'bound' }); return bound; }
       throw error;
@@ -95,10 +108,10 @@ export function createDeviceSetupSource(core: Source, clock: Clock) {
     void (async () => {
       if (pending) await pending.then(() => {}, () => {});
       try { detach(); await retire(); }
-      catch (error) { held(error); throw error; }
+      catch (error) { lapse = null; held(error); throw error; }
       finally {
         if (owners.get(core) === owner) owners.delete(core);
-        state = Object.freeze({ ...state, phase: 'closed', qr: null, words: null, bound });
+        state = Object.freeze({ ...state, phase: 'closed', qr: null, words: null, bound, lapsed: bound ? null : lapse });
       }
     })().then(yes, no);
     return closing;
@@ -115,9 +128,9 @@ export function createDeviceSetupSource(core: Source, clock: Clock) {
       if (result.kind === 'bound') {
         bound = result; // Known effect FIRST, even when its own idle lease was revoked.
         issued = null; candidate = null; detach();
-        state = Object.freeze({ ...state, phase: closed ? 'closing' : 'bound', qr: null, words: null, bound: result });
+        state = Object.freeze({ ...state, phase: closed ? 'closing' : 'bound', qr: null, words: null, bound: result, lapsed: null });
         ended();
-      } else held(result.reason);
+      } else { held(result.reason); refusedLate(result.reason); }
       return result;
     });
   }
@@ -197,7 +210,7 @@ export function createDeviceSetupSource(core: Source, clock: Clock) {
         // A wrap from the relays that does not open as a hello (another wrap addressed to this device, junk) is not this ceremony's: the collector
         // offers every wrap it reads (M4 task 6), so only a refusal of an actual hello holds the ceremony (a competing hello, 02 §3, or a real hello from a
         // device already bound or a member key, `known-device`, shown with its own plain message).
-        } else if (result.kind === 'refused' && result.reason !== 'invalid-message') held(result.reason);
+        } else if (result.kind === 'refused' && result.reason !== 'invalid-message') { held(result.reason); refusedLate(result.reason); }
         return result;
       });
     },
@@ -260,6 +273,7 @@ export function createDeviceSetupSource(core: Source, clock: Clock) {
       try { now = clock.nowSeconds(); }
       catch (error) { held(error); await close(); return; }
       if (!Number.isSafeInteger(now) || now < highWater || now >= issued.expiresAt) {
+        if (now >= highWater && now >= issued.expiresAt) lapse = running || lapse ? 'checking' : 'waiting';
         held(now < highWater ? 'clock-rollback' : 'state-not-ready');
         await close();
       } else highWater = now;

@@ -3,7 +3,7 @@ import { scenario } from '../../../../test/fixtures/scenario';
 import { itemId, snapshotOf } from '../../../../test/fixtures/views';
 import type { ProfileSession } from '../../app/runtime';
 import type { SaveRequest } from '../../core';
-import { accountUsage, budgetAvailable, estimateTokens } from './model-budget';
+import { accountUsage, budgetAvailable, countedRequest, estimateTokens } from './model-budget';
 
 // Spec 12 §2: a soft daily budget per person. 50,000 tokens a day for a child unless a guardian changes it, unlimited for adults, counted from the
 // response's usage or estimated as characters / 4. At the limit AI rests until local midnight and the question tree carries on.
@@ -21,6 +21,21 @@ const use = (s: ReturnType<typeof family>, tokens: number, day = '2026-12-01') =
     set: { style: 'captain', ['ai_usage_' + s.fx.devices.samPhone.pubkey]: { day, tokens } },
   });
 const day = '2026-12-01';
+/** The child's own open session over the scenario: its saves become facts. */
+function sessionOf(s: ReturnType<typeof family>, open = { closed: false }) {
+  const sam = s.fx.people.sam.pubkey;
+  return {
+    profile: { person: sam, device: s.fx.devices.samPhone.pubkey },
+    get closed() { return open.closed; },
+    snapshot: () => snapshotOf(s),
+    fathom: () => ({
+      saveMany: async (requests: SaveRequest[]) => {
+        for (const r of requests) s.fact('samPhone', 'sam', r.tierName as 'own', r.content);
+        return { ok: true };
+      },
+    }),
+  } as unknown as ProfileSession;
+}
 
 describe('daily budget', () => {
   it('lets a child who has never used AI start: no usage record means nothing used', () => {
@@ -78,21 +93,43 @@ describe('daily budget', () => {
     const sam = s.fx.people.sam.pubkey;
     // The same check the dispatch callback makes before the request leaves the device, then again for the next one.
     const dispatch = () => budgetAvailable(snapshotOf(s), sam, day);
-    const session = {
-      profile: { person: sam, device: s.fx.devices.samPhone.pubkey },
-      closed: false,
-      snapshot: () => snapshotOf(s),
-      fathom: () => ({
-        saveMany: async (requests: SaveRequest[]) => {
-          for (const r of requests) s.fact('samPhone', 'sam', r.tierName as 'own', r.content);
-          return { ok: true };
-        },
-      }),
-    } as unknown as ProfileSession;
+    const session = sessionOf(s);
     expect(dispatch()).toBe(true);
     await accountUsage(session, estimateTokens(undefined, 24), day);
     expect(dispatch()).toBe(true);
     await accountUsage(session, 4, day);
     expect(dispatch()).toBe(false);
+  });
+});
+
+describe('a request is counted once it has left, whatever becomes of its reply', () => {
+  const used = (s: ReturnType<typeof family>) => {
+    const field = 'ai_usage_' + s.fx.devices.samPhone.pubkey;
+    const values = [...snapshotOf(s).model.items.values()].flatMap((i) => (i.type === 'settings' && i.vaultOwner === s.fx.people.sam.pubkey ? [i.result.state?.fields[field]] : []));
+    return values.map((v) => (v as { tokens: number } | undefined)?.tokens).filter((v) => v !== undefined);
+  };
+  it('counts the characters sent when the reply is dropped, fails or never comes', async () => {
+    const s = family();
+    const dropped = countedRequest(sessionOf(s), day, 4_000, async (sent) => { sent(); throw new Error('Cancelled'); });
+    await expect(dropped).rejects.toThrow('Cancelled');
+    expect(used(s)).toEqual([1_000]);
+  });
+  it('counts nothing for a request that never left', async () => {
+    const s = family();
+    await expect(countedRequest(sessionOf(s), day, 4_000, async () => { throw new Error('Refused'); })).rejects.toThrow('Refused');
+    expect(used(s)).toEqual([]);
+  });
+  it('counts a reply once: what the provider reports, else the characters both ways', async () => {
+    const s = family();
+    const reply = await countedRequest(sessionOf(s), day, 4_000, async (sent) => { sent(); return { text: 'Hello', tokens: 12 }; });
+    expect(reply.text).toBe('Hello');
+    expect(used(s)).toEqual([12]);
+    await countedRequest(sessionOf(s), day, 400, async (sent) => { sent(); return { text: 'x'.repeat(400) }; });
+    expect(used(s)).toEqual([212]);
+  });
+  it('writes nothing once the session is closed', async () => {
+    const s = family(), open = { closed: false };
+    await expect(countedRequest(sessionOf(s, open), day, 4_000, async (sent) => { sent(); open.closed = true; throw new Error('Cancelled'); })).rejects.toThrow('Cancelled');
+    expect(used(s)).toEqual([]);
   });
 });

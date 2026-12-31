@@ -14,7 +14,7 @@ vi.mock('./device-auth-sign', async importOriginal => { loading.entered(); await
 
 it('captures actual AUTH jobs before held module loading and preserves cancellation, close, writer and configuration authority', async () => {
   const s = scenario(); s.standardFamily();
-  const snapshot = (await rebuild({ events: s.events, seedRecords: s.fx.recordEvents, anchor: s.fx.people.mum.pubkey, familyId: s.fx.familyId,
+  const snapshot = (await rebuild({ removals: [], events: s.events, seedRecords: s.fx.recordEvents, anchor: s.fx.people.mum.pubkey, familyId: s.fx.familyId,
     keys: async () => ({ keyFor: s.fx.keyFor, tierIndex: s.fx.tierIndex }), caches: { verify: new Set(), open: new Map() } }))!;
   const endpoint = 'wss://relay.example';
   const jobs = ['capture', 'abort', 'close', 'writer', 'revision'].map(action => {

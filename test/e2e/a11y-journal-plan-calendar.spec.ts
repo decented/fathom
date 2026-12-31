@@ -17,7 +17,12 @@ for (const scheme of ['light', 'dark'] as const) {
       await expect(page).toHaveURL(/\/log\/new\?voice=1/);
       await expect(page.locator('#entry-text')).toBeVisible();
       await expectNoSeriousViolations(page, `New entry by voice, with the typed alternative (${scheme})`);
-      await nav(page, '/log');
+      // The recording is running, so leaving asks first.
+      await page.getByRole('navigation', { name: 'Main navigation' }).locator('a[href="/log"]').click();
+      await expect(page.locator('dialog[open]')).toBeVisible();
+      await expectNoSeriousViolations(page, `New entry, leaving a recording (${scheme})`);
+      await page.locator('dialog[open]').getByRole('button', { name: 'Go without it' }).click();
+      await expect(page).toHaveURL(/\/log(\?.*)?$/);
       await expect(page.getByText('Nothing here yet.')).toBeVisible();
       await expectNoSeriousViolations(page, `Journal, empty (${scheme})`);
       await page.locator('a[href="/log/new"]').first().click();
@@ -141,7 +146,7 @@ for (const scheme of ['light', 'dark'] as const) {
       await page.locator('#event-start-time').fill('14:30');
       await page.locator('#event-zone').fill('Europe/London');
       await page.getByRole('button', { name: 'Save event', exact: true }).click();
-      await page.getByRole('dialog').getByRole('button', { name: 'Create audience', exact: true }).click();
+      await page.getByRole('dialog').getByRole('button', { name: 'Continue', exact: true }).click();
       await expect(page.getByRole('heading', { level: 1, name: 'Dental check-up', exact: true })).toBeVisible();
 
       await page.locator('nav[aria-label="Main navigation"] a[href="/calendar"]').first().click();

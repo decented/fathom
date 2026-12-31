@@ -79,6 +79,12 @@ describe('forgetting a profile', () => {
     await clearRemindersOnRemoval(fakeDb(second), () => ({ clear: async () => { throw new Error('plugin missing'); } })).removeProfile('p2');
     expect(second).toEqual(['remove p2']);
   });
+  it('cancels those of a profile that another takes the place of, before that is written, and none for an ordinary new one', async () => {
+    const events: string[] = [], inner = { addProfile: async (row: { id: string }) => { events.push(`add ${row.id}`); return row; } } as unknown as DeviceDb;
+    const db = clearRemindersOnRemoval(inner, () => ({ clear: async (id) => { events.push(`clear ${id}`); } }));
+    await db.addProfile({ id: 'p4', replaced: [{ id: 'p1', device: 'd' }] } as never); await db.addProfile({ id: 'p5' } as never);
+    expect(events).toEqual(['clear p1', 'add p4', 'add p5']);
+  });
 });
 
 describe('a native call that never settles', () => {

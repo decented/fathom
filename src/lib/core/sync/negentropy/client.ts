@@ -15,7 +15,8 @@ export interface NegentropyClient { start(): Step; receive(frame: Uint8Array): S
 type Point = { time: bigint; prefix: Uint8Array; id: string };
 class Limit extends Error { constructor(readonly reason: BoundReason) { super(); } }
 
-export function createNegentropyClient(input: readonly InventoryPoint[], options: ClientOptions = {}):
+/** `held`: ids this side has but cannot name (no time NIP-77 can carry); a peer that lists one is not asked for it. */
+export function createNegentropyClient(input: readonly InventoryPoint[], options: ClientOptions = {}, held: ReadonlySet<string> = new Set()):
   | { kind: 'ready'; client: NegentropyClient }
   | { kind: 'refused'; reason: 'invalid-inventory' | 'invalid-options' | 'items' } {
   let points: Point[] = [];
@@ -168,7 +169,7 @@ export function createNegentropyClient(input: readonly InventoryPoint[], options
               charge(); const id = points[i]!.id;
               if (!theirs.delete(id)) addDifference(id, have, addedHave);
             }
-            for (const id of theirs) { charge(); addDifference(id, need, addedNeed); }
+            for (const id of theirs) { charge(); if (!held.has(id)) addDifference(id, need, addedNeed); }
             next = [{ bound: range.bound, mode: 0 }];
           }
           const estimate = next.reduce((sum, r) => sum + 45 + (r.mode === 1 ? 16 : r.mode === 2 ? 10 + r.ids.length * 32 : 0), 0);

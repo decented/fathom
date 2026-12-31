@@ -1,13 +1,14 @@
 import { readyCalendarAudiences } from '../../../app/calendar-audience';
 import {
-  addSkip, hasRoomForLink, readCommunities, setCopyLink, setShare, type CommunityView, type CopyLink, type Follow, type ShareRule,
+  addSkip, hasRoomForLink, markSeen, readCommunities, setCopyLink, setShare, type CommunityView, type CopyLink, type Follow, type ShareRule,
 } from '../../../app/communities';
 import type { DeviceDb } from '../../../app/device-db';
+import type { CommunityEvent } from '../../../core/calendar/community';
 import { itemKey, type SaveRequest, type Snapshot } from '../../../core';
 import { calendarEventDetail } from '../../../views/calendar';
 import { calendarValues, createCalendarRequest, editCalendarRequest, eventTier } from '../requests';
 import {
-  copyCalendar, copyHash, contentOf, communityCopyValues, copyItemId, copyOverrides, deletedOwn, EMPTY_PLAN, familyCopies, overrideChanges, overrideCreates, planShare, planStop, sourceEndMs,
+  copyCalendar, copyHash, heldContent, communityCopyValues, copyItemId, copyOverrides, deletedOwn, EMPTY_PLAN, familyCopies, overrideChanges, overrideCreates, planShare, planStop, sourceContentHash, sourceEndMs,
   type FamilyCopy, type PlanAction, type SharePlan, type WaitingItem,
 } from './share';
 
@@ -65,6 +66,8 @@ async function execute(ctx: ShareContext, follow: Follow & { share: ShareRule },
   const { port, db, profileId } = ctx;
   let done = 0;
   const fail = (reason: ShareFailure): ShareRun => ({ ok: false, reason, done });
+  // One event whose save is refused is tried again by the next run, and the run says so; the others are still done. A save that fails for another reason would fail for them all.
+  let refused = 0;
   for (const action of actions) {
     if (port.held()) return fail('held');
     let snap = port.snapshot();
@@ -91,12 +94,17 @@ async function execute(ctx: ShareContext, follow: Follow & { share: ShareRule },
       // A private series is copied with its overrides (C.4, m-6), in the same save and the same audience.
       const overrides = overrideCreates(port.viewer, action.id, tier, copyOverrides(action.event));
       const result = await port.save([{ ...request, content: { ...request.content, set: { ...request.content.set, source: action.source } } }, ...overrides], { expectedItems: [{ vaultOwner: port.viewer, item: action.id, type: 'cal.event', factIds: null }] });
-      if (!result.ok) return fail('refused');
+      if (!result.ok) { if (result.reason !== 'refused') return fail('refused'); refused++; continue; }
       snap = result.snapshot ?? port.snapshot();
       const detail = snap && calendarEventDetail(snap, port.viewer, port.viewer, action.id, port.access(snap));
       if (!detail) continue; // not read back: no link now; the next run adopts the item by its source
-      await setCopyLink(db, profileId, linkOf(follow.id, action, { owner: port.viewer, id: action.id }, now, { auto: true, copiedHash: copyHash(contentOf(detail.event)), sourceHash: action.hash }, sourceEndMs(action.event)), now);
+      await setCopyLink(db, profileId, linkOf(follow.id, action, { owner: port.viewer, id: action.id }, now, { auto: true, copiedHash: copyHash(heldContent(detail)), sourceHash: action.hash }, sourceEndMs(action.event)), now);
       done++;
+      continue;
+    }
+    if (action.kind === 'same') {
+      const { gone: _gone, endsAt: _ends, ...rest } = action.link;
+      await setCopyLink(db, profileId, { ...rest, seenId: action.event.id, seenCreatedAt: action.event.createdAt, seenAt: now, sourceHash: action.hash, copiedHash: action.hash, ...endsAt(sourceEndMs(action.event)) }, now);
       continue;
     }
     if (action.kind === 'update') {
@@ -107,17 +115,20 @@ async function execute(ctx: ShareContext, follow: Follow & { share: ShareRule },
       const request = editCalendarRequest(snap, port.viewer, copy.owner, copy.id, { ...sourceValues, participants: base.participants, reminders: base.reminders });
       // A private series also brings its overrides in step (C.4, m-6): one save, guarded by the event's and each override's accepted facts.
       const overrides = action.event.entry ? overrideChanges(snap, copy.owner, copy.id, copy.tierId, copyOverrides(action.event)) : { requests: [], guards: [] };
-      let hash = copy.hash;
+      let hash = copy.hash, applied = true;
       if (request || overrides.requests.length > 0) {
         const result = await port.save([...(request ? [request] : []), ...overrides.requests], { expectedItems: [{ vaultOwner: copy.owner, item: copy.id, type: 'cal.event', factIds: copy.factIds }, ...overrides.guards] });
-        if (!result.ok) return fail('refused');
+        if (!result.ok) { if (result.reason !== 'refused') return fail('refused'); refused++; continue; }
         snap = result.snapshot ?? port.snapshot();
         const detail = snap && calendarEventDetail(snap, port.viewer, copy.owner, copy.id, port.access(snap));
         if (!detail) continue;
-        hash = copyHash(contentOf(detail.event));
+        hash = copyHash(heldContent(detail));
+        // The source's version counts as applied only when the saved copy holds its changed dates; until then the next read tries again.
+        applied = !action.event.entry || overrideChanges(snap!, copy.owner, copy.id, copy.tierId, copyOverrides(action.event)).requests.length === 0;
       }
       const { gone: _gone, endsAt: _ends, ...rest } = link;
-      await setCopyLink(db, profileId, { ...rest, seenId: action.event.id, seenCreatedAt: action.event.createdAt, seenAt: now, copiedHash: hash, sourceHash: action.hash, ...endsAt(sourceEndMs(action.event)) }, now);
+      const seen = applied ? { seenId: action.event.id, seenCreatedAt: action.event.createdAt, seenAt: now, sourceHash: action.hash } : {};
+      await setCopyLink(db, profileId, { ...rest, ...seen, copiedHash: hash, ...endsAt(sourceEndMs(action.event)) }, now);
       done++;
       continue;
     }
@@ -125,10 +136,10 @@ async function execute(ctx: ShareContext, follow: Follow & { share: ShareRule },
     const request = tombstone(snap, action.copy.owner, action.copy.id);
     if (!request) continue;
     const result = await port.save([request], { expectedItems: [{ vaultOwner: action.copy.owner, item: action.copy.id, type: 'cal.event', factIds: action.copy.factIds }] });
-    if (!result.ok) return fail('refused');
+    if (!result.ok) { if (result.reason !== 'refused') return fail('refused'); refused++; continue; }
     done++;
   }
-  return { ok: true, done };
+  return refused > 0 ? fail('refused') : { ok: true, done };
 }
 
 /**
@@ -150,7 +161,8 @@ export async function shareWaiting(ctx: ShareContext, follow: Follow, view: Comm
   if (!rule || !view?.calendar || item.kind === 'review') return { ok: true, done: 0 };
   if (ctx.port.held()) return { ok: false, reason: 'held', done: 0 };
   const state = await readCommunities(ctx.db, ctx.profileId);
-  const approved: Follow & { share: ShareRule } = { ...follow, share: { ...rule, mode: 'auto', skips: rule.skips.filter((s) => s.address !== item.address) } };
+  // A skip of another version stays: it is what this one was found to differ from.
+  const approved: Follow & { share: ShareRule } = { ...follow, share: { ...rule, mode: 'auto', skips: rule.skips.filter((s) => s.address !== item.address || s.hash !== item.hash) } };
   const plan = sharePlan(ctx.port, approved, view, state.copies, ctx.now());
   const mine = plan.actions.filter((a) => ('address' in a ? a.address : a.link.address) === item.address && a.kind !== 'withdraw');
   if (mine.length === 0) return plan.capped ? { ok: false, reason: 'no-room', done: 0 } : { ok: true, done: 0 };
@@ -159,6 +171,16 @@ export async function shareWaiting(ctx: ShareContext, follow: Follow, view: Comm
 
 /** "Skip": not offered again until the event's content changes. */
 export const skipWaiting = (ctx: ShareContext, follow: Follow, item: WaitingItem): Promise<boolean> => addSkip(ctx.db, ctx.profileId, follow.id, { address: item.address, hash: item.hash });
+
+/**
+ * "Keep mine" on a copied event the organiser changed: the person has seen this version. Where the calendar is shared with children its content is also skipped, so it waits no longer
+ * and any later change is offered again, a return to an earlier version included; what the copy was made from stays recorded, so the family's edited copy is still treated as edited.
+ */
+export async function keepMine(db: Settings, profileId: string, copy: CopyLink, current: CommunityEvent, now: number): Promise<void> {
+  await markSeen(db, profileId, copy.owner, copy.event, current.id, now, current.createdAt);
+  const hash = sourceContentHash(current);
+  if (hash !== undefined) await addSkip(db, profileId, copy.follow, { address: copy.address, hash });
+}
 
 /**
  * Puts the `source` field on a family event made by hand from a community event (C.2: "Manual copies also get `source` from now on"), as an edit of the saved event, so the calendar editor's save is

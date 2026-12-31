@@ -102,6 +102,7 @@ async function prepare(port: OutboxSessionPort, ref: string, endpoint = RELAY, t
   if (result.kind !== 'ready') throw new Error(JSON.stringify(result));
   return result.attempt;
 }
+const bytesOf = (event: VerifiedEvent): number => new TextEncoder().encode(wireJson(event)).byteLength;
 const media = () => { const bytes = new Uint8Array([1, 2, 3, 4]); return { bytes, hash: toHex(sha256(bytes)) }; };
 const allowMedia: OutboxMediaPolicy = { revision: () => 'explicit-test-consent-1', decide: () => 'upload' };
 
@@ -212,6 +213,21 @@ describe('session-owned outbox preparation and completion', () => {
     notes = [];
     expect((await port.read()).configuration.farewell).toBeUndefined();
     expect(planOutbox({ nowSec: NOW, snapshot: await port.read(), active: true, reserved: [], cursors: { event: null, blob: null } }).dispatch).toEqual([]);
+  });
+
+  it.each([['a move to other relays', { mode: 2, relays: [OTHER, THIRD], media: [] }], ['a farewell', { mode: 1 }]] as const)('a relay the family left is not sent an event as large as one it refused for its size (%s)', async (_name, storage) => {
+    let notes: { record: string; relays: string[] }[] = [];
+    const h = await harness({ storage: { mode: 2, relays: [RELAY, OTHER], media: [] }, repair: { current: () => notes } });
+    const { fact, record } = await h.saveRecordFactFor(storage.mode === 1 ? storage : { ...storage, relays: [...storage.relays], media: [] });
+    notes = [{ record: record.id, relays: [RELAY] }];
+    // It refused one as large before.
+    await h.store.commit({ meta: { [RELAY_SIZES_META]: JSON.stringify({ [RELAY]: { refusedAt: bytesOf(fact), refusedSec: NOW } }) } });
+    const port = h.port(), read = await port.read(), plan = planOutbox({ nowSec: NOW, snapshot: read, active: true, reserved: [], cursors: { event: null, blob: null } });
+    expect(plan.dispatch.filter((c) => c.key.ref === fact.id).map((c) => c.endpoint)).toEqual(storage.mode === 1 ? [] : [OTHER, THIRD]);
+    expect(await port.prepare(candidate(fact.id, RELAY), read.configuration.revision)).toEqual({ kind: 'blocked', reason: 'too-large' });
+    // The old relay never counted towards quorum, so its refusal says nothing about the family's own relays.
+    const status = plan.rows.find((r) => r.key.ref === fact.id)!;
+    expect(status.tooLarge ?? []).toEqual([]); expect(status.oversized ?? false).toBe(false); expect(status.allRefused).toBe(false);
   });
 
   it('2 -> 1: a note whose relays all normalise away owes no farewell (the lane must not start for it)', async () => {
@@ -530,6 +546,17 @@ describe('outbox media policy and metadata', () => {
     expect(second.dependencies.get(picture.hash)).toEqual({ kind: 'blocked', reason: 'barred' });
   });
 
+  it('with no media servers a note goes without its photo here, but never over an erased or unauthorised one', async () => {
+    const h = await harness({ storage: { mode: 2, relays: [RELAY], media: [] } }), picture = media(), event = await h.save(picture), port = h.port({ policy: allowMedia });
+    await h.store.commit({ blobs: { del: [picture.hash] } });
+    port.release((await prepare(port, event.id)).token);
+    const row = (await h.store.outbox()).find((each) => each.ref === event.id)!, revision = (await port.read()).configuration.revision;
+    await h.store.commit({ outbox: { put: [{ ...row, needs: [picture.hash, 'ef'.repeat(32)] }] } });
+    expect(await port.prepare(candidate(event.id), revision)).toEqual({ kind: 'blocked', reason: 'media-not-ready' });
+    await h.store.commit({ outbox: { put: [row] }, deleted: { put: [{ id: picture.hash, type: 'blob', author: null, c: null, at: NOW }] } });
+    expect(await port.prepare(candidate(event.id), revision)).toEqual({ kind: 'blocked', reason: 'media-not-ready' });
+  });
+
   it('a policy change during payload read returns no upload and its stale ACK cannot persist', async () => {
     const h = await harness(), picture = media(); await h.save(picture);
     let policyRevision = 1;
@@ -606,13 +633,19 @@ describe('outbox media policy and metadata', () => {
     expect(await port.complete(a.token, { kind: 'accepted' })).toEqual({ kind: 'ignored' });
     expect((await prepare(port, picture.hash, MEDIA, 'blob')).payload.kind).toBe('blob');
   });
-  it.each(['connection', 'protocol', 'timeout', 'upload-slot-busy', 'upload-response-invalid'] as const)('retains a %s retry reason in the read-only media receipt', async (code) => {
+  it.each(['connection', 'protocol', 'timeout', 'upload-response-invalid'] as const)('retains a %s retry reason in the read-only media receipt', async (code) => {
     const h = await harness(), picture = media(); await h.save(picture);
     const port = h.port({ policy: allowMedia }), attempt = await prepare(port, picture.hash, MEDIA, 'blob');
     expect(await port.complete(attempt.token, { kind: 'error', code })).toEqual({ kind: 'applied' });
     const read = await port.read();
     expect(read.rows.find(row => row.row.ref === picture.hash)?.row.relays[MEDIA])
       .toEqual({ state: 'pending', attempts: 1, nextAt: NOW + 5, note: code });
+  });
+  it('answers an upload the busy slot turned away `ignored`, with no receipt and no back-off: no server was asked', async () => {
+    const h = await harness(), picture = media(); await h.save(picture);
+    const port = h.port({ policy: allowMedia }), attempt = await prepare(port, picture.hash, MEDIA, 'blob'), before = await h.store.outbox();
+    expect(await port.complete(attempt.token, { kind: 'error', code: 'upload-slot-busy' })).toEqual({ kind: 'ignored' });
+    expect(await h.store.outbox()).toEqual(before);
   });
   it('answers an attempt the pool refused for want of a socket (`unavailable: cancelled`) `ignored`, with no receipt: what the driver retries on (outbox-driver.ts)', async () => {
     const h = await harness(), event = await h.save(), port = h.port(), a = await prepare(port, event.id), before = await h.store.outbox();
@@ -656,13 +689,45 @@ describe('a relay that never answers one event (spec 05 §5)', () => {
   });
 });
 
+describe('the reset Sync now asks for (spec 05 §5)', () => {
+  it('makes failed receipts due at once, wraps and other refusals included, but not a wait the relay asked for or a close mark, and leaves sends in flight alone', async () => {
+    const h = await harness({ storage: { mode: 2, relays: [RELAY, OTHER, THIRD], media: [] } }), port = h.port();
+    const failed = await h.save(), blocked = await h.save(), limited = await h.save(), riding = await h.save();
+    const receipt = async (ref: string) => (await h.store.outbox()).find((row) => row.ref === ref)!.relays[RELAY]!;
+    await port.complete((await prepare(port, failed.id)).token, { kind: 'error', code: 'timeout' });
+    await port.complete((await prepare(port, blocked.id)).token, { kind: 'refused', note: 'blocked: not now' });
+    await port.complete((await prepare(port, limited.id)).token, { kind: 'refused', note: 'rate-limited: slow down' });
+    const held = await receipt(limited.id), sending = await prepare(port, riding.id);
+    await port.reset({ kind: 'manual' });
+    expect(await receipt(failed.id)).toMatchObject({ attempts: 0, nextAt: NOW });
+    expect(await receipt(blocked.id)).toMatchObject({ state: 'refused', attempts: 0, nextAt: NOW });
+    expect(await receipt(limited.id)).toEqual(held); expect(held).toMatchObject({ attempts: 1, nextAt: NOW + 5 });
+    expect(await port.complete(sending.token, { kind: 'accepted' })).toEqual({ kind: 'applied' });
+    expect((await receipt(riding.id)).state).toBe('ok');
+  });
+
+  it('a wait the relay asked for stands over every fresh connection too, and only a return to the foreground ends it early', async () => {
+    const h = await harness({ storage: { mode: 2, relays: [RELAY, OTHER, THIRD], media: [] } }), port = h.port(), limited = await h.save(), failed = await h.save();
+    const receipt = async (ref: string) => (await h.store.outbox()).find((row) => row.ref === ref)!.relays[RELAY]!;
+    await port.complete((await prepare(port, limited.id)).token, { kind: 'refused', note: 'rate-limited: slow down' });
+    await port.complete((await prepare(port, failed.id)).token, { kind: 'error', code: 'connection' });
+    const held = await receipt(limited.id); expect(held).toMatchObject({ attempts: 1, nextAt: NOW + 5 });
+    // The live subscription reconnects, then Sync now opens a socket for its catch-up.
+    await port.reset({ kind: 'connected', endpoint: RELAY, connectionId: 'live' });
+    expect(await receipt(limited.id)).toEqual(held); expect(await receipt(failed.id)).toMatchObject({ attempts: 0, nextAt: NOW });
+    await port.reset({ kind: 'manual' }); await port.reset({ kind: 'connected', endpoint: RELAY, connectionId: 'catch-up' });
+    expect(await receipt(limited.id)).toEqual(held);
+    await port.reset({ kind: 'foreground', generation: 1 });
+    expect(await receipt(limited.id)).toMatchObject({ attempts: 0, nextAt: NOW });
+  });
+});
+
 describe('oversize refusals (spec 05 §5, M4 task 12a)', () => {
   const big = async (h: Awaited<ReturnType<typeof harness>>, item: string, chars: number) => {
     const result = await h.f.save({ vaultOwner: h.s.fx.people.mum.pubkey, tierName: 'private', content: { type: 'entry', item, op: 'create', set: { date: '2026-01-01', mode: 'write', text: 'x'.repeat(chars) } } });
     if (!result.ok) throw new Error(JSON.stringify(result));
     return result.event;
   };
-  const bytesOf = (event: VerifiedEvent): number => new TextEncoder().encode(wireJson(event)).byteLength;
   const sizes = async (h: Awaited<ReturnType<typeof harness>>) => JSON.parse((await h.store.meta(RELAY_SIZES_META)) ?? 'null') as unknown;
   const receipt = async (h: Awaited<ReturnType<typeof harness>>, ref: string, endpoint = RELAY) => (await h.store.outbox()).find((row) => row.ref === ref)!.relays[endpoint]!;
 

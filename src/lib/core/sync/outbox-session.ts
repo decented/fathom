@@ -3,8 +3,10 @@ import { finalizeEvent, getPublicKey } from 'nostr-tools/pure';
 import { HEX64, toHex, utf8 } from '../bytes';
 import { trustStored, verifySignedEvent } from '../events/event';
 import { type DeviceKey, KIND_FACT, readFactTags } from '../events/fact-event';
+import { KIND_REMOVAL_NOTICE, noticeShape } from '../events/notice-shape';
 import { parseWire, wireJson } from '../events/wire';
 import { mediaRefs } from '../facts/media';
+import { markOf } from '../model/present';
 import { pendingFactAuthority } from './pending-fact-authority';
 import type { FamilyRecord } from '../family/record';
 import type { LedgerFact } from '../model/ledger';
@@ -28,7 +30,7 @@ import { currentSizes, judgePublication, readRelaySizes, RELAY_SIZES_META, silen
 import {
   isAttemptErrorCode, type AttemptOutcome, type AttemptToken, type DispatchCandidate, type EndpointCodec, type EndpointReceipt,
   type EndpointTarget, type MediaAvailability, type OutboxConfiguration, type OutboxSessionPort, type PlanRow,
-  type PreparedAttempt, type SourceEligibility, type StorageTransitionTargets, type TrustedOutboxSnapshot, farewellRecord, outboxQuorum, previousRelay, reduceEndpoint, transitionTargets,
+  type PreparedAttempt, type SourceEligibility, type StorageTransitionTargets, type TrustedOutboxSnapshot, farewellRecord, outboxQuorum, previousRelay, recordTransitionTargets, reduceEndpoint, transitionTargets,
 } from './outbox';
 
 /** A trusted local consent policy. A configured media URL alone is never consent. */
@@ -85,6 +87,10 @@ export interface SessionOutbox extends OutboxSessionPort {
   releaseEpochPublication(token: RecordPublicationToken): void;
   /** A re-root wrap this device stored (identity root lock, device root delivery, root hello), re-proved against its sealed local origin. */
   prepareRerootPublication(options: InspectRecordPublicationOptions): Promise<PrepareRecordPublicationResult>;
+  /** Repair (spec 05 §6): the same proof and the same bytes for a root lock to a guardian's identity the relay has accepted before, since it may have pruned it. */
+  prepareRootLockRepair(options: InspectRecordPublicationOptions): Promise<PrepareRecordPublicationResult>;
+  /** The queued gift wraps that are root locks to a current guardian's identity (their ids), read from their local origins: what repair offers again. */
+  identityRootLocks(): Promise<readonly string[]>;
   beginRerootPublication(token: RecordPublicationToken, relay: RecordPublicationRelay): RecordPublicationOperation;
   releaseRerootPublication(token: RecordPublicationToken): void;
   /** A `devices` hello this device stored (spec 06 §5 (d)), re-proved against its sealed local origin; sent on the identity channel. */
@@ -98,6 +104,8 @@ export interface SessionOutbox extends OutboxSessionPort {
   seedHistory(options: SeedOutboxHistoryOptions): Promise<SeedOutboxHistoryResult>;
   prepareFactRepair(options: PrepareFactRepairOptions): Promise<PrepareFactRepairResult>;
   prepareMediaRepair(options: PrepareMediaRepairOptions): Promise<PrepareMediaRepairResult>;
+  /** Spec 05 §6: this device's notices of removals that `endpoint` took once and doesn't have any more (`held`: those just read there to the end) go back to waiting for it. How many. */
+  offerNoticesAgain(endpoint: string, held: ReadonlySet<string>): Promise<number>;
   /** Private session maintenance notification; no snapshot/scheduler side effects. */
   notifyLocalCommit(): void;
   /** `storeRerootLocks` committed a re-root marker: forget the cached misses (spec 05 §5, the hold on facts and wraps naming a new root). */
@@ -109,7 +117,7 @@ export interface SessionOutbox extends OutboxSessionPort {
 /** The gift-wrap publication lane's view (spec 05 §5–6, M4 task 5): one current proof and one dispatch per staged wrap and relay. */
 export type WrapPublicationPort = Pick<SessionOutbox, 'prepareRecordPublication' | 'beginRecordPublication' | 'releaseRecordPublication'
   | 'prepareEpochPublication' | 'beginEpochPublication' | 'releaseEpochPublication'
-  | 'prepareRerootPublication' | 'beginRerootPublication' | 'releaseRerootPublication'
+  | 'prepareRerootPublication' | 'beginRerootPublication' | 'releaseRerootPublication' | 'prepareRootLockRepair' | 'identityRootLocks'
   | 'prepareHelloPublication' | 'beginHelloPublication' | 'releaseHelloPublication'
   | 'prepareHistoryPublication' | 'beginHistoryPublication' | 'releaseHistoryPublication'> & {
   /** Retires this device's staged wraps proven superseded (an older record's envelopes, a replaced re-root's, imported rows): queue row and sealed origin in one commit. */
@@ -296,12 +304,22 @@ function receiptFor(receipts: Readonly<Record<string, EndpointReceipt>>, target:
     nextAt, ...(note === undefined ? {} : { note }) };
 }
 
-export function eventProof(row: EventRow | undefined, snapshot: Snapshot | null, barred: ReadonlySet<string>): SourceEligibility {
+/**
+ * Whether an event may be sent: a fact that counts here, or validly waits. `carriedOut` holds the ids of queued purges by which this device has erased something (the causes in its barrier, 05 §7). Such a purge names
+ * nothing that is still held, so the model no longer counts it, but it's what makes the other devices erase: it's sent all the same.
+ */
+export function eventProof(row: EventRow | undefined, snapshot: Snapshot | null, barred: ReadonlySet<string>, carriedOut: ReadonlySet<string> = new Set()): SourceEligibility {
   if (!row) return { kind: 'blocked', reason: 'missing-source' };
   if (barred.has(row.id)) return { kind: 'blocked', reason: 'barred' };
+  // A notice of a removal is only ever a row of this device's own: it is made here, and none that is received is stored (02 §4). It isn't opened for this.
+  if (row.kind === KIND_REMOVAL_NOTICE) {
+    const event = snapshot ? trustStored(parseWire(row.wire)) : null;
+    return event && event.id === row.id && event.pubkey === row.author && wireJson(event) === row.wire && noticeShape(event) ? { kind: 'notice' } : { kind: 'blocked', reason: 'invalid-source' };
+  }
   if (row.kind !== KIND_FACT) return { kind: 'blocked', reason: row.kind === 1059 ? 'unknown-wrap-provenance' : 'not-publishable' };
-  if (!snapshot?.ledger.facts.has(row.id) || snapshot.model.status.get(row.id)?.kind !== 'accepted') return { kind: 'blocked', reason: 'not-ledger-accepted' };
-  const folded = snapshot.model.acceptedFactIds.has(row.id);
+  const status = snapshot?.model.status.get(row.id), done = carriedOut.has(row.id) && status?.kind === 'refused' && status.reason === 'purge-nothing-purgeable';
+  if (!snapshot?.ledger.facts.has(row.id) || status?.kind !== 'accepted' && !done) return { kind: 'blocked', reason: 'not-ledger-accepted' };
+  const folded = done || snapshot.model.acceptedFactIds.has(row.id);
   if (!folded && !pendingFactAuthority(snapshot, row.id)) return { kind: 'blocked', reason: 'not-item-authorized' };
   try {
     const event = trustStored(parseWire(row.wire));
@@ -309,6 +327,30 @@ export function eventProof(row: EventRow | undefined, snapshot: Snapshot | null,
     if (!event || !tags || event.id !== row.id || event.kind !== row.kind || event.pubkey !== row.author || tags.tierId !== row.v || tags.counter !== row.c || wireJson(event) !== row.wire) return { kind: 'blocked', reason: 'invalid-source' };
     return { kind: 'fact', proof: folded ? 'folded' : 'valid-pending' };
   } catch { return { kind: 'blocked', reason: 'invalid-source' }; }
+}
+
+/**
+ * What has to leave before each of these purges (spec 05 §5), by the purge's id: the private changes in which its device kept the words of a share that the purge ends (05 §7, core/model/kept.ts). Told from the
+ * facts held, not from the save, so it stands after a restart, in a queue made anew, and for a later purge that names the same share: a change of the same item by the same device, whose mark names what a purge
+ * of that device's names, with a private `create` between the two, as a take-back writes them. Not one that the purge names itself, nor an ordinary one: that was written on a private `create`.
+ */
+export function keptBefore(snapshot: Snapshot, purges: readonly LedgerFact[]): Map<string, LedgerFact[]> {
+  interface Item { purges: LedgerFact[]; named: Set<string>; kept: LedgerFact[]; creates: number[] }
+  const items = new Map<string, Item>(), key = (f: LedgerFact, item: unknown): string => `${f.vaultOwner}|${f.author}|${String(item)}`;
+  const idsOf = (f: LedgerFact): unknown[] => { const ids = f.content.set?.ids; return Array.isArray(ids) ? ids : []; };
+  for (const p of purges) { const k = key(p, p.content.set?.item), has = items.get(k); if (has) has.purges.push(p); else items.set(k, { purges: [p], named: new Set(), kept: [], creates: [] }); }
+  if (items.size === 0) return new Map();
+  for (const f of snapshot.ledger.facts.values()) {
+    if (f.content.type === 'purge') { const named = items.get(key(f, f.content.set?.item))?.named; if (named) for (const id of idsOf(f)) named.add(String(id)); continue; }
+    if (f.tierName !== 'private') continue;
+    const item = items.get(key(f, f.content.item)); if (!item) continue;
+    if (f.content.op === 'create') item.creates.push(f.counter);
+    else { const on = markOf(f); if (on !== null && snapshot.ledger.facts.get(on)?.tierName !== 'private') item.kept.push(f); }
+  }
+  return new Map([...items.values()].flatMap((item) => item.purges.map((p) => {
+    const ids = new Set(idsOf(p));
+    return [p.id, item.kept.filter((f) => item.named.has(markOf(f)!) && !ids.has(f.id) && item.creates.some((c) => f.counter < c && c < p.counter))] as const;
+  })));
 }
 
 /** The vault roots a fact names as current (spec 04 §6): a `vault.config`'s roots marked `current: true`, or an accepted record version's `root_fp`s. */
@@ -371,14 +413,18 @@ export function createSessionOutbox(deps: SessionOutboxDeps): SessionOutbox {
     endpointBusy: endpoint => [...tokens.values()].some(value => value.candidate.key.type === 'event' && value.candidate.endpoint === endpoint),
     queueBase: rowBase,
     readQueue: recordCapabilitiesQueue,
-    due(row, evidence, check) {
+    due(row, evidence, check, again) {
       const configuration = sessionOutboxConfiguration(deps.snapshot(), deps); check();
-      // spec 05 §1: a relay a storage change left is a target only for that change's record version, which the proof itself checks (`transitionTargets`).
+      // spec 05 §1: a relay a storage change left is a target only for that change's record version and those before it, which the proof itself checks (`recordTransitionTargets`).
       const target = configuration.relays.find(target => target.id === evidence.endpoint) ?? previousRelay(configuration, evidence.endpoint);
       if (!target || configuration.revision !== evidence.configurationRevision) return 'invalid-configuration';
       const receipt = receiptFor(row.relays, target), now = deps.nowSec(); check();
       if (!Number.isFinite(now)) return 'invalid-clock';
-      if (receipt.state === 'ok') return 'already-accepted';
+      if (receipt.state === 'ok') {
+        // Repair (spec 05 §6) offers one kind of wrap again, a root lock to a guardian's identity; the proof has already refused one to a child's.
+        const lock = evidence.purpose === 're-root' && evidence.transportRole === 'identity' && deps.snapshot()?.ledger.record.guardians.some(guardian => guardian.pubkey === evidence.recipient);
+        check(); return again && lock ? null : 'already-accepted';
+      }
       return receipt.nextAt !== null && receipt.nextAt > now && receipt.nextAt <= now + 600 ? 'retry-not-due' : null;
     },
     async complete(evidence, base, outcome, scope, check) {
@@ -488,14 +534,27 @@ export function createSessionOutbox(deps: SessionOutboxDeps): SessionOutbox {
     for (const id of [...wrapNames.keys()]) if (!queued.has(id)) wrapNames.delete(id);
   }
 
+  /** spec 05 §5: a purge waits until what its take-back kept has reached quorum, as an event waits for its photo. What was kept and can't be sent any more, of a deleted item say, holds nothing up. */
+  function holdPurges(planRows: PlanRow[], snapshot: Snapshot | null, configuration: OutboxConfiguration, proofs: ReadonlyMap<string, SourceEligibility>): void {
+    if (!snapshot || configuration.mode !== 2 || configuration.relays.length === 0) return;
+    const relays = configuration.relays.map((target) => target.id), taken = (row: OutboxRow | undefined): boolean => outboxQuorum(row?.relays ?? {}, relays).sent;
+    const purges = planRows.flatMap((value) => {
+      const fact = value.source.kind === 'fact' && value.row.type === 'event' ? snapshot.ledger.facts.get(value.row.ref) : undefined; return fact?.content.type === 'purge' && !taken(value.row) ? [{ value, fact }] : [];
+    });
+    if (purges.length === 0) return;
+    const queued = new Map(planRows.map((value) => [value.row.id, value.row])), kept = keptBefore(snapshot, purges.map((p) => p.fact));
+    const waits = (fact: LedgerFact): boolean => proofs.get(fact.id)?.kind === 'fact' && !taken(queued.get(outboxKeyOf({ type: 'event', ref: fact.id })));
+    for (const { value, fact } of purges) if (kept.get(fact.id)?.some(waits)) value.source = { kind: 'blocked', reason: 'awaiting-kept-words' };
+  }
+
   /**
    * spec 05 §1: the record version that changed `storage` is also published to the relays it left, as its `family` fact and its envelopes (a record wrap this device
-   * staged names the record it carries). Marks those rows with the previous relays; the receipts already held for them are read like any other.
+   * staged names the record it carries); an envelope of a version before that one goes there too. Marks those rows with the previous relays; the receipts already held for them are read like any other.
    */
   async function addTransitionTargets(planRows: PlanRow[], snapshot: Snapshot | null, configuration: OutboxConfiguration, events: ReadonlyMap<string, EventRow>,
     read: <T>(start: () => Promise<T>) => Promise<T>): Promise<void> {
     if (!snapshot || !configuration.transitions?.length) return;
-    const recordOf = new Map<string, string>();
+    const recordOf = new Map<string, string>(), copies = new Set<string>();
     for (const planned of planRows) {
       if (planned.row.type !== 'event') continue;
       const fact = snapshot.ledger.facts.get(planned.row.ref);
@@ -509,11 +568,11 @@ export function createSessionOutbox(deps: SessionOutboxDeps): SessionOutbox {
       const wraps = planRows.filter((value) => value.row.type === 'event' && events.get(value.row.ref)?.kind === 1059).map((value) => value.row.ref);
       const unknown = wraps.filter((id) => !wrapNames.has(id));
       if (unknown.length) for (const [id, named] of await wrapRootNames(context.device, unknown, meta)) wrapNames.set(id, named);
-      for (const id of wraps) { const named = wrapNames.get(id); if ((named?.kind === 'record' || named?.kind === 'record-history')) recordOf.set(id, named.recordId); }
+      for (const id of wraps) { const named = wrapNames.get(id); if ((named?.kind === 'record' || named?.kind === 'record-history')) recordOf.set(id, named.recordId); if (named?.kind === 'record') copies.add(id); }
     }
     for (const planned of planRows) {
       const record = recordOf.get(planned.row.ref);
-      const extra = record === undefined ? [] : transitionTargets(configuration, record);
+      const extra = record === undefined ? [] : copies.has(planned.row.ref) ? recordTransitionTargets(configuration, snapshot.records, record) : transitionTargets(configuration, record);
       if (!extra.length) continue;
       for (const target of extra) planned.row.relays[target.id] = receiptFor(planned.row.relays, target);
       planned.extra = extra;
@@ -534,10 +593,12 @@ export function createSessionOutbox(deps: SessionOutboxDeps): SessionOutbox {
     const eventBarred = new Set(barriers.filter((value) => value.type === 'event').map((value) => value.id));
     const blobBarred = new Set(barriers.filter((value) => value.type === 'blob').map((value) => value.id));
     const events = new Map(all.events.map((row) => [row.id, row]));
+    const queuedEvents = new Set(all.outbox.flatMap((row) => row.type === 'event' ? [row.ref] : []));
+    const carriedOut = new Set(barriers.flatMap((value) => value.type === 'event' && value.cause && queuedEvents.has(value.cause) ? [value.cause] : []));
     const proofs = new Map<string, SourceEligibility>();
     const references = new Map<string, LedgerFact[]>();
     for (const row of all.events) {
-      const proof = eventProof(row, snapshot, eventBarred);
+      const proof = eventProof(row, snapshot, eventBarred, carriedOut);
       proofs.set(row.id, proof);
       if (proof.kind !== 'fact') continue;
       const fact = snapshot!.ledger.facts.get(row.id)!;
@@ -567,11 +628,11 @@ export function createSessionOutbox(deps: SessionOutboxDeps): SessionOutbox {
       if (configuration.invalid.some((value) => value.role === 'media')) return { kind: 'blocked', reason: 'invalid-configuration' };
       const local = held.has(hash), meta = metadata.get(hash);
       if (local && !meta) return { kind: 'blocked', reason: 'missing-blob-metadata' };
-      if (configuration.mode === 2 && snapshot!.ledger.record.storage.mode === 2 && snapshot!.ledger.record.storage.media.length === 0) return local
-        ? { kind: 'device-only', reason: 'no-media-servers', localBytes: true } : { kind: 'blocked', reason: 'missing-bytes' };
+      // spec 05 §5: with nowhere to upload it there is nothing to wait for, also where the photo is only on another device of the family.
+      if (configuration.mode === 2 && snapshot!.ledger.record.storage.mode === 2 && snapshot!.ledger.record.storage.media.length === 0) return { kind: 'device-only', reason: 'no-media-servers', localBytes: local };
       let policy: ReturnType<OutboxMediaPolicy['decide']> = 'unknown';
       try { policy = deps.mediaPolicy?.decide({ hash, record: snapshot!.ledger.record, references: refs }) ?? 'unknown'; } catch { return { kind: 'blocked', reason: 'media-policy-error' }; }
-      if (policy === 'child-media-declined') return local ? { kind: 'device-only', reason: 'child-media-declined', localBytes: true } : { kind: 'blocked', reason: 'missing-bytes' };
+      if (policy === 'child-media-declined') return { kind: 'device-only', reason: 'child-media-declined', localBytes: local };
       if (policy !== 'upload') return { kind: 'blocked', reason: 'consent-unknown' };
       const accepted = configuration.media.filter((target) => [...new Set([target.id, ...target.aliases])].some((alias) => meta?.servers[alias] === 'ok')
         || receiptFor(blobQueues.get(hash)?.relays ?? {}, target).state === 'ok').map((target) => target.id);
@@ -596,16 +657,18 @@ export function createSessionOutbox(deps: SessionOutboxDeps): SessionOutbox {
       if (row.type === 'event') {
         const wire = events.get(row.ref)?.wire;
         let bytes: number | null = null;
-        tooLarge = configuration.relays.filter((target) => {
-          if (wire === undefined || sizes[target.id]?.refusedAt === undefined) return false;
+        // The relays a storage change left (§1) are sent some rows too, and refuse for size like any other.
+        tooLarge = sizeRelays(configuration).filter((id) => {
+          if (wire === undefined || sizes[id]?.refusedAt === undefined) return false;
           bytes ??= utf8Length(wire);
-          return tooLargeFor(sizes[target.id], bytes, nowSec);
-        }).map((target) => target.id);
+          return tooLargeFor(sizes[id], bytes, nowSec);
+        });
       }
       return { row, source, dependencies, ...(row.type === 'blob' ? { media: media(row.ref) } : {}), ...(tooLarge.length ? { tooLarge } : {}) };
     });
     await addTransitionTargets(planRows, snapshot, configuration, events, read);
     await holdRootNamingFacts(planRows, snapshot, configuration, events, read);
+    holdPurges(planRows, snapshot, configuration, proofs);
     const revision = digest(JSON.stringify([configuration.revision, wrapReleases, planRows.map((value) => [value.row, value.source, [...value.dependencies], value.media, value.extra?.map((target) => target.id) ?? null, value.tooLarge ?? null])]));
     return { public: { revision, configuration, rows: planRows }, rows, events, metadata, references, sizes, sizesStale };
   }
@@ -625,9 +688,9 @@ export function createSessionOutbox(deps: SessionOutboxDeps): SessionOutbox {
       ?? (row.type === 'event' ? plan.extra?.find((value) => value.id === candidate.endpoint) ?? (repair ? previousRelay(config, candidate.endpoint) : null) : null);
     if (!target) return 'unconfigured-endpoint';
     if (plan.tooLarge?.includes(target.id)) return 'too-large';
-    if (plan.source.kind !== 'fact') return plan.source.kind === 'blocked' ? plan.source.reason : 'not-publishable';
+    if (plan.source.kind !== 'fact' && plan.source.kind !== 'notice') return plan.source.kind === 'blocked' ? plan.source.reason : 'not-publishable';
     if (row.type === 'blob') {
-      if (plan.media?.kind !== 'uploadable') return plan.media?.kind === 'blocked' ? plan.media.reason : 'device-only-media';
+      if (plan.media?.kind !== 'uploadable') return plan.media?.kind === 'blocked' ? plan.media.reason : plan.media && !plan.media.localBytes ? 'missing-bytes' : 'device-only-media';
       if (!plan.media.localBytes) return 'missing-bytes';
     } else for (const availability of plan.dependencies.values()) {
       if (availability.kind === 'device-only') continue;
@@ -918,6 +981,18 @@ export function createSessionOutbox(deps: SessionOutboxDeps): SessionOutbox {
     beginEpochPublication: (token, relay) => recordCapabilities.begin(token, relay, 'owner-family-epochs'),
     releaseEpochPublication: recordCapabilities.release,
     prepareRerootPublication: options => recordCapabilities.prepare(options, 're-root'),
+    prepareRootLockRepair: options => recordCapabilities.prepare(options, 're-root', true),
+    async identityRootLocks() {
+      const context = deps.recordPublication;
+      if (!live() || !context) return [];
+      const loaded = await load(), snapshot = deps.snapshot();
+      if (!live() || !snapshot) return [];
+      const ids = [...loaded.rows.values()].filter((row) => row.type === 'event' && loaded.events.get(row.ref)?.kind === 1059).map((row) => row.ref);
+      const unknown = ids.filter((id) => !wrapNames.has(id));
+      if (unknown.length) for (const [id, named] of await wrapRootNames(context.device, unknown, (name) => deps.store.meta(name))) wrapNames.set(id, named);
+      const guardians = new Set(snapshot.ledger.record.guardians.map((guardian) => guardian.pubkey));
+      return ids.filter((id) => { const named = wrapNames.get(id); return named?.kind === 'identity-lock' && guardians.has(named.recipient); });
+    },
     beginRerootPublication: (token, relay) => recordCapabilities.begin(token, relay, 're-root'),
     releaseRerootPublication: recordCapabilities.release,
     prepareHelloPublication: options => recordCapabilities.prepare(options, 'devices-hello'),
@@ -930,6 +1005,18 @@ export function createSessionOutbox(deps: SessionOutboxDeps): SessionOutbox {
       generation: () => generation, configuration: () => sessionOutboxConfiguration(deps.snapshot(), deps) }),
     prepareFactRepair: input => prepareRepair(input, false),
     prepareMediaRepair: input => prepareRepair(input, true),
+    offerNoticesAgain: (endpoint, held) => deps.locked(async () => {
+      if (!deps.open() || !deps.writable()) return 0;
+      const loaded = await load(), target = loaded.public.configuration.relays.find((relay) => relay.id === endpoint), put: OutboxRow[] = [];
+      if (!target || !deps.open()) return 0;
+      for (const row of loaded.rows.values()) {
+        if (row.type !== 'event' || held.has(row.ref) || loaded.events.get(row.ref)?.kind !== KIND_REMOVAL_NOTICE || receiptFor(row.relays, target).state !== 'ok') continue;
+        const next = cloneRow(row); for (const key of [target.id, ...target.aliases]) delete next.relays[key];
+        put.push(next);
+      }
+      if (put.length > 0) { await deps.store.commit({ outbox: { put } }); emit(); }
+      return put.length;
+    }),
     notifyLocalCommit: emit,
     rerootMarkerWritten() { markerGeneration++; for (const [name, wraps] of [...rerootMarkers]) if (wraps === null) rerootMarkers.delete(name); },
     authenticateBlobUpload: (token, signal) => authenticateBlobUpload(token, signal),
@@ -980,8 +1067,9 @@ export function createSessionOutbox(deps: SessionOutboxDeps): SessionOutbox {
           const now = deps.nowSec();
           if (!Number.isFinite(now)) throw new Error('invalid history queue clock');
           for (const row of all.events) {
-            if (eventProof(row, snapshot, eventBarred).kind !== 'fact') continue;
-            const needs = [...new Set(mediaRefs(snapshot.ledger.facts.get(row.id)!.content))].sort();
+            const proof = eventProof(row, snapshot, eventBarred).kind;
+            if (proof === 'blocked') continue;
+            const needs = proof === 'notice' ? [] : [...new Set(mediaRefs(snapshot.ledger.facts.get(row.id)!.content))].sort();
             for (const hash of needs) referenced.add(hash);
             const id = outboxKeyOf({ type: 'event', ref: row.id });
             if (!existing.has(id)) candidates.push({ id, type: 'event', ref: row.id, relays: {}, createdAt: now, ...(needs.length ? { needs } : {}) });
@@ -1089,7 +1177,8 @@ export function createSessionOutbox(deps: SessionOutboxDeps): SessionOutbox {
           const next = cloneRow(row);
           next.relays[target.id] = reduceEndpoint(receiptFor(row.relays, target), { kind: 'result', outcome: judged, nowSec: now });
           if (mark !== undefined && judged.kind !== 'unavailable') next.relays[target.id] = { ...next.relays[target.id]!, note: mark };
-          if (judged.kind === 'unavailable') return { kind: 'ignored' };
+          // Nor is an upload slot that was busy an answer: no server was asked, so there is nothing to back off from.
+          if (judged.kind === 'unavailable' || judged.kind === 'error' && judged.code === 'upload-slot-busy') return { kind: 'ignored' };
           if (row.type === 'blob' && outcome.kind === 'accepted') {
             const blob = await deps.store.blob(row.ref);
             if (!live() || state.generation !== generation || state.endpointGeneration !== endpointGeneration(target.id) || state.configuration !== sessionOutboxConfiguration(deps.snapshot(), deps).revision) return { kind: 'ignored' };
@@ -1108,7 +1197,7 @@ export function createSessionOutbox(deps: SessionOutboxDeps): SessionOutbox {
         if (!Number.isSafeInteger(input.generation) || input.generation <= foreground) return;
         foreground = input.generation;
         port.invalidate();
-      } else {
+      } else if (input.kind === 'connected') {
         if (connections.get(input.endpoint) === input.connectionId) return;
         connections.set(input.endpoint, input.connectionId);
         endpoint = input.endpoint;
@@ -1146,7 +1235,9 @@ export function createSessionOutbox(deps: SessionOutboxDeps): SessionOutbox {
             if (wrap && current.attempts === 0) continue;
             // spec 05 §5: a row whose last attempt there ended in a close mark keeps its backoff: resending it at once would close the fresh socket again.
             // So does an event whose last attempt there timed out on a socket dropped as dead: a fresh socket does not hurry it (the foreground still does).
-            const kept = suspectFor(row.relays, target) || endpoint !== null && row.type === 'event' && silentFor(row.relays, target);
+            // Neither Sync now nor a fresh socket (the live subscription's, or one Sync now opened) overrules a relay that asked for the wait.
+            const kept = suspectFor(row.relays, target) || endpoint !== null && row.type === 'event' && silentFor(row.relays, target)
+              || input.kind !== 'foreground' && current.state === 'refused' && current.note?.startsWith('rate-limited:') === true;
             if (current.state !== 'ok' && !kept) next.relays[target.id] = reduceEndpoint(current, { kind: 'reset', nowSec: deps.nowSec() });
           }
           if (JSON.stringify(next) !== JSON.stringify(row)) puts.push(next);

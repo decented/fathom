@@ -91,14 +91,19 @@ for (const actor of ['sender', 'recipient'] as const) test(`current accepted ${a
   expect(await selected.outbox.inspectRecordPublication(selected.options)).toEqual({ kind: 'refused', reason: actor === 'sender' ? 'sender-not-bound' : 'recipient-not-ready' });
 });
 
-test('accepted ancestor record envelopes remain outside current-head-only scope', async () => {
-  const h = await fixture(), selected = await selection(h, 'guardian-identity');
+test('an envelope of an accepted older version is proved under the newest record only, and no more once its recipient has gone', async () => {
+  const h = await fixture(), selected = await selection(h, 'device', h.s.fx.devices.dadPhone.pubkey);
   const next = h.s.fx.signAs('mum', { kind: 4464, created_at: 1800000000, tags: [], content: JSON.stringify({ ...JSON.parse(h.s.fx.recordEvent.content), version: 3 }) });
   await h.core.setFamily({ anchor: h.s.fx.people.mum.pubkey, familyId: h.s.fx.familyId, records: [...h.s.fx.recordEvents, next] });
   expect(h.core.snapshot()!.ledger.record.eventId).toBe(next.id);
   expect(await selected.outbox.inspectRecordPublication(selected.options)).toEqual({ kind: 'refused', reason: 'stale-record' });
-  // An older record version's envelope is never publishable again: superseded, so the publish lane retires its queue row (M4 task 5).
-  expect(await selected.outbox.inspectRecordPublication({ ...selected.options, expectedRecord: next.id })).toEqual({ kind: 'refused', reason: 'superseded' });
+  // Whoever is owed the newest version takes it in only after this one (05 §5, record-versions.ts).
+  expect(await selected.outbox.inspectRecordPublication({ ...selected.options, expectedRecord: next.id })).toMatchObject({ kind: 'current-record-evidence', recordId: next.id, wrapId: selected.row.id, transportRole: 'device' });
+  const body = JSON.parse(next.content) as { devices: Record<string, string[]> }, { [h.s.fx.people.dad.pubkey]: _gone, ...devices } = body.devices;
+  const without = h.s.fx.signAs('mum', { kind: 4464, created_at: 1800000000, tags: [], content: JSON.stringify({ ...body, version: 4, devices }) });
+  await h.core.setFamily({ anchor: h.s.fx.people.mum.pubkey, familyId: h.s.fx.familyId, records: [...h.s.fx.recordEvents, next, without] });
+  expect(h.core.snapshot()!.ledger.record.eventId).toBe(without.id);
+  expect(await selected.outbox.inspectRecordPublication({ ...selected.options, expectedRecord: without.id })).toEqual({ kind: 'refused', reason: 'superseded' });
 });
 
 for (const addition of [{ role: 'identity' }, { purpose: 'family-record' }, { endpoint: 'wss://foreign.invalid' }]) test(`caller cannot select authority with ${JSON.stringify(addition)}`, async () => {

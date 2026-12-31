@@ -3,7 +3,7 @@ import type { UnfinishedSetup } from '../../app/first-run';
 import type { SessionState } from '../../app/runtime';
 import type { Waiting } from '../../app/scheduler';
 import { t } from '../t';
-import { guardTarget, setupRoute, stepHref } from './steps';
+import { guardTarget, nameChosen, setupRoute, stepHref } from './steps';
 import { workView } from './work-view';
 
 const unfinished = (next: UnfinishedSetup['next']): UnfinishedSetup => ({ profileId: 'p', name: 'Alex', colour: 'blue', state: null, next });
@@ -21,6 +21,14 @@ describe('stepHref and guardTarget (a reload lands on the saved step)', () => {
     expect(stepHref('setup')).toBe('/setup/style');
     expect(stepHref('restore')).toBe('/setup/restore');
     expect(stepHref('corrupt')).toBe('/');
+  });
+
+  it('a join has no name to show until the invitation, which carries it, is found', () => {
+    expect(nameChosen('joinFinding')).toBe(false);
+    // The found record's own name for the person is saved with this state (guardian-join.ts).
+    expect(nameChosen('joinFound')).toBe(true);
+    expect(nameChosen('signedIn')).toBe(false);
+    expect(nameChosen('styled')).toBe(true);
   });
 
   it('routes are told apart, with or without a trailing slash', () => {

@@ -1,4 +1,4 @@
-import type { DeviceBinding } from '../bindings/bindings';
+import type { KeptRemoval } from '../bindings/kept-removals';
 import { HEX32 } from '../bytes';
 import { verifySignedEvent, type VerifiedEvent } from '../events/event';
 import type { KeyLookup, OpenResult } from '../events/seal';
@@ -16,6 +16,11 @@ export class EpochTrialHold extends Error {
   constructor(readonly reason: 'missing-proof' | 'missing-record') { super(reason); }
 }
 
+/** The trial reads another `vault.config` than the one it ran with. `configs` is what it folded: nothing accepted, only what another round of the trial may run with (04 §5). */
+export class EpochConfigurationHold extends EpochTrialHold {
+  constructor(readonly configs: ReadonlyMap<string, unknown>) { super('missing-proof'); }
+}
+
 /** Negative record knowledge only. It does not accept an extension or preserve any root proof.
  * A restricted bootstrap owner may retain these immutable signed candidates, verify its exact
  * basis, resolve the complete pool and restart every root/config trial under its actual writer. */
@@ -28,12 +33,7 @@ export class EpochRecordKnowledgeHold extends EpochTrialHold {
   }
 }
 
-export const liveEpochBinding = (ledger: Ledger, device: string, person: string): DeviceBinding | null => {
-  const binding = ledger.devices.get(device);
-  return binding && binding.person === person && binding.cut === null && binding.cuts.length === 0
-    && !ledger.conflicts.has(device) && ledger.identityCuts(device, person).length === 0
-    && ledger.status.get(binding.bindingFactId)?.kind === 'accepted' && ledger.facts.has(binding.bindingFactId) ? binding : null;
-};
+export { liveEpochBinding } from '../bindings/live-binding';
 
 /** Signed record knowledge cannot be silently ignored or adopted through candidate-key proof.
  * `listedSigners`: an embedded record counts only when a guardian the accepted record lists signed it. Anyone who once held a family key, a removed or stolen device among them, can
@@ -102,6 +102,10 @@ export interface EpochTrialInput {
   scope: OpeningScope;
   /** See `checkEpochRecordKnowledge`. */
   listedSigners?: boolean;
+  /** Judged with the removals that its own facts carry, and with none that is known here in another way (02 §3). */
+  carriedOnly?: boolean;
+  /** Told of every identity removal the trial's ledger was judged with, those the tried keys opened among them. */
+  removals?(found: readonly KeptRemoval[]): void;
 }
 
 /** Canonical private trial ledger, including all barrier/predecessor/record negative knowledge.
@@ -113,15 +117,18 @@ export function buildEpochTrialLedger(args: EpochTrialInput): { ledger: Ledger; 
   const events = args.events.filter(event => !barred.has(event.id));
   const erased = (ledger: Ledger): ErasedFact[] => args.barriers.flatMap(row => row.type === 'event' && row.author !== null && row.c !== null && row.l != null && row.cause != null && ledger.status.get(row.cause)?.kind === 'accepted'
     ? [{ id: row.id, author: row.author, c: row.c, l: row.l }] : []);
+  const known = args.carriedOnly === true ? { removals: [] } : { removals: snapshot.ledger.removals, ...(snapshot.ledger.heldBack ? { heldBack: snapshot.ledger.heldBack } : {}) };
   let predecessors = erased(snapshot.ledger);
-  let ledger = buildLedger({ events, keyFor, tierIndex: args.tierIndex, records: snapshot.records, erased: predecessors }, { verifyCache: caches.verify, openCache: caches.open });
+  let ledger = buildLedger({ events, keyFor, tierIndex: args.tierIndex, records: snapshot.records, ...known, erased: predecessors }, { verifyCache: caches.verify, openCache: caches.open });
   // Match ordinary rebuild's accepted-cause predecessor correction, without inventing erased positive evidence.
   const next = erased(ledger), key = (rows: readonly ErasedFact[]) => rows.map(row => row.id).sort().join(',');
   if (key(next) !== key(predecessors)) {
     predecessors = next;
-    ledger = buildLedger({ events, keyFor, tierIndex: args.tierIndex, records: snapshot.records, erased: predecessors }, { verifyCache: caches.verify, openCache: caches.open });
+    ledger = buildLedger({ events, keyFor, tierIndex: args.tierIndex, records: snapshot.records, ...known, erased: predecessors }, { verifyCache: caches.verify, openCache: caches.open });
     if (key(erased(ledger)) !== key(predecessors)) throw new EpochTrialHold('missing-proof');
   }
+  // Said before anything can stop the trial: a removal a delivery shows is kept, whatever becomes of the delivery (02 §4).
+  args.removals?.(ledger.removals);
   const carriers = events.map(event => event.id);
   scope.check(); checkEpochRecordKnowledge(snapshot, args.listedSigners === true ? carriersWithinCuts(ledger, carriers, caches.open) : carriers, barred, caches.open, caches.verify, args.listedSigners === true); scope.check();
   scope.check();
@@ -131,6 +138,7 @@ export function buildEpochTrialLedger(args: EpochTrialInput): { ledger: Ledger; 
 /** Shared private accepted-chain trial; never adopts a ring, model or family authority. */
 export function buildEpochTrial(args: EpochTrialInput & { vaultConfigs: ReadonlyMap<string, unknown> }): { ledger: Ledger; events: readonly VerifiedEvent[] } {
   const result = buildEpochTrialLedger(args);
-  if (configsKey(foldedConfigs({ records: args.snapshot.records, model: buildModel(result.ledger) })) !== configsKey(args.vaultConfigs)) throw new EpochTrialHold('missing-proof');
+  const folded = foldedConfigs({ records: args.snapshot.records, model: buildModel(result.ledger), ledger: result.ledger });
+  if (configsKey(folded) !== configsKey(args.vaultConfigs)) throw new EpochConfigurationHold(folded);
   args.scope.check(); return result;
 }

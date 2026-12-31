@@ -164,7 +164,7 @@ async function installOwned(ports: DeviceSetupTargetInstallPorts | DeviceSetupTa
             const candidates = new Map<string, DeviceSetupTargetRoot>(), openedResources = new OpeningScope();
             try {
               for (const row of [...rows.events, ...rows.parked]) {
-                current(); const event = verifySignedEvent(parseWire(row.wire)); if (!event) invalid();
+                current(); const event = verifySignedEvent(parseWire(row.wire), reads.verified); if (!event) invalid();
                 if (event.kind !== 1059 || event.tags.length !== 1 || event.tags[0]!.length !== 2 || event.tags[0]![0] !== 'p' || event.tags[0]![1] !== device.pubkey) continue;
                 try { openDeviceRecordEnvelope(row.wire, device, openedResources); current(); continue; }
                 catch (error) { current(); if (!(error instanceof DeviceRecordEnvelopeError) || error.reason !== 'unsupported-inner') throw error; }

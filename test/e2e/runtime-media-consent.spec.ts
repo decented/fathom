@@ -42,8 +42,8 @@ async function localFixture() {
   const sockets = new WebSocketServer({ server, path: '/relay' });
   sockets.on('connection', socket => { socket.on('message', data => {
     const wire = data.toString();
-    // The publish lane also sends the family record's staged gift wraps (M4 task 5): accept them apart; `frames` and the strict check are about the fact.
-    try { const [type, event] = JSON.parse(wire) as [string, Parameters<typeof verifyEvent>[0]]; if (type === 'EVENT' && event.kind === 1059 && verifyEvent({ ...event })) { socket.send(JSON.stringify(['OK', event.id, true, ''])); return; } } catch { /* checked below */ }
+    // The publish lane also sends the family record's staged gift wraps (M4 task 5), and a guardian's notice of the removal the family holds (02 §4): accept them apart; `frames` and the strict check are about the fact.
+    try { const [type, event] = JSON.parse(wire) as [string, Parameters<typeof verifyEvent>[0]]; if (type === 'EVENT' && (event.kind === 1059 || event.kind === 4470) && verifyEvent({ ...event })) { socket.send(JSON.stringify(['OK', event.id, true, ''])); return; } } catch { /* checked below */ }
     frames.push(wire);
     try {
       const [type, event] = JSON.parse(wire) as [string, Parameters<typeof verifyEvent>[0]];

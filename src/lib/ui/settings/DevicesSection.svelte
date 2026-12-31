@@ -1,8 +1,10 @@
 <script lang="ts">
   import PersonCounter from '../PersonCounter.svelte';
-  import { cutAway } from '../../app/child-devices';
+  import { cutAway, unbatchedCount, unsignedChildRemovals } from '../../app/child-devices';
   import { chosenChildDevice } from '../../app/tier-rotation';
-  import { DEVICE_REMOVAL_FLOW, removableDevices } from '../../app/device-removal';
+  import { LIST_DEVICE_FLOW, waitsForListing } from '../../app/list-device';
+  import { DEVICE_REMOVAL_FLOW, removableDevices, unsignedForGood } from '../../app/device-removal';
+  import { rootsOwed } from '../../app/roots-after-restore';
   import { getLocale } from '../../paraglide/runtime.js';
   import { devices, members, signetName } from '../../views';
   import type { MessageId } from '../t';
@@ -15,7 +17,16 @@
   import { cutId, familyHost } from './family-host.svelte';
   import { flowView } from './flow-errors';
   import FlowStatus from './FlowStatus.svelte';
+  import RemovalSigner from './RemovalSigner.svelte';
+  import RemovalWaits from './RemovalWaits.svelte';
+  import ChildWritingRefused from './ChildWritingRefused.svelte';
   import RemoveChildProfile from './RemoveChildProfile.svelte';
+  import AfterRemoval from './AfterRemoval.svelte';
+  import StayUnconfirmed from './StayUnconfirmed.svelte';
+  import { countsAgain } from '../../app/removal-signature';
+  import DevicesStatus from './DevicesStatus.svelte';
+  import StillReads from './StillReads.svelte';
+  import { localSettingsState } from './local-state.svelte';
   import RemovedDeviceStatus from './RemovedDeviceStatus.svelte';
 
   // Devices (spec 15 §5, 02 §4): every device of this person and, for a guardian, of each child, with its label and platform. An adult's row names its connection in My Signet: the short npub of its signing session key, as
@@ -23,13 +34,19 @@
   // removal confirm: a child has no connection to name. A child's profile on this device can be removed here, and so can another of this person's own devices (02 §4 device removal, 04 §6 re-rooting; device-removal.ts):
   // confirmed first, then the removal ends with the reminder to disconnect it in My Signet too (02 §4 "End the signer connection too"). "Last seen" arrives with sync (M4).
   const live = liveSnapshot();
+  const sync = localSettingsState(true);
+  const messages = $derived(sync.status.kind === 'ready' && (sync.status.transport.messagesWaiting ?? 0) > 0);
   const profile = $derived(shell.snap.profile);
   const people = $derived(live.value ? members(live.value) : []);
   const shown = $derived(profile ? people.filter((m) => m.pubkey === profile.person || (profile.role === 'guardian' && m.role === 'child')) : []);
+  // A device of this person that the family record doesn't list yet waits for the managing guardian's yes (02 §2, 04 §5): whose, or null when it is listed.
+  const waitsFor = $derived(live.value && profile ? waitsForListing(live.value, profile.person, profile.device) : null);
   const byDevice = $derived(new Map(shell.snap.profiles.map((p) => [p.device, p])));
   // Old child devices a guardian's recovery left (spec 02 §2): shown with what removing them cuts; the removal is confirmed first and done by this device.
   const cutView = (device: string) => flowView(familyHost.waitingFor(cutId(device)));
   const cuts = $derived(familyHost.cuts);
+  /** What a child wrote on a device being removed couldn't be confirmed, so nothing is removed yet (02 §4). */
+  const writingLost = (device: string): boolean => /^child-writing-/.test(familyHost.waitingFor(cutId(device))?.detail ?? '');
   const done = $derived(familyHost.cutDone.map((c) => people.find((m) => m.pubkey === c)?.name ?? '').filter((n) => n !== ''));
   // Items a recovery cut from a retired device of this person (spec 15 §4): counted from the live snapshot, so the line follows a batch that arrives later. Done is kept on this device per
   // retired device and per count (holes.ts): it shows again only if that device's count grows. Nothing shows until what was dismissed has been read.
@@ -52,11 +69,28 @@
   const removing = $derived(familyHost.deviceRemoval?.device ?? null);
   // Which of this person's devices offer Remove: bound to them and not removed for good (a device that only removed itself is still offered, 02 §4).
   const removable = $derived(live.value && profile ? removableDevices(live.value, profile.person, profile.device) : []);
+  // Removed, but the identity's own removal isn't stored yet (02 §4): said on the row until it is.
+  const unfinished = $derived([...(removing === null ? [] : [removing]), ...(live.value && profile && profile.role !== 'child' ? unsignedChildRemovals(live.value, profile.device, profile.person) : [])]);
+  // Removed, and only the identity's own removal is missing: this person's own device, or a child's they are linked to, whichever device removed it. It is finished from the row (02 §4).
+  const finishable = (device: string): boolean => {
+    const bound = live.value?.ledger.devices.get(device);
+    if (!live.value || !profile || profile.role === 'child' || !bound || bound.cut === null || unfinished.includes(device)) return false;
+    return bound.person === profile.person ? unsignedForGood(live.value, profile.person, device)
+      : profile.role === 'guardian' && live.value.ledger.identityCuts(device, bound.person).length === 0 && live.value.ledger.record.children.some((c) => c.pubkey === bound.person && c.links.some((l) => l.guardian === profile.person));
+  };
   const removedHere = $derived(familyHost.devicesRemoved);
+  // Removed without new keys, as after a restore or a new sign-in (04 §6): this device makes them by itself. Until it has begun, the row says that the removed device can still read.
+  const stillReads = $derived(live.value && profile && profile.role !== 'child' ? rootsOwed(live.value, profile.person, profile.device)?.devices.map((d) => d.device) ?? [] : []);
+  // That removal is taken up without a press, so what the screen knows of it is read again when it shows.
+  const underWay = $derived(shell.snap.sessionState?.scheduler.waiting.some((w) => w.what === DEVICE_REMOVAL_FLOW) === true);
+  $effect(() => { if (underWay && removing === null) void familyHost.refresh(); });
   // A guardian removes a child's own device (mode 2, a link from the child; 02 §4, 04 §6, M4 task 10): confirmed first; the child's and this guardian's keys
   // then move on, delivered only to the devices still bound. A child's profile on this device is removed as a profile instead.
   const childRemovable = (device: string): boolean => live.value !== null && profile !== null && profile.role === 'guardian'
     && chosenChildDevice(live.value, profile.person, device, new Set(byDevice.keys())) !== null;
+  // The devices the removed one had brought in can be removed from its row too, in the way each is removed from its own.
+  const mayRemove = (device: string): boolean => removable.includes(device) || childRemovable(device);
+  const removeAny = (device: string): void => { if (removable.includes(device)) void remove(device); else void familyHost.removeOldDevice(device); };
   // This device's own session key, from its KeyStore; read again when the connection changes.
   let ownSession = $state<string | null>(null);
   const session = $derived(shell.snap.session);
@@ -109,6 +143,11 @@
 
 <h1 tabindex="-1" use:focusOnMount>{t('settings.devices')}</h1>
 <p class="lede">{t('devices.intro')}</p>
+{#if waitsFor !== null}<p role="status">{waitsFor.pubkey === profile?.person ? t('devices.waitsForYou') : t('devices.waitsForListing', { name: waitsFor.name })}</p>{/if}
+{#if familyHost.waitingFor(LIST_DEVICE_FLOW)?.detail === 'answer-not-saved'}<FlowStatus id={LIST_DEVICE_FLOW} />{/if}
+{#if familyHost.waitingFor(DEVICE_REMOVAL_FLOW)?.detail === 'removal-unread'}<FlowStatus id={DEVICE_REMOVAL_FLOW} />{/if}
+
+{#if live.value && sync.status.kind === 'ready'}<DevicesStatus snapshot={live.value} transport={sync.status.transport} />{/if}
 
 {#if cuts.length > 0 || done.length > 0}
   <section aria-labelledby="dev-cut-h">
@@ -161,13 +200,14 @@
         <ul class="plain rows">
           {#each rows as d (d.device)}
             {@const row = byDevice.get(d.device)}
+            {@const unconfirmed = d.isThis ? null : waitsForListing(live.value, person.pubkey, d.device)}
             <li>
               <span class="row-main">
                 <span class="row-name">{d.label ?? t('devices.unnamed')}</span>
                 {#if d.platform}<span class="row-meta">{d.platform === 'web' ? t('devices.platformWeb') : d.platform === 'android' ? t('devices.platformAndroid') : d.platform === 'desktop' ? t('devices.platformDesktop') : d.platform}</span>{/if}
               </span>
               <span class="row-meta">
-                {#if d.isThis}{t('devices.thisOne')}{:else if d.status === 'removed'}{t('devices.removed')}{/if}
+                {#if d.isThis}{t('devices.thisOne')}{:else if d.status === 'removed'}{t(unfinished.includes(d.device) ? 'devices.removedUnfinished' : 'devices.removed')}{/if}
               </span>
               {#if person.role === 'child'}
                 <span class="row-meta npub">{d.npub}</span>
@@ -179,16 +219,34 @@
                   <p class="help row-note">{npub !== null ? t('devices.signetName', { npub }) : d.isThis && shell.snap.sessionState?.signerCleared != null ? t('devices.signetNeedsConnecting') : t(signerWords('devices.signetUnknown', d.isThis && nip55))}</p>
                 {/if}
               {/if}
+              {#if d.status === 'removed'}
+                <AfterRemoval snapshot={live.value} device={d.device} me={profile.device} busy={removing !== null} signet={person.role !== 'child'} {mayRemove} remove={removeAny}
+                  unsigned={live.value.ledger.identityCuts(d.device, person.pubkey).length === 0} here={unfinished.includes(d.device)}
+                  finish={finishable(d.device) ? 'here' : person.pubkey === profile.person ? 'elsewhere' : null} />
+              {/if}
+              {#if stillReads.includes(d.device) && removing !== d.device}<StillReads snapshot={live.value} person={person.pubkey} me={profile.device} device={labelOf(d.device)} />{/if}
+              {#if !d.isThis && countsAgain(live.value, d.device) && !familyHost.deviceRemoval?.stay.some((one) => one.device === d.device)}<p class="problem row-note">{t('devices.countsAgain')}</p>{/if}
+              {#if unconfirmed !== null}<p class="help row-note">{unconfirmed.pubkey === profile.person ? t('devices.unconfirmedYou') : t('devices.unconfirmed', { name: unconfirmed.name })}</p>{/if}
+              {#if removing === d.device && familyHost.deviceRemoval}
+                {#if familyHost.removalWaits[d.device]}<RemovalWaits snapshot={live.value} device={d.device} {messages} />{:else if familyHost.waitingFor(DEVICE_REMOVAL_FLOW)?.detail !== 'stay-not-signed'}<div class="row-note"><FlowStatus id={DEVICE_REMOVAL_FLOW} /></div>{/if}
+                <StayUnconfirmed snapshot={live.value} removal={familyHost.deviceRemoval} me={profile.device} person={profile.person} />
+                <RemovalSigner snapshot={live.value} removal={familyHost.deviceRemoval} />
+              {/if}
               {#if person.pubkey === profile.person && profile.role !== 'child' && !d.isThis && removable.includes(d.device)}
-                {#if removing === d.device}<div class="row-note"><FlowStatus id={DEVICE_REMOVAL_FLOW} /></div>{/if}
                 {#if removeProblem?.device === d.device}<p class="problem row-note" role="alert">{removeProblem.text}</p>{/if}
                 <div class="row-actions">
                   <button type="button" class="danger" disabled={removing !== null} onclick={() => void remove(d.device)}>{t('devices.remove.action')}</button>
                 </div>
               {/if}
-              {#if person.role === 'child' && !row && (childRemovable(d.device) || familyHost.cutting.has(d.device))}
-                {#if familyHost.cutting.has(d.device) && cutView(d.device) !== null}<div class="row-note"><FlowStatus id={cutId(d.device)} /></div>{/if}
-                {#if childRemovable(d.device) && cutView(d.device)?.kind !== 'waiting'}
+              {#if finishable(d.device) && !(familyHost.cutting.has(d.device) && cutView(d.device)?.kind === 'waiting')}
+                {#if person.role !== 'child' && removeProblem?.device === d.device}<p class="problem row-note" role="alert">{removeProblem.text}</p>{/if}
+                <div class="row-actions"><button type="button" disabled={removing !== null} onclick={() => { if (person.role === 'child') void familyHost.removeOldDevice(d.device); else void remove(d.device); }}>{t('devices.remove.finish')}</button></div>
+              {/if}
+              {#if person.role === 'child' && !row && (childRemovable(d.device) || familyHost.cutting.has(d.device) || unfinished.includes(d.device))}
+                {#if familyHost.removalWaits[d.device]}<RemovalWaits snapshot={live.value} device={d.device} {messages} />{:else if writingLost(d.device)}<ChildWritingRefused device={d.device} name={person.name} count={unbatchedCount(live.value, d.device, person.pubkey)} stuck={familyHost.waitingFor(cutId(d.device))?.detail === 'child-writing-stuck'} />{:else if familyHost.cutting.has(d.device) && cutView(d.device) !== null}<div class="row-note"><FlowStatus id={cutId(d.device)} /></div>{/if}
+                {#if writingLost(d.device)}<!-- both ways on are offered above -->{:else if unfinished.includes(d.device) && cutView(d.device)?.kind !== 'waiting'}
+                  <div class="row-actions"><button type="button" class="quiet" onclick={() => void familyHost.removeOldDevice(d.device)}>{t('devices.remove.finish')}</button></div>
+                {:else if childRemovable(d.device) && cutView(d.device)?.kind !== 'waiting'}
                   <div class="row-actions"><button type="button" class="danger" onclick={() => void familyHost.removeOldDevice(d.device)}>{t('devices.remove.action')}</button></div>
                 {/if}
               {/if}

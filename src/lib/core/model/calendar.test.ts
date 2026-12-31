@@ -149,3 +149,36 @@ describe('calendar model and authenticated origin retention', () => {
     expect(readFactTags(replacement)?.tierId).toBe(AUDIENCE);
   });
 });
+
+describe('an event moved to other readers while another device edited it for the first ones', () => {
+  const SECOND = 'a6'.repeat(16);
+  /** Facts in Mum's two audiences, and a model that reads both. */
+  function two() {
+    const { s, input } = setup(), tiers = s.fx.vaults.mum.tiers, root = s.fx.vaults.mum.root;
+    const write = (device: 'mumPhone' | 'dadPhone', tier: string, content: Parameters<typeof s.fact>[3]) => { tiers.audience = tier; const f = s.fact(device, 'mum', 'audience', content); tiers.audience = AUDIENCE; return f; };
+    const model = () => { const base = input(); return buildModel(buildLedger({ ...base,
+      keyFor: (tier: string, epoch: string) => tier === SECOND ? (epoch === epochId(1, root) ? tierKey(root, epoch, tier) : null) : base.keyFor(tier, epoch),
+      tierIndex: (tier: string) => tier === SECOND ? base.tierIndex(AUDIENCE) : base.tierIndex(tier) })); };
+    return { mum: s.fx.people.mum.pubkey, write, model };
+  }
+
+  it.each(['cal.event', 'cal.override', 'cal.calendar'] as const)('%s: keeps the text its present audience has', (type) => {
+    const { mum, write, model } = two();
+    const set = type === 'cal.event' ? fields('As moved') : type === 'cal.override' ? { event_id: OTHER, recurrence_id: '2026-10-19', summary: 'As moved' } : { name: 'As moved', audience: AUDIENCE };
+    const text = type === 'cal.calendar' ? 'name' : 'summary', moved = 'audience' in set ? { ...set, audience: SECOND } : set;
+    write('mumPhone', AUDIENCE, { type, item: ITEM, op: 'create', set });
+    const reissue = write('mumPhone', SECOND, { type, item: ITEM, op: 'create', set: moved }), late = write('mumPhone', AUDIENCE, { type, item: ITEM, op: 'edit', set: { [text]: 'For the first readers' } });
+    const m = model(), state = m.items.get(itemKey(mum, ITEM, type))?.result.state;
+    // Both count, so what follows is about the text alone.
+    expect([m.acceptedFactIds.has(reissue.id), m.acceptedFactIds.has(late.id), typeof state?.fields[text]]).toEqual([true, true, 'string']);
+    expect(state?.fields[text]).toBe('As moved');
+  });
+
+  it('shows an event another guardian issued again for the other audience, though only its owner\'s first `create` lets that count', () => {
+    const { mum, write, model } = two();
+    write('mumPhone', AUDIENCE, { type: 'cal.event', item: ITEM, op: 'create', set: fields('First') });
+    const again = write('dadPhone', SECOND, { type: 'cal.event', item: ITEM, op: 'create', set: { ...fields('Again'), audience: SECOND } });
+    write('mumPhone', AUDIENCE, { type: 'cal.event', item: ITEM, op: 'edit', set: { summary: 'For the first readers' } });
+    expect(model().items.get(itemKey(mum, ITEM, 'cal.event'))?.result).toMatchObject({ refused: [], held: [], state: { fields: { summary: 'Again', audience: SECOND }, factIds: [again.id] } });
+  });
+});

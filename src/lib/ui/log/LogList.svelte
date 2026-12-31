@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import WritingReaders from './WritingReaders.svelte';
   import PersonCounter from '../PersonCounter.svelte';
@@ -11,16 +12,20 @@
   import { FAMILY_VIEW } from '../shell/controller';
   import { shell } from '../shell/shell.svelte';
   import { t } from '../t';
+  import StillSharedLine from '../wording/StillSharedLine.svelte';
   import type { BlobSource } from './blob';
+  import { draftPreview, draftTime, entryDrafts, resumeHref } from './draft-offer';
   import { dayBefore, longDate } from './format';
   import { liveClock } from '../plan/clock.svelte';
   import { liveSnapshot } from './live.svelte';
   import MediaImage from './MediaImage.svelte';
+  import { waitsHere } from '../shell/waits-here';
 
   // The log screen (spec 07 §8): one stream, newest first, grouped by date, with search, filters, a Family view for guardians and a print
   // view; and the doors to writing (spec 07 §2) and to an unfinished draft (§7). The list is derived when the snapshot, the filters or
   // an applied search change - never per keystroke.
   const live = liveSnapshot();
+  const waits = $derived(waitsHere(live.value));
   const session = $derived(shell.snap.session);
   const viewer = $derived(shell.snap.profile?.person ?? '');
   const viewing = $derived(shell.snap.viewing ?? viewer);
@@ -37,6 +42,7 @@
   let projectId = $state('');
   let mode = $state('');
   let hasMedia = $state(false);
+  let answer = $state<HTMLElement>();
 
   const filters = $derived({
     ...(projectId !== '' && !family ? { projectId } : {}),
@@ -77,6 +83,13 @@
   function search(event: SubmitEvent): void {
     event.preventDefault();
     query = queryInput.trim();
+    // The answer stands under the filters, below the fold on a phone: the page and the focus go to it, so it is seen and a screen reader says it.
+    void tick().then(() => {
+      if (!answer) return;
+      const low = answer.getBoundingClientRect().top > innerHeight / 2;
+      answer.focus({ preventScroll: true });
+      answer.scrollIntoView({ block: low ? 'start' : 'nearest' });
+    });
   }
   function onSearchInput(): void {
     // Emptying the box shows everything again at once; typing does nothing until the person searches.
@@ -106,7 +119,7 @@
     let alive = true;
     s.drafts.list().then(
       (list) => {
-        if (alive) drafts = list.filter((d) => d.owner === viewer && (d.kind === 'new' || d.kind === 'edit'));
+        if (alive) drafts = entryDrafts(list, viewer);
       },
       () => { if (alive) draftError = 'drafts.loadFailed'; },
     );
@@ -121,18 +134,6 @@
   const offered = $derived(own ? drafts.filter((d) => d.owner === viewer && d.id !== openDraftId && session?.drafts.tracking(d.id) !== true) : []);
 
   const previewId = (draft: DraftSummary): string => `draft-preview-${draft.id}`;
-  const previewOf = (d: DraftSummary): string => {
-    const title = typeof d.fields.title === 'string' ? d.fields.title.trim() : '';
-    const text = typeof d.fields.text === 'string' ? (d.fields.text.split('\n').find((l) => l.trim() !== '') ?? '').trim() : '';
-    // Bound the spoken description and the confirmation, even for a long single line.
-    const chars: string[] = [];
-    for (const char of title || text) {
-      if (chars.length === 120) return chars.join('') + '…';
-      chars.push(char);
-    }
-    return title || text;
-  };
-  const resumeHref = (d: DraftSummary): string => (d.kind === 'edit' ? `/log/${d.id}/edit?draft=${d.id}` : `/log/new?draft=${d.id}`);
 
   async function dropDraft(): Promise<void> {
     const s = session, draft = discarding;
@@ -161,6 +162,7 @@
     <WritingReaders snap={live.value} owner={viewer} child kept />
   {/if}
 
+  {#if own}<StillSharedLine />{/if}
   {#if justDeleted}<p class="flash" role="status">{t('entry.deleted')}</p>{/if}
 
   <div class="doors" data-noprint>
@@ -174,13 +176,13 @@
 
   {#if draftError}<p role="alert">{t(draftError)}</p>{/if}
   {#if discarding}
-    <ConfirmDialog message={t('entry.discardConfirm')} note={previewOf(discarding)} confirmLabel={t('session.discard')} onconfirm={() => void dropDraft()} oncancel={() => (discarding = null)} />
+    <ConfirmDialog message={t('entry.discardConfirm')} note={draftPreview(discarding)} confirmLabel={t('session.discard')} onconfirm={() => void dropDraft()} oncancel={() => (discarding = null)} />
   {/if}
   {#each offered as d (d.id)}
-    {@const preview = previewOf(d)}
+    {@const preview = draftPreview(d)}
     {@const description = preview ? previewId(d) : undefined}
     <div class="draft" role="group" aria-label={t('log.draftFound')} data-noprint>
-      <p>{t('log.draftFound')}</p>
+      <p>{t('log.draftFound')} <span class="written">{t('drafts.lastChanged', { time: draftTime(d, clock.value) })}</span></p>
       {#if preview}<p id={description} class="preview">{preview}</p>{/if}
       <div class="doors">
         <a class="button primary" href={resumeHref(d)} aria-describedby={description}>{t('session.resume')}</a>
@@ -190,7 +192,7 @@
   {/each}
 
   <form class="search" role="search" aria-label={t('filter.title')} onsubmit={search} data-noprint>
-    <label for="log-search">{t('log.searchLabel')}</label>
+    <label for="log-search">{own ? t('log.searchLabel') : t('log.searchOther')}</label>
     <div class="row">
       <input id="log-search" type="search" bind:value={queryInput} oninput={onSearchInput} autocomplete="off" />
       <button type="submit">{t('common.search')}</button>
@@ -225,9 +227,9 @@
   {#if live.value === null}
     <p role="status">{t('common.loading')}</p>
   {:else if count === 0}
-    <p class="empty" role="status">{filtered ? t('log.emptyFiltered') : t('log.empty')}</p>
+    <p class="empty" role="status" tabindex="-1" bind:this={answer}>{filtered ? t('log.emptyFiltered') : waits ? t('waits.nothingHere') : t('log.empty')}</p>
   {:else}
-    {#if filtered}<p class="visually-hidden" role="status">{t('filter.showing', { count })}</p>{/if}
+    {#if filtered}<p class="answer" role="status" tabindex="-1" bind:this={answer} data-noprint>{t('filter.showing', { count })}</p>{/if}
     {#each groups as g (g.date)}
       <section class="day" aria-labelledby={`day-${g.date}`}>
         <h2 id={`day-${g.date}`}>{when(g.date)}</h2>
@@ -314,6 +316,11 @@
   .draft p {
     margin: 0 0 0.5rem;
   }
+  .written {
+    display: block;
+    font-size: 0.875rem;
+    color: var(--text-muted);
+  }
   .preview {
     color: var(--text-muted);
     overflow-wrap: anywhere;
@@ -358,6 +365,10 @@
   .check input {
     width: 1.25rem;
     height: 1.25rem;
+  }
+  .answer {
+    margin: 0;
+    color: var(--text-muted);
   }
   .day h2 {
     font-size: 1rem;

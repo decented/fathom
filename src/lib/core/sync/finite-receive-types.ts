@@ -1,3 +1,4 @@
+import type { KIND_REMOVAL_NOTICE } from '../events/notice-shape';
 import type { ClientOptions,Step,Progress,Refusal } from './negentropy/client';
 /** Local finite receive bounds; no remote completeness or consensus-size claim. */
 export const FINITE_RECEIVE_MAX_AUTHORS = 2048;
@@ -7,6 +8,12 @@ export const FINITE_RECEIVE_DEFAULT_LIMIT = 128;
 export const FINITE_RECEIVE_MAX_ATTEMPTS = 256;
 export const FINITE_RECEIVE_MAX_BYTES = 16 * 1024 * 1024;
 export const FINITE_RECEIVE_MAX_WIRE_BYTES = 2 * 1024 * 1024;
+/** The most counters one question names: no more than a page holds, so its answer is never cut short. */
+export const FINITE_RECEIVE_MAX_COUNTERS = 32;
+/** A counter as its tag spells it (06 §2). */
+export const FINITE_RECEIVE_COUNTER = /^[1-9][0-9]{0,15}$/;
+/** Standing subscriptions one pool keeps open: three (facts, this device's wraps, notices of removals) on each of up to four sockets. */
+export const LIVE_SUBSCRIPTIONS_MAX = 12;
 
 export interface OpenFiniteFactReceiveOptions {
   relayIndex?: number;
@@ -14,6 +21,10 @@ export interface OpenFiniteFactReceiveOptions {
   since?: number;
   until?: number;
   ids?: readonly string[];
+  /** Only these of the devices this device may ask for (spec 04 §5): it narrows the read, and one that isn't among them refuses it. */
+  authors?: readonly string[];
+  /** Only the facts with these counters (`#c`, 06 §2): what one device wrote in a second that holds more than a page (spec 05 §6). */
+  counters?: readonly number[];
   signal?: AbortSignal;
   /** Explicit fact repair only: relay indices past the configured relays then name the relays a storage change left, in repair for 30 days (spec 05 §1). */
   repair?: true;
@@ -24,6 +35,7 @@ export interface FiniteFactQuery {
     readonly kinds: readonly [4460];
     readonly authors: readonly string[];
     readonly '#v': readonly string[];
+    readonly '#c'?: readonly string[];
     readonly ids?: readonly string[];
     readonly limit: number;
     readonly since?: number;
@@ -47,11 +59,14 @@ export const IDENTITY_WRAP_MAX_IDS = 128;
  * connection. 1 to `FACT_IDS_MAX` distinct ids a request, `limit` no more than the ids named. */
 export interface FactIdsFilter { readonly kinds: readonly [4460]; readonly ids: readonly string[]; readonly limit: number; readonly since?: undefined; readonly until?: undefined }
 export const FACT_IDS_MAX = 256;
-/** The closed sync filters (spec 05 §6): family facts by author and tier, gift wraps (this device's, or the person's identity's on the identity connection), or a
+/** Spec 05 §6: the notices of removals (4470, 02 §4) of the devices named, on the device-authenticated connection. By author alone, since a notice has no tags. */
+export interface NoticeFilter { readonly kinds: readonly [typeof KIND_REMOVAL_NOTICE]; readonly authors: readonly string[]; readonly limit: number; readonly since?: number; readonly until?: number }
+/** The closed sync filters (spec 05 §6): family facts by author and tier, notices of removals by author, gift wraps (this device's, or the person's identity's on the identity connection), or a
  * set-up's facts by id. */
-export type SyncFilter = FiniteFactQuery['filter'] | IdentityWrapFilter | FactIdsFilter;
+export type SyncFilter = FiniteFactQuery['filter'] | IdentityWrapFilter | FactIdsFilter | NoticeFilter;
 export interface SyncQuery { readonly endpoint: string; readonly filter: SyncFilter }
 export const isDeviceWrapFilter = (filter: SyncFilter): filter is IdentityWrapFilter => filter.kinds[0] === 1059;
+export const isNoticeFilter = (filter: SyncFilter): filter is NoticeFilter => filter.kinds[0] === 4470;
 export const isFactIdsFilter = (filter: SyncFilter): filter is FactIdsFilter => filter.kinds[0] === 4460 && !Object.hasOwn(filter, 'authors');
 export interface FiniteFactReceiveProgress {
   readonly attempted: number;
@@ -121,13 +136,13 @@ export interface FactInventorySnapshot {
 }
 export type FactInventoryResult =
   | { kind: 'ready'; inventory: FactInventorySnapshot }
-  | { kind: 'refused'; reason: FiniteFactReceiveRefusal | 'unsupported-time' };
+  | { kind: 'refused'; reason: FiniteFactReceiveRefusal };
 export type OpenFiniteFactReceiveResult =
   | { kind: 'ready'; operation: FiniteFactReceive }
   | { kind: 'refused'; reason: FiniteFactReceiveRefusal };
 
 export type FactReconciliationOptions=ClientOptions;
-export type FactReconciliationRefusal=FiniteFactReceiveRefusal|Refusal|'unsupported-time';
+export type FactReconciliationRefusal=FiniteFactReceiveRefusal|Refusal;
 export type FactReconciliationStep=Exclude<Step,{kind:'refused'}>|Readonly<{kind:'refused';reason:FactReconciliationRefusal;progress:Progress}>;
 export interface FactReconciliationOperation {
   readonly scope:FiniteFactScope;

@@ -89,3 +89,29 @@ export async function accountUsage(session: ProfileSession, tokens: number, day:
   }
   throw new Error('Usage unavailable');
 }
+
+/**
+ * Spec 12 §2: counts one request against the budget, once, from the moment it leaves the device. A reply counts what the provider reports, else the characters both
+ * ways; a request whose reply was dropped, failed or timed out counts the characters sent. One that never left counts nothing. `request` calls `sent` as it goes.
+ */
+export async function countedRequest<T extends object>(
+  session: ProfileSession,
+  day: string,
+  characters: number,
+  request: (sent: () => void) => Promise<T>,
+): Promise<T> {
+  let left = false;
+  let reply: T;
+  try {
+    reply = await request(() => {
+      left = true;
+    });
+  } catch (error) {
+    // The failure that matters is the request's own; a session closed meanwhile can write nothing.
+    if (left) await accountUsage(session, estimateTokens(undefined, characters), day).catch(() => {});
+    throw error;
+  }
+  const { text, tokens } = reply as { text?: string; tokens?: number };
+  await accountUsage(session, estimateTokens(tokens, characters + (text?.length ?? 0)), day);
+  return reply;
+}

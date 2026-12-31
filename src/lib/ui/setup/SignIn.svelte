@@ -35,43 +35,73 @@
     | { kind: 'already'; cancel: () => Promise<RemoveSetupResult> }
     /** The person said the key My Signet named is not theirs: nothing was kept, and My Signet's grant for Fathom is theirs to forget. */
     | { kind: 'declined' }
-    | { kind: 'failed'; error: PairingErrorName };
+    /** Something failed after the set-up was saved, and it is still on this device: the list of people has Continue and Remove. */
+    | { kind: 'kept' }
+    | { kind: 'failed'; error: PairingErrorName | 'Unclear' };
 
-  /** What one sign-in attempt has made on Signet's side: set once pairing is done, so a connection that was made is never left unmentioned. */
-  type Made = { disconnect: Disconnect | null };
+  /** What one sign-in attempt has made on Signet's side: set once pairing is done, so a connection that was made is never left unmentioned (`disconnect` null: it has no name to give). */
+  type Made = { connected: boolean; disconnect: Disconnect | null };
+  /** How long the check may wait before the screen says what to do about a Signet that does not answer. */
+  const SLOW_AFTER_MS = 10_000;
 
   let phase = $state.raw<Phase>({ kind: 'starting' });
   // The way the person is signing in (a QR, a pasted bunker link, or the Android signer): Retry goes the same way.
   let mode = $state.raw<FirstSignInMode>({ kind: 'qr' });
   // What this phone has for the Android signer. Anything but `ok` offers NIP-46 only, which is the fallback (spec 01 §2).
   let nip55 = $state.raw<Nip55Status>('absent');
-  let made: Made = { disconnect: null };
+  let made: Made = { connected: false, disconnect: null };
   let uri = $state<string | null>(null);
+  // A cancel is under way: what was made is being removed. A check that waits never holds the buttons.
   let busy = $state(false);
+  let slow = $state(false);
   let started = false;
   let finished = false;
   let declined = false;
   let attempt = 0;
   let controller: AbortController | null = null;
+  /** The attempt's running step with its own clean-up. It rejects if the clean-up failed. */
   let winding: Promise<unknown> = Promise.resolve();
+  /** The unfinished set-ups that were here before this attempt, to tell what a failure left behind. */
+  let before: ReadonlySet<string> = new Set();
 
-  const FAILED: Record<PairingErrorName, MessageId> = {
+  const FAILED: Record<PairingErrorName | 'Unclear', MessageId> = {
     TimeoutError: 'setup.signin.failed.timeout',
     SignerUnavailable: 'setup.signin.failed.unavailable',
     SignerRejected: 'setup.signin.failed.rejected',
     AbortError: 'setup.signin.failed.unknown',
     Unknown: 'setup.signin.failed.unknown',
+    Unclear: 'setup.signin.failed.unclear',
+  };
+
+  /** Follows a step of the attempt, so that a cancel (or the next attempt) can wait for it. */
+  function follow(step: Promise<void>): Promise<void> {
+    winding = step;
+    step.catch(() => undefined);
+    return step;
+  }
+
+  /** Something threw: what the screen says comes from what the device still holds, never from how far this attempt is thought to have got (spec 01 §4). */
+  async function lost(): Promise<void> {
+    await shell.refreshSetups().catch(() => undefined); // a device that cannot be read still gets the message
+    const kept = shell.snap.unfinished.some((u) => !before.has(u.profileId));
+    phase = kept ? { kind: 'kept' } : { kind: 'failed', error: 'Unclear' };
+  }
+
+  /** The person is told how to end a connection this attempt made in Signet. */
+  const remind = async (did: Made): Promise<void> => {
+    if (did.connected) await shell.rememberDisconnect(did.disconnect?.shortNpub ?? null);
   };
 
   /** Starts a sign-in, first winding down the one before it (which removes what it made). */
   async function run(m: FirstSignInMode): Promise<void> {
     const mine = ++attempt;
     controller?.abort();
-    await winding;
+    await winding.catch(() => undefined);
     if (mine !== attempt || finished || !shell.setup) return;
     const ctl = (controller = new AbortController());
     mode = m;
-    const thisMade: Made = (made = { disconnect: null });
+    const thisMade: Made = (made = { connected: false, disconnect: null });
+    before = new Set(shell.snap.unfinished.map((u) => u.profileId));
     declined = false;
     phase = { kind: 'starting' };
     uri = null;
@@ -83,10 +113,12 @@
           phase = { kind: 'qr' };
         },
         onChecking: (disconnect) => {
+          thisMade.connected = true;
           thisMade.disconnect = disconnect;
           if (mine === attempt) phase = { kind: 'checking' };
         },
         onCheckingSilently: () => {
+          thisMade.connected = true;
           if (mine === attempt) phase = { kind: 'checking' };
         },
         confirmPerson: (person) =>
@@ -102,19 +134,20 @@
         signal: ctl.signal,
       })
       .then((r) => settle(r, mine, thisMade));
-    winding = work.catch(() => undefined);
     // A sign-in that throws (a grace-unlock, database or link-write failure) ends in a message and Try again, never the old code (spec 01 §4).
-    try { await work; } catch { if (mine === attempt) { busy = false; phase = { kind: 'failed', error: 'Unknown' }; } }
+    try { await follow(work); } catch { if (mine === attempt) await lost(); }
   }
 
   async function settle(r: SignInResult, mine: number, did: Made): Promise<void> {
     if (mine !== attempt) {
       // Cancelled, or replaced by another attempt, while this one ran: whatever it made goes, and the person is told how to disconnect it.
-      if (r.ok) await shell.removeSetup(r.profile.id); // saves the reminder itself
-      else if ('cancel' in r) {
-        const removed = await r.cancel();
-        if (removed.removed) await shell.rememberDisconnect(removed.disconnect?.shortNpub ?? null);
-      } else if (did.disconnect) await shell.rememberDisconnect(did.disconnect.shortNpub);
+      try {
+        if (r.ok) {
+          const gone = await shell.removeSetup(r.profile.id); // saves the reminder itself
+          if (gone?.removed === false && gone.reason !== 'no-profile') throw new Error('the set-up could not be removed');
+        } else if ('cancel' in r) await drop(r.cancel);
+        else await remind(did);
+      } finally { await shell.refreshSetups(); } // whatever is left shows in the list of people
       return;
     }
     if (r.ok) {
@@ -128,10 +161,9 @@
       shell.navigate(next ? stepHref(next) : '/setup/used-before', { replaceState: true });
       return;
     }
-    busy = false;
     if (r.reason === 'pairing-failed') {
       // Nothing is left of the attempt. If Signet had already been connected (the check was what stopped), the person is told to disconnect it.
-      if (did.disconnect) await shell.rememberDisconnect(did.disconnect.shortNpub);
+      await remind(did);
       if (r.error === 'AbortError' && declined) {
         // A No to "Is this you?": say what to do about the grant, rather than going back to the welcome without a word.
         phase = { kind: 'declined' };
@@ -151,20 +183,32 @@
   async function retry(): Promise<void> {
     const p = phase;
     if (busy || (p.kind !== 'allow-always-off' && p.kind !== 'unreachable')) return;
-    busy = true;
     const mine = attempt;
     const did = made;
     phase = { kind: 'checking' };
-    try { await settle(await p.retry(), mine, did); }
-    catch { if (mine === attempt) phase = { kind: 'failed', error: 'Unknown' }; }
-    finally { busy = false; }
+    const again = async (): Promise<void> => { await settle(await p.retry(), mine, did); };
+    try { await follow(again()); }
+    catch { if (mine === attempt) await lost(); }
+  }
+
+  /** Runs a way out the sign-in gave back: what was made goes, and the person is told to disconnect it in Signet. */
+  async function drop(out: () => Promise<RemoveSetupResult>): Promise<void> {
+    const r = await out();
+    if (!r.removed) throw new Error('the set-up could not be removed');
+    await shell.rememberDisconnect(r.disconnect?.shortNpub ?? null);
+  }
+
+  /** The list of people, with the set-ups that are not finished: the shell shows it at `/` once no profile is open (it is not on show on a device that had no profile at the start). */
+  async function showPeople(): Promise<void> {
+    await shell.showPicker();
+    shell.navigate('/');
   }
 
   /**
-   * Gives up. Where sign-in is waiting on Signet the attempt is stopped and cleans up after itself when it returns (`settle`); where it already
-   * returned a way out (`cancel`), that is used. Either way whatever was made is removed, and the person is told to disconnect it in Signet.
+   * Gives up, at any moment. Where sign-in is waiting on Signet the attempt is stopped and cleans up after itself (`settle`); where it already
+   * returned a way out (`cancel`), that is used. Either way whatever was made is removed before the next screen, and the person is told to disconnect it in Signet.
    */
-  async function cancel(): Promise<void> {
+  async function cancel(then: () => void | Promise<void> = () => shell.navigate('/setup')): Promise<void> {
     if (busy) return;
     busy = true;
     const p = phase;
@@ -172,12 +216,11 @@
     controller?.abort();
     try {
       if ('cancel' in p) {
-        const r = await p.cancel();
-        if (r.removed) await shell.rememberDisconnect(r.disconnect?.shortNpub ?? null);
-      }
+        await drop(p.cancel);
+      } else if (made.connected) await winding; // before that nothing is saved, and the pairing winds down by itself
       await shell.refreshSetups();
-      shell.navigate('/setup');
-    } catch { phase = { kind: 'failed', error: 'Unknown' }; }
+      await then();
+    } catch { await lost(); }
     finally { busy = false; }
   }
 
@@ -197,9 +240,20 @@
     }
   });
 
+  // Signet may have gone quiet in the middle of the check: after a while the screen says what to do about it. Cancel is there all the time.
+  const checking = $derived(phase.kind === 'checking');
+  $effect(() => {
+    slow = false;
+    if (!checking) return;
+    const timer = setTimeout(() => (slow = true), SLOW_AFTER_MS);
+    return () => clearTimeout(timer);
+  });
+
   // One status line that is always on the page, so a screen reader hears each change of it (a live region added together with its text is often missed).
   const statusId = $derived<MessageId>(
-    phase.kind === 'checking'
+    busy
+      ? 'setup.signin.cancelling'
+      : phase.kind === 'checking'
       ? 'setup.signin.checking'
       : phase.kind === 'qr'
         ? 'setup.signin.waiting'
@@ -236,6 +290,14 @@
       <button type="button" aria-disabled={busy} onclick={() => void cancel()}>{t('setup.allow.cancel')}</button>
     </div>
   </main>
+{:else if phase.kind === 'kept'}
+  <main class="setup-page">
+    <h1 tabindex="-1" use:focusOnMount>{t('setup.unfinished.title')}</h1>
+    <p role="alert" class="problem">{t('setup.signin.kept')}</p>
+    <div class="actions">
+      <button type="button" class="primary" onclick={() => void showPeople()}>{t('setup.signin.list')}</button>
+    </div>
+  </main>
 {:else if phase.kind === 'failed'}
   <main class="setup-page">
     <h1 tabindex="-1" use:focusOnMount>{t('setup.signin.failed.title')}</h1>
@@ -269,13 +331,14 @@
     <h1 tabindex="-1" use:focusOnMount>{t('setup.signin.already.title')}</h1>
     <p role="alert">{t('setup.signin.already.body')}</p>
     <div class="actions">
-      <button type="button" class="primary" aria-disabled={busy} onclick={() => void cancel()}>{t('common.back')}</button>
+      <button type="button" class="primary" aria-disabled={busy} onclick={() => void cancel(showPeople)}>{t('setup.signin.list')}</button>
     </div>
   </main>
 {:else}
   <main class="setup-page">
     <h1 tabindex="-1" use:focusOnMount>{t('setup.signin.title')}</h1>
     <p class="lede">{t('setup.signin.intro')}</p>
+    <p>{t('setup.signin.separate')}</p>
 
     {#if uri !== null && phase.kind === 'qr'}
       <QrCode value={uri} describedby="signin-scan" />
@@ -284,6 +347,7 @@
     {/if}
     {@render signerChoice()}
     <p class="status" role="status">{t(statusId)}</p>
+    <p class="status" role="status">{slow && !busy ? t(signerWords('setup.work.slow', mode.kind === 'nip55')) : ''}</p>
 
     <section aria-labelledby="needs-title">
       <h2 id="needs-title">{t('setup.signin.needs.title')}</h2>

@@ -7,10 +7,12 @@ import { scenario } from '../../../../test/fixtures/scenario';
 import { sealedMeta } from '../../../../test/sealed-meta';
 import { openIdbStore } from '../../platform/idb/idb-store';
 import { browserEndpointCodec } from '../../platform/browser/sync-endpoint';
+import { KEPT_REMOVALS_NAME } from '../bindings/kept-removals';
 import { fromHex, toHex, utf8 } from '../bytes';
 import type { VerifiedEvent } from '../events/event';
 import { newDeviceKey, readFactTags } from '../events/fact-event';
 import { wireJson } from '../events/wire';
+import { epochBringersName } from '../keys/epoch-bringers';
 import { rootKeyName, storeEpochKey } from '../keys/keyring';
 import { openFact, sealFact } from '../events/seal';
 import { epochId, rootFingerprint, tierKey } from '../keys/vault';
@@ -91,9 +93,9 @@ describe('actual explicit adult family epoch reception', () => {
     } finally { key.fill(0); }
     if (historical === 'root') await h.keys.put(rootKeyName(dad.vaultId, oldFp), fromHex(oldRoot, 32));
     await h.store.commit({ events: { put: [row(removal)] } });
-    const put = vi.spyOn(h.keys, 'put'), commit = vi.spyOn(h.store, 'commit');
-    expect(await h.accept()).toEqual(historical === 'absent' ? { kind: 'accepted', added: 1, refold: 'ready' } : { kind: 'refused', reason: 'sender-not-bound' });
-    if (historical !== 'absent') { expect(put).not.toHaveBeenCalled(); expect(commit).not.toHaveBeenCalled(); }
+    const put = vi.spyOn(h.keys, 'put');
+    expect(await h.accept()).toEqual(historical === 'absent' ? { kind: 'accepted', added: 1, refold: 'ready' } : { kind: 'held', reason: 'missing-proof' });
+    if (historical !== 'absent') { expect(put.mock.calls.map(([name]) => name).sort()).toEqual([epochBringersName(h.tier), KEPT_REMOVALS_NAME].sort()); expect(h.f.canReadEpoch(h.tier, h.epoch)).toBe(false); }
   });
 
   it.each(['root', 'raw'] as const)('owns a blocked config-named historical %s read through bounded close and cross-facade opening', async historical => {
@@ -133,11 +135,11 @@ describe('actual explicit adult family epoch reception', () => {
     } finally { key.fill(0); }
     if (historical === 'root' || historical === 'root-next') await h.keys.put(rootKeyName(dad.vaultId, rootFingerprint(h.oldDadRoot)), fromHex(h.oldDadRoot, 32));
     await h.store.commit({ events: { put: [row(removal)] } });
-    const put = vi.spyOn(h.keys, 'put'), commit = vi.spyOn(h.store, 'commit'), wire = h.wrap();
-    expect(await h.accept(wire)).toEqual(historical === 'absent' ? { kind: 'accepted', added: 1, refold: 'ready' } : { kind: 'refused', reason: 'sender-not-bound' });
+    const put = vi.spyOn(h.keys, 'put'), wire = h.wrap();
+    expect(await h.accept(wire)).toEqual(historical === 'absent' ? { kind: 'accepted', added: 1, refold: 'ready' } : { kind: 'held', reason: 'missing-proof' });
     if (historical !== 'absent') {
-      expect(put).not.toHaveBeenCalled(); expect(commit).not.toHaveBeenCalled();
-      expect((await h.store.events()).some(event => event.id === JSON.parse(wire).id)).toBe(false);
+      expect(put.mock.calls.map(([name]) => name).sort()).toEqual([epochBringersName(h.tier), KEPT_REMOVALS_NAME].sort()); expect(h.f.canReadEpoch(h.tier, h.epoch)).toBe(false);
+      expect((await h.store.events()).some(event => event.id === JSON.parse(wire).id)).toBe(true);
     }
   });
 
@@ -200,7 +202,8 @@ describe('actual explicit adult family epoch reception', () => {
     if (conflict) await h.keys.put(`epoch:${h.tier}:${epochId(300, v.root)}`, new Uint8Array(32).fill(9));
     const put = vi.spyOn(h.keys, 'put'), wire = h.wrap([1, 300], 'full-capsule-' + conflict);
     expect(await h.accept(wire)).toEqual(conflict ? { kind: 'refused', reason: 'key-conflict' } : { kind: 'accepted', added: 0, refold: 'ready' });
-    expect(put).not.toHaveBeenCalled(); expect(await h.keys.get(h.capsuleName)).toEqual(raw); raw.fill(0);
+    // Who brought the keys is stored beside them (04 §5); the set itself isn't written again.
+    expect(put.mock.calls.map(([name]) => name)).toEqual(conflict ? [] : [epochBringersName(h.tier)]); expect(await h.keys.get(h.capsuleName)).toEqual(raw); raw.fill(0);
     expect((await h.store.events()).some(event => event.id === JSON.parse(wire).id)).toBe(false);
   });
 
@@ -217,15 +220,15 @@ describe('actual explicit adult family epoch reception', () => {
       counter: readFactTags(original)!.counter, createdAt: NOW, rng: insecureSeededRng('actual-fresh-removal') }); } finally { key.fill(0); }
     await h.store.commit({ events: { put: [row(removal)] } }); const writes = vi.spyOn(h.keys, 'put'), wire = h.wrap([1], 'omit-removal-epoch');
     expect(h.f.canReadEpoch(h.tier, epoch)).toBe(false);
-    expect(await h.accept(wire)).toEqual({ kind: 'refused', reason: 'sender-not-bound' }); expect(writes).not.toHaveBeenCalled();
-    expect((await h.store.events()).some(event => event.id === JSON.parse(wire).id)).toBe(false);
+    expect(await h.accept(wire)).toEqual({ kind: 'held', reason: 'missing-proof' }); expect(writes.mock.calls.map(([name]) => name).sort()).toEqual([epochBringersName(h.tier), KEPT_REMOVALS_NAME].sort());
+    expect((await h.store.events()).some(event => event.id === JSON.parse(wire).id)).toBe(true);
   });
   it('repairs a non-first unindexed prefix into durable discoverability with one complete capsule', async () => {
     const h = await harness(), v = h.s.fx.vaults.mum, second = epochId(2, v.root), bytes = tierKey(v.root, second, h.tier);
     await storeEpochKey(h.keys, h.tier, h.epoch, tierKey(v.root, h.epoch, h.tier));
     try { await h.keys.put(`epoch:${h.tier}:${second}`, bytes); } finally { bytes.fill(0); }
     const put = vi.spyOn(h.keys, 'put'); expect(await h.accept(h.wrap([1, 2], 'prefix-repair'))).toEqual({ kind: 'accepted', added: 1, refold: 'ready' });
-    expect(put.mock.calls.map(([name]) => name)).toEqual([h.capsuleName]);
+    expect(put.mock.calls.map(([name]) => name)).toEqual([epochBringersName(h.tier), h.capsuleName]);
     await h.f.close(); const reopened = await openFathom(h.deps); cores.push(reopened); expect(reopened.canReadEpoch(h.tier, second)).toBe(true);
   });
 
@@ -252,7 +255,7 @@ describe('actual explicit adult family epoch reception', () => {
     const put = vi.spyOn(target.keys, 'put'); expect(await target.accept()).toEqual({ kind: 'accepted', added: 1, refold: 'ready' });
     expect(observed).toBe(true); expect(target.f.snapshot()!.ledger.status.get(target.entry.id)?.kind).toBe('accepted');
     expect({ counter: await target.store.meta(META.counter), outbox: await target.store.outbox() }).toEqual(before);
-    expect(put.mock.calls.map(([name]) => name)).toEqual([target.capsuleName]);
+    expect(put.mock.calls.map(([name]) => name)).toEqual([epochBringersName(target.tier), target.capsuleName]);
     const raw = await target.keys.get(target.capsuleName), capsule = JSON.parse(new TextDecoder().decode(raw!)); raw!.fill(0);
     expect(capsule.receipt).toMatchObject({ record: target.head(), sender: source.s.fx.devices.mumPhone.pubkey, senderBinding: source.s.events[0]!.id });
     expect(await target.store.meta(target.capsuleName)).toBeNull(); expect(target.f.canReadEpoch(target.s.fx.vaults.mum.tiers.private!, target.epoch)).toBe(false);
@@ -310,10 +313,11 @@ describe('actual explicit adult family epoch reception', () => {
   });
   it.each(['wrong-sender', 'barred', 'key-conflict', 'bad-index', 'row-bound'] as const)('preserves the actual typed refusal after physical cleanup (%s)', async fault => {
     const h = await harness(); let wire = h.wrap();
-    const reasons = { 'wrong-sender': 'sender-not-bound', barred: 'barred', 'key-conflict': 'key-conflict', 'bad-index': 'invalid-local-state', 'row-bound': 'scope-too-large' };
+    const reasons = { 'wrong-sender': 'sender-not-bound', barred: 'barred', 'key-conflict': 'key-conflict', 'bad-index': 'invalid-local-state', 'row-bound': 'store-too-large' };
     if (fault === 'wrong-sender') wire = h.wrap([1], 'wrong-sender', { sender: 'dadPhone' });
     if (fault === 'barred') await h.store.commit({ deleted: { put: [{ type: 'event', id: JSON.parse(wire).id, author: null, c: null, l: null, cause: null, at: NOW }] } });
-    if (fault === 'key-conflict') { wire = h.wrap([1, 2]); await h.keys.put(`epoch:${h.tier}:${epochId(2, h.s.fx.vaults.mum.root)}`, new Uint8Array(32).fill(9)); }
+    // Against a key this device works out from a root it holds; one that was only delivered is held instead (epoch-give-way.test.ts).
+    if (fault === 'key-conflict') { const v = h.s.fx.vaults.mum; wire = h.wrap([1, 2]); await h.keys.put(rootKeyName(v.vaultId, rootFingerprint(v.root)), fromHex(v.root, 32)); await h.keys.put(`epoch:${h.tier}:${epochId(2, v.root)}`, new Uint8Array(32).fill(9)); }
     if (fault === 'bad-index') await h.keys.put(`epochs:${h.tier}`, utf8('malformed index'));
     if (fault === 'row-bound') { const read = h.store.readAll.bind(h.store); h.store.readAll = async () => ({ ...await read(), events: Array(16385).fill(row(h.s.fx.recordEvent)) }); }
     const put = vi.spyOn(h.keys, 'put'); expect(await h.accept(wire)).toEqual({ kind: 'refused', reason: reasons[fault] }); expect(put).not.toHaveBeenCalled();
@@ -355,32 +359,57 @@ describe('actual explicit adult family epoch reception', () => {
   it('holds a missing identity batch, retains only ciphertext, and retries when that actual proof arrives', async () => {
     const h = await harness(), batch = h.s.events[1]!, wire = h.wrap();
     await h.store.commit({ events: { del: [batch.id] }, parked: { del: [batch.id] } }); const put = vi.spyOn(h.keys, 'put');
-    expect(await h.accept(wire)).toEqual({ kind: 'held', reason: 'missing-proof' }); expect(put).not.toHaveBeenCalled();
+    expect(await h.accept(wire)).toEqual({ kind: 'held', reason: 'missing-proof' }); expect(put.mock.calls.map(([name]) => name)).toEqual([epochBringersName(h.tier)]);
     expect((await h.store.events()).find(event => event.id === JSON.parse(wire).id)).toMatchObject({ wire, authored: false });
     expect(h.f.canReadEpoch(h.tier, h.epoch)).toBe(false); await h.store.commit({ events: { put: [row(batch)] } });
     expect(await h.accept(wire)).toEqual({ kind: 'accepted', added: 1, refold: 'ready' });
   });
+  it.each(['for nobody', 'for someone else'])('holds a delivery from a bound, live device the record lists %s, keeps it, and takes it in once the record lists it (04 §5)', async where => {
+    const h = await harness(), { mum, dad } = h.s.fx.people, original = JSON.parse(h.s.fx.recordEvent.content), phone = h.s.fx.devices.mumPhone.pubkey, wire = h.wrap();
+    const version = (n: number, devices: Record<string, string[]>) => h.s.fx.signAs('mum', { kind: 4464, created_at: NOW + n, tags: [], content: JSON.stringify({ ...original, version: n, devices }) });
+    const without = { ...original.devices, [mum.pubkey]: original.devices[mum.pubkey].filter((device: string) => device !== phone) };
+    if (where === 'for someone else') without[dad.pubkey] = [...without[dad.pubkey], phone];
+    const open = async (records: readonly VerifiedEvent[]) => {
+      await cores.splice(cores.indexOf(h.f), 1)[0]?.close(); const store = memoryStore(); stores.push(store); const keys = memoryKeyStore(), v = h.s.fx.vaults.dad;
+      await keys.put(rootKeyName(v.vaultId, rootFingerprint(v.root)), fromHex(v.root, 32));
+      await store.commit({ events: { put: h.s.events.map(row) }, meta: await sealedMeta(keys, { [META.anchor]: mum.pubkey, [META.familyId]: h.s.fx.familyId, [META.records]: JSON.stringify(records.map(wireJson)) }) });
+      const f = await openFathom({ ...h.deps, store, keyStore: keys }); cores.push(f); return { f, store, keys };
+    };
+    const first = [...h.s.fx.recordEvents, version(3, without)], at = await open(first), put = vi.spyOn(at.keys, 'put');
+    expect(at.f.snapshot()!.ledger.record.devices[mum.pubkey]).not.toContain(phone);
+    expect(await at.f.acceptDeviceEpochEnvelope(wire, { expectedRecord: at.f.snapshot()!.ledger.record.eventId })).toEqual({ kind: 'held', reason: 'missing-proof' });
+    expect(put.mock.calls.map(([name]) => name)).toEqual(where === 'for nobody' ? [] : [epochBringersName(h.tier)]); expect(at.f.canReadEpoch(h.tier, h.epoch)).toBe(false);
+    expect((await at.store.events()).find(event => event.id === JSON.parse(wire).id)).toMatchObject({ wire, authored: false });
+    // Held as well when it carries another key than the one held here, not refused: nothing in it is compared before the record lists its sender.
+    if (where === 'for nobody') {
+      const other = await open(first); await other.keys.put(`epoch:${h.tier}:${h.epoch}`, new Uint8Array(32).fill(9));
+      expect(await other.f.acceptDeviceEpochEnvelope(wire, { expectedRecord: other.f.snapshot()!.ledger.record.eventId })).toEqual({ kind: 'held', reason: 'missing-proof' });
+      expect((await other.store.events()).some(event => event.id === JSON.parse(wire).id)).toBe(true);
+    }
+    const next = await open([...first, version(4, original.devices)]);
+    expect(await next.f.acceptDeviceEpochEnvelope(wire, { expectedRecord: next.f.snapshot()!.ledger.record.eventId })).toMatchObject({ kind: 'accepted', added: 1 });
+  });
   it('requires a delivered proof epoch even where the live baseline already proves the sender', async () => {
     const h = await harness(); expect(await h.accept()).toMatchObject({ kind: 'accepted', added: 1 }); const put = vi.spyOn(h.keys, 'put');
-    expect(await h.accept(h.wrap([2], 'unused-proof'))).toEqual({ kind: 'held', reason: 'missing-proof' }); expect(put).not.toHaveBeenCalled();
+    expect(await h.accept(h.wrap([2], 'unused-proof'))).toEqual({ kind: 'held', reason: 'missing-proof' }); expect(put.mock.calls.map(([name]) => name)).toEqual([epochBringersName(h.tier)]);
     expect(h.f.canReadEpoch(h.tier, epochId(2, h.s.fx.vaults.mum.root))).toBe(false);
     expect(await h.accept(h.wrap([1, 2], 'proof-plus-future'))).toEqual({ kind: 'accepted', added: 1, refold: 'ready' });
   });
-  it('refuses a source identity removal found in the complete held candidate trial', async () => {
+  it('lays by, without its keys, what a source sent whose identity removal is found in the complete held candidate trial (04 §5)', async () => {
     const h = await harness(), removal = h.s.removeByIdentity('dadPhone', 'mumPhone', 'mum', '0'); await h.store.commit({ events: { put: [row(removal)] } });
-    const put = vi.spyOn(h.keys, 'put'), wire = h.wrap(); expect(await h.accept(wire)).toEqual({ kind: 'refused', reason: 'sender-not-bound' }); expect(put).not.toHaveBeenCalled();
-    expect((await h.store.events()).some(event => event.id === JSON.parse(wire).id)).toBe(false);
+    const put = vi.spyOn(h.keys, 'put'), wire = h.wrap(); expect(await h.accept(wire)).toEqual({ kind: 'held', reason: 'missing-proof' }); expect(put.mock.calls.map(([name]) => name).sort()).toEqual([epochBringersName(h.tier), KEPT_REMOVALS_NAME].sort());
+    expect((await h.store.events()).some(event => event.id === JSON.parse(wire).id)).toBe(true);
   });
   it('holds signed newly revealed record knowledge without installing or adopting its authority', async () => {
     const h = await harness(), original = h.s.fx.recordEvent, next = h.s.fx.signAs('mum', { kind: 4464, created_at: NOW + 3, tags: [], content: JSON.stringify({ ...JSON.parse(original.content), version: 3 }) });
     const carrier = h.s.fact('mumPhone', 'mum', 'family', { type: 'family', item: h.s.fx.familyId, op: 'create', set: { record: next } }); await h.store.commit({ events: { put: [row(carrier)] } });
-    const put = vi.spyOn(h.keys, 'put'), head = h.head(); expect(await h.accept()).toEqual({ kind: 'held', reason: 'missing-record' }); expect(put).not.toHaveBeenCalled(); expect(h.head()).toBe(head); expect(h.f.canReadEpoch(h.tier, h.epoch)).toBe(false);
+    const put = vi.spyOn(h.keys, 'put'), head = h.head(); expect(await h.accept()).toEqual({ kind: 'held', reason: 'missing-record' }); expect(put.mock.calls.map(([name]) => name)).toEqual([epochBringersName(h.tier)]); expect(h.head()).toBe(head); expect(h.f.canReadEpoch(h.tier, h.epoch)).toBe(false);
   });
   it.each(['indexed', 'root'] as const)('replays already accepted %s material without minting a capsule', async source => {
     const h = await harness(), v = h.s.fx.vaults.mum;
     if (source === 'root') await h.keys.put(rootKeyName(v.vaultId, rootFingerprint(v.root)), fromHex(v.root, 32));
     else await storeEpochKey(h.keys, h.tier, h.epoch, tierKey(v.root, h.epoch, h.tier));
-    const wire = h.wrap(), put = vi.spyOn(h.keys, 'put'); expect(await h.accept(wire)).toEqual({ kind: 'accepted', added: 0, refold: 'ready' }); expect(put).not.toHaveBeenCalled();
+    const wire = h.wrap(), put = vi.spyOn(h.keys, 'put'); expect(await h.accept(wire)).toEqual({ kind: 'accepted', added: 0, refold: 'ready' }); expect(put.mock.calls.map(([name]) => name)).toEqual([epochBringersName(h.tier)]);
     expect(await h.keys.get(h.capsuleName)).toBeNull(); expect((await h.store.events()).some(event => event.id === JSON.parse(wire).id)).toBe(false);
   });
   it('preserves a durable protected capsule across an actual IndexedDB refold abort and same-facade retry/cold reopen', async () => {
@@ -389,7 +418,7 @@ describe('actual explicit adult family epoch reception', () => {
     expect(await h.accept()).toEqual({ kind: 'accepted', added: 1, refold: 'pending' }); expect(h.f.canReadEpoch(h.tier, h.epoch)).toBe(false);
     expect(h.f.snapshot()!.ledger.status.get(h.entry.id)?.kind).toBe('parked'); expect(await h.keys.get(h.capsuleName)).not.toBeNull();
     fail = false; expect(await h.accept(h.wrap([1], 'idb-repair'))).toEqual({ kind: 'accepted', added: 0, refold: 'ready' });
-    expect(put.mock.calls.map(([name]) => name)).toEqual([h.capsuleName]); expect(h.f.snapshot()!.ledger.status.get(h.entry.id)?.kind).toBe('accepted');
+    expect(put.mock.calls.map(([name]) => name)).toEqual([epochBringersName(h.tier), h.capsuleName]); expect(h.f.snapshot()!.ledger.status.get(h.entry.id)?.kind).toBe('accepted');
     await h.f.close(); const reopened = await openFathom(h.deps); cores.push(reopened);
     expect(reopened.canReadEpoch(h.tier, h.epoch)).toBe(true); expect(reopened.snapshot()!.ledger.status.get(h.entry.id)?.kind).toBe('accepted');
   });

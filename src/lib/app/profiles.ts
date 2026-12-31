@@ -1,5 +1,6 @@
-import { type Clock, type FamilyRecord, HEX32, HEX64, newId, PALETTE, type Rng } from '../core';
+import { type Clock, type FamilyRecord, type Held, HEX32, HEX64, type Locks, newId, PALETTE, type Rng } from '../core';
 import type { DeviceDb, ProfilePatch, SetupPatch, UpdateSetupResult } from './device-db';
+import type { Timers } from './runtime-ports';
 
 // The profile registry (spec 05 §4 `fathom-device`, 15 §3; M2 plan decision 4): one row per person on this device.
 
@@ -8,6 +9,9 @@ export type ProfileLock = 'none' | 'pin' | 'passphrase';
 
 /** First-run progress (spec 01 §4; plan decision 8). Task 8 narrows this; the registry stores it as it is. */
 export type FirstRunState = Readonly<Record<string, unknown>>;
+
+/** What is needed to delete a profile that is not in the list any more: its keys' namespace and its database. */
+export interface ReplacedProfile { readonly id: string; readonly device: string }
 
 export interface ProfileRow {
   /** Random 16-byte hex; names the profile's KeyStore namespace `fathom-<id>` (plan decision 2). */
@@ -33,6 +37,16 @@ export interface ProfileRow {
   /** The highest own counter appended to the exchange (spec 05 §4; plan decision 5). */
   published: number;
   createdAt: number;
+  /** A child profile the family doesn't have (spec 01 §5): left by an add-a-child that was given up after the child had written in it, or from before the record lost the child and they were added again. Read through `unlistedChildProfile`: a record can still list its device later. It stays for good. */
+  unlisted?: boolean;
+  /** A child's profile: the id of the vault it was made for (spec 01 §5), kept on this device only. Absent in one made before this was kept that no guardian's pass has yet seen the family list. */
+  vault?: string;
+  /** The version of the family record `vault` was read from. A record older than that says nothing about the profile; one with no version kept is never called a leftover for its vault. */
+  vaultVersion?: number;
+  /** For display only: the family was last seen to have this marked profile after all. Nothing that decides about deleting, keys or a removal reads it. */
+  inFamily?: boolean;
+  /** The profiles this one took the place of (spec 01 §7 "The same phone again"), whose databases and keys are still to be deleted: they left the list in the write that added this one. Emptied once that is done. */
+  replaced?: readonly ReplacedProfile[];
   /** Opaque target setup reservation. Only its dedicated registry owner may install/clear it;
    * every ordinary flow holds while the property exists, including malformed legacy values. */
   deviceSetup?: string;
@@ -51,6 +65,10 @@ export interface NewProfile {
   setup?: FirstRunState | null;
   familyId?: string;
   anchor?: string;
+  vault?: string;
+  vaultVersion?: number;
+  /** Profiles that leave the list in the same write (`ProfileRow.replaced`). */
+  replaced?: readonly ReplacedProfile[];
 }
 
 const ROLES: readonly string[] = ['adult', 'guardian', 'child'];
@@ -71,6 +89,7 @@ export async function createProfile(db: DeviceDb, deps: { rng: Rng; clock: Clock
   if (input.familyId !== undefined && !HEX32.test(input.familyId)) throw new Error('profile: the family id must be 32 lowercase hex');
   if (input.anchor !== undefined && !HEX64.test(input.anchor)) throw new Error('profile: the anchor must be 64 lowercase hex');
   if (input.id !== undefined && !HEX32.test(input.id)) throw new Error('profile: the id must be 32 lowercase hex');
+  if (input.vault !== undefined && !HEX32.test(input.vault)) throw new Error('profile: the vault id must be 32 lowercase hex');
   return db.addProfile({
     id: input.id ?? newId(deps.rng),
     person: input.person,
@@ -83,6 +102,9 @@ export async function createProfile(db: DeviceDb, deps: { rng: Rng; clock: Clock
     setup: input.setup ?? null,
     ...(input.familyId !== undefined ? { familyId: input.familyId } : {}),
     ...(input.anchor !== undefined ? { anchor: input.anchor } : {}),
+    ...(input.vault !== undefined ? { vault: input.vault } : {}),
+    ...(input.vaultVersion !== undefined ? { vaultVersion: input.vaultVersion } : {}),
+    ...(input.replaced !== undefined ? { replaced: input.replaced } : {}),
     createdAt: deps.clock.nowSeconds(),
   });
 }
@@ -106,6 +128,81 @@ export async function updateProfile(db: DeviceDb, id: string, patch: ProfilePatc
   if ('setup' in patch) throw new Error('profile: first-run progress is written with updateSetup');
   if (!(await checkPatch(db, id, patch))) return null;
   return db.updateProfile(id, patch);
+}
+
+/** What a change of a profile's lock needs so that two tabs never make one at once (spec 15 §4). */
+export interface LockChangePorts {
+  locks: Locks;
+  timers: Timers;
+}
+
+/** The lock one change of a profile's app lock holds across tabs. Not the KeyStore's own (`fathom-keystore-<id>`): every KeyStore call made inside takes that one. */
+export const lockChangeName = (profileId: string): string => `fathom-lock-change-${profileId}`;
+
+/** How long a change waits for another tab's before it says `Busy`. */
+const LOCK_CHANGE_WAIT_MS = 10_000;
+
+/**
+ * Runs one change of a profile's lock, from its first read of the row to its last write, while no other tab changes it (spec 15 §4). The row and the KeyStore cannot be written in
+ * one step, and the store says only that it is protected, not by which kind, so no order of the writes alone keeps the row true when two tabs change the lock at once. A tab that
+ * is killed half-way frees the lock, so the order inside still matters. Rejects with an error named `Busy` when the other tab does not finish in time.
+ */
+export async function changingLock<T>(ports: LockChangePorts, profileId: string, work: () => Promise<T>): Promise<T> {
+  const name = lockChangeName(profileId);
+  const held = (await ports.locks.tryHold(name)) ?? (await waitToHold(ports, name));
+  if (held === null) throw Object.assign(new Error("another tab is changing this profile's lock; try again"), { name: 'Busy' });
+  try {
+    return await work();
+  } finally {
+    void held.release();
+  }
+}
+
+async function waitToHold(ports: LockChangePorts, name: string): Promise<Held | null> {
+  const wait = new AbortController();
+  const cancel = ports.timers.schedule(LOCK_CHANGE_WAIT_MS, () => wait.abort());
+  try {
+    return (await ports.locks.hold?.(name, wait.signal)) ?? null;
+  } catch (e) {
+    if (wait.signal.aborted) return null;
+    throw e;
+  } finally {
+    cancel();
+  }
+}
+
+/**
+ * Puts right a row that says `none` over a store whose PIN or passphrase has just opened it (spec 15 §4 "A PIN given is always tried"). Another tab may have turned the lock off or
+ * changed it since, so the row is read and the secret tried again while no other tab can change either. The store must also say that it is protected: a turn-off that stopped half-way can
+ * leave the old secret's wrapping beside a key that opens without one, and a row naming a lock would claim one the store lacks. A tab still at work leaves the row as it is
+ * (`none` takes any secret), and the answer is false: the row does not name the lock the store holds.
+ */
+export async function healLockRow(ports: LockChangePorts & { db: DeviceDb }, id: string, secret: string, ks: { unlockPin(pin: string): Promise<boolean>; keyState?(): Promise<string> }): Promise<boolean> {
+  try {
+    await changingLock(ports, id, async () => {
+      if ((await ports.db.profile(id))?.lock !== 'none' || !(await ks.unlockPin(secret))) return;
+      if (ks.keyState !== undefined && (await ks.keyState()) !== 'protected') return;
+      await updateProfile(ports.db, id, { lock: /^[0-9]+$/.test(secret) ? 'pin' : 'passphrase' });
+    });
+    return true;
+  } catch (e) {
+    if (!(e instanceof Error && e.name === 'Busy')) throw e;
+    return false;
+  }
+}
+
+/**
+ * Puts a row's lock back, best effort, after a turn-off that wrote the row first and was then refused or threw (spec 15 §4). Called inside `changingLock`, so the store's secret is
+ * still the one the row named. Only over a store that still holds it: a turn-off can throw after it landed, and a row that asks for a PIN the store no longer holds would refuse the
+ * right one for good, while a row saying `none` over a protected store is put right by the next open. A store that will not say is left with the row as it is.
+ */
+export async function putLockBack(db: DeviceDb, id: string, lock: ProfileRow['lock'], ks: { keyState?(): Promise<string> }): Promise<void> {
+  try {
+    if (ks.keyState !== undefined && (await ks.keyState()) !== 'protected') return;
+    await updateProfile(db, id, { lock });
+  } catch {
+    // the open that succeeds puts the row right
+  }
 }
 
 /**

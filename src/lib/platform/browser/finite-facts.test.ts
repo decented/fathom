@@ -6,6 +6,7 @@ import type { FiniteFactQuery } from '../../core/sync/finite-receive-types';
 import { fakeClock } from '../../../../test/fake-signer/clock';
 import { captureFactsQuery, captureSyncQuery, parseFactsFrame, wireBytes } from './finite-facts-parser';
 import { startFiniteFactsQuery, type FiniteFactsPorts } from './finite-facts';
+import { validFiniteFactFilter } from './sync-worker-protocol';
 import { PAGE_LIMIT } from '../../app/catch-up-paging';
 const secret = fromHex('01'.repeat(32), 32), author = getPublicKey(secret), tier = 'ab'.repeat(16), endpoint = 'wss://relay.fixture.example', NOW = 1800000000;
 const event = finalizeEvent({ kind: 4460, created_at: NOW, tags: [['v', tier], ['c', '1']], content: 'opaque' }, secret);
@@ -23,6 +24,13 @@ function fixture(filter = query.filter) {
 }
 
 describe('finite facts parser', () => {
+  it('takes one to 32 counters, spelled as their tag spells them, and lets a fact with another counter through', () => {
+    const ask = (counters: unknown) => captureFactsQuery({ endpoint, filter: { ...query.filter, '#c': counters as string[] } }), many = (n: number) => Array.from({ length: n }, (_, i) => String(i + 1));
+    expect(ask(['7', '8'])?.filter).toEqual({ ...query.filter, '#c': ['7', '8'] }); expect(ask(many(32))?.filter['#c']).toHaveLength(32);
+    for (const bad of [[], many(33), ['0'], ['01'], ['1', '1'], [1], [''], undefined, null]) expect([bad, ask(bad), validFiniteFactFilter({ ...query.filter, '#c': bad })]).toEqual([bad, null, false]);
+    expect(validFiniteFactFilter({ ...query.filter, '#c': many(32) })).toBe(true);
+    expect(parseFactsFrame(JSON.stringify(['EVENT', 'q', event]), ask(['7'])!.filter, 'q')).toMatchObject({ kind: 'event' });
+  });
   it('owns IDs, authors and tiers before later primitive getters can mutate the arrays', () => {
     const ids = [event.id], authors = [author], tiers = [tier];
     const filter = { kinds: [4460] as const, authors, '#v': tiers, ids, get limit() { ids[0] = 'ff'.repeat(32); authors[0] = 'ee'.repeat(32); tiers[0] = 'dd'.repeat(16); return 128; } };
@@ -292,6 +300,20 @@ describe('spec 05 §6 live subscriptions and device wraps', () => {
     expect(parseFactsFrame(JSON.stringify(['EVENT', 's', other]), filter, 's')).toMatchObject({ kind: 'event', wire: wireJson(other) });
     expect(parseFactsFrame(JSON.stringify(['EVENT', 's', event]), { ...filter, ids: [other.id], limit: 1 }, 's').kind).toBe('invalid');
     expect(parseFactsFrame(JSON.stringify(['EVENT', 's', wrap]), filter, 's').kind).toBe('invalid');
+  });
+  it('captures the closed filter for notices of removals, by author alone, and stops at nothing a removed device can publish (spec 05 §6)', async () => {
+    const { validSyncFilter } = await import('./sync-worker-protocol'), at = (o: object, key = secret) => finalizeEvent({ kind: 4470, created_at: NOW, tags: [], content: 'opaque', ...o }, key), frame = (row: object) => JSON.stringify(['EVENT', 's', row]);
+    const filter = { kinds: [4470] as const, authors: [author, device], limit: 32 };
+    for (const good of [filter, { ...filter, since: 0 }, { ...filter, since: 5, until: NOW }]) { expect(captureSyncQuery({ endpoint, filter: good })).toEqual({ endpoint, filter: good }); expect(validSyncFilter(good)).toBe(true); }
+    for (const bad of [{ ...filter, authors: [] }, { ...filter, authors: [author, author] }, { ...filter, authors: ['A'.repeat(64)] }, { ...filter, authors: Array(2049).fill(0).map((_, n) => n.toString(16).padStart(64, '0')) }, { ...filter, '#v': [tier] }, { ...filter, '#p': [device] },
+      { ...filter, ids: [event.id] }, { ...filter, limit: 257 }, { ...filter, limit: 0 }, { ...filter, since: 6, until: 5 }, { ...filter, since: -1 }, { kinds: [4470], limit: 32 }, { ...filter, kinds: [4470, 4460] }]) {
+      expect(captureSyncQuery({ endpoint, filter: bad as unknown as typeof filter })).toBeNull(); expect(validSyncFilter(bad)).toBe(false);
+    }
+    // Whatever stands in one of a device asked for: with tags, of another length, empty. The page judges it, and what lies below it is read.
+    for (const row of [at({}), at({ tags: [['p', device]] }), at({ content: '' })]) for (const live of [false, true]) expect(parseFactsFrame(frame(row), filter, 's', { live })).toMatchObject({ kind: 'event', wire: wireJson(row) });
+    for (const row of [at({}, fromHex('05'.repeat(32), 32)), at({ kind: 4460 }), wrap]) expect(parseFactsFrame(frame(row), filter, 's').kind).toBe('invalid');
+    expect(parseFactsFrame(frame(at({})), query.filter, 's').kind).toBe('invalid');
+    expect(parseFactsFrame(frame(at({})), { ...filter, until: NOW - 1 }, 's').kind).toBe('invalid'); expect(parseFactsFrame(frame(at({})), { ...filter, until: NOW - 1 }, 's', { live: true }).kind).toBe('other');
   });
   it('drops an event outside a live REQ\'s window instead of ending the subscription; a finite query stays strict', () => {
     const wraps = { kinds: [1059] as const, '#p': [device] as [string], limit: 64, since: NOW };

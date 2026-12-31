@@ -172,6 +172,13 @@ class Shell {
     const app = this.canStartSetup(); if (!app) return Promise.resolve();
     return this.activateSetup({ kind: 'child-camera', entry: app.deviceSetup.childCamera(), value: null, clock: app.deviceSetup.clock, timers: app.timers, failed: false, error: null });
   }
+  /** What has to be so before a set-up code is asked for (02 §3), while the family's sync still runs: opening the set-up stops it. Null once `signal` ends it. */
+  async readyForDeviceSetupSource(signal: AbortSignal): Promise<Awaited<ReturnType<typeof import('../../app/ready-for-new-device')['readyForNewDevice']>>> {
+    const app = this.canStartSetup(), session = this.snap.session;
+    try { if (app && session) return await (await import('../../app/ready-for-new-device')).readyForNewDevice(session, { clock: app.deviceSetup.clock, timers: app.timers }, signal); }
+    catch { /* the session closed meanwhile, or a part of the app is missing: no set-up is opened */ }
+    return signal.aborted ? null : { ready: false, reason: 'not-yet' };
+  }
   startDeviceSetupSource(): Promise<void> {
     const app = this.canStartSetup(); if (!app) return Promise.resolve();
     return this.activateSetup({ kind: 'source', entry: app.deviceSetup.source(), value: null, deliveryAvailable: app.deviceSetup.sourceDeliveryAvailable(), clock: app.deviceSetup.clock, timers: app.timers, failed: false, error: null });
@@ -274,10 +281,10 @@ class Shell {
   /** A setup was removed some other way (a sign-in given up): the person is still told to disconnect it in My Signet. */
   rememberDisconnect = (shortNpub: string | null): Promise<void> => this.app?.controller.rememberDisconnect(shortNpub) ?? Promise.resolve();
   /** Pairs the open profile with its signer again (spec 01 §2). Null when no session is open. */
-  pairAgain = async (mode: SignInMode, hooks: Omit<SignInHooks, 'signal'>, signal: AbortSignal): Promise<PairAgainResult | null> => {
+  pairAgain = async (mode: SignInMode, hooks: Omit<SignInHooks, 'signal'>, signal: AbortSignal, replace = false): Promise<PairAgainResult | null> => {
     const app = this.app, session = this.snap.session;
     if (!app || !session) return null;
-    return session.pairAgain(await app.setup.pairAgainPorts(mode, hooks), signal);
+    return session.pairAgain(await app.setup.pairAgainPorts(mode, hooks), signal, { replace });
   };
   /** The person has confirmed moving away from a My Signet that has gone (spec 01 §2). The session clears only the link, and refuses if the signer is back. */
   releaseNip55Link = (): Promise<ReleaseNip55Result | null> => this.snap.session?.releaseNip55Link() ?? Promise.resolve(null);
@@ -313,6 +320,10 @@ class Shell {
   }
   /** A profile's KeyStore object, for the app lock's change, biometric and turn-off (spec 15 §4). Null before the shell has started. */
   keyStore = (profileId: string): ReturnType<App['keyStore']> | null => this.app?.keyStore(profileId) ?? null;
+  /** What a change of a profile's lock takes, so that two tabs never make one at once (spec 15 §4). Null before the shell has started. */
+  get lockChange(): App['lockChange'] | null {
+    return this.app?.lockChange ?? null;
+  }
   /** Desktop app only: where the profile's keys are wrapped (spec 14 §5); null elsewhere. */
   keyWrapping = (profileId: string): ReturnType<App['keyWrapping']> => this.app?.keyWrapping(profileId) ?? null;
   /** The family flows' ports with the screens' confirmation dialog and the child-pairing address (spec 15 §3). Null before the shell has started. */
@@ -336,6 +347,8 @@ class Shell {
 
   /** Marks an editor open until the returned function is called. Editors (log, plan) call this so nothing replaces the page under them (spec 14 §7). */
   beginEditing = (): (() => void) => this.app?.controller.beginEditing() ?? (() => undefined);
+  /** Calls `fn` shortly before the app locks in the background, until the returned function is called. The lock does not wait for it. */
+  onLockSoon = (fn: () => void): (() => void) => this.app?.controller.onLockSoon(fn) ?? (() => undefined);
 
   /** A navigation the app starts itself: it waits while an editor is open. A person's own click is not routed through here. */
   navigate(href: string, opts: { replaceState?: boolean } = {}): void {

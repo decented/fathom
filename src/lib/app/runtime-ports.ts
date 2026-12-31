@@ -1,6 +1,6 @@
 import type { EndpointCodec } from '../core/sync/outbox';
 import type { OutboxTransportAttachment } from './outbox-driver';
-import type { RuntimeNetworkTransport } from './runtime-outbox';
+import type { RuntimeNetworkTransport, RuntimeOutboxLease } from './runtime-outbox';
 import type { ClientKey, Clock, DeviceKey, Fathom, IdentitySigner, KeyStore, Locks, Rng, Store } from '../core';
 import type { DeviceDb } from './device-db';
 import type { ProfileRow } from './profiles';
@@ -73,7 +73,21 @@ export interface OpenProfileOptions {
  * its unlocked KeyStore and device key, and its signer through the session's lane (spec 15 §3 Sessions). Handed to `addHostPending` bodies only;
  * the device key is the session's own and is zeroed when it closes, so a body must not keep it.
  */
+/** What a removal may ask of the relays (spec 02 §4, 04 §6), in mode 2. Absent where the Runtime has no sync transport, so nothing to read with. */
+export interface FamilySync {
+  /** Whether the family has been read since this session opened, or last lost its relays: the one rule this device's own keys wait behind (04 §5). `behind`: the devices whose own facts have no end. */
+  familyRead(): { readonly read: boolean; readonly behind: readonly string[]; readonly part: readonly string[] };
+  /** One page of family facts from one relay. */
+  receive: RuntimeOutboxLease['receive'];
+  clock: Clock;
+  schedule: Timers['schedule'];
+  /** The flows that wait look again now. */
+  recheck(): void;
+}
+
 export interface SessionHost {
+  /** Set by the Runtime for the flows it runs. */
+  sync?: FamilySync;
   profile: ProfileRow;
   /** The current session; throws once the session is closed. */
   fathom(): Fathom;

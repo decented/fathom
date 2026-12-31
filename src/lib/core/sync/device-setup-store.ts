@@ -1,4 +1,5 @@
 import { DEVICE_SETUP_INDEX_META_NAME, DEVICE_SETUP_META_PREFIX, isSealedMetaName } from '../keys/meta-seal';
+import type { VerifyCache } from '../events/event';
 import type { OpeningScope } from '../opening';
 import type { Store } from '../store/store';
 import { isPlainObject } from '../facts/content';
@@ -7,6 +8,14 @@ import { createDeviceSetupMetadata, DEVICE_SETUP_ENTRY_MAX_SEALED_CHARS, DEVICE_
 import { wireBytes } from './record-wrap';
 
 export const DEVICE_SETUP_MAX_READS = 8192;
+/** What one operation may read and open in all. */
+export interface DeviceSetupReadLimits { readonly reads: number; readonly bytes: number }
+const ORDINARY_LIMITS: DeviceSetupReadLimits = Object.freeze({ reads: DEVICE_SETUP_MAX_READS, bytes: DEVICE_SETUP_OPEN_MAX_BYTES });
+/** For an operation that reads a new device's whole image row by row: a Receive, an opening of the unfinished set-up, or its removal. A Receive onto a store that already has the packet reads each row
+ * and its metadata, then each wire again as it arrives, then each row and its metadata of the image that would result: five reads for each of the 16,384 rows an image may hold, and the packet's 8 MiB
+ * three times over. What a Receive reads beside its rows (metadata, envelopes, barriers) is within one ordinary allowance on top. Keys and journals are
+ * counted apart, by their own ordinary allowance. */
+export const DEVICE_SETUP_IMAGE_LIMITS: DeviceSetupReadLimits = Object.freeze({ reads: 5 * 16384 + DEVICE_SETUP_MAX_READS, bytes: 3 * DEVICE_SETUP_OPEN_MAX_BYTES + DEVICE_SETUP_OPEN_MAX_BYTES });
 function invalid(): never { throw new DeviceSetupMetadataError('invalid-local-state'); }
 function large(): never { throw new DeviceSetupMetadataError('scope-too-large'); }
 type Codec = ReturnType<typeof createDeviceSetupMetadata>;
@@ -19,14 +28,18 @@ const budgetOf = (reads: DeviceSetupReads): ReadBudget => { const value = readBu
 export class DeviceSetupReads {
   private failed = false;
   private readonly pending = new Set<Promise<unknown>>();
-  constructor(private readonly store: Pick<Store, 'meta' | 'metaNames'>, private readonly scope: OpeningScope, private readonly current: () => void) { readBudgets.set(this, { admitted: 0, opened: 0 }); }
+  /** Signature checks this operation has passed, `id:pubkey:sig` (05 §4). An operation proves the same rows several times over: every pass recomputes each id, and only the
+   * Schnorr check is not made twice. It holds no plaintext and no key, so it says nothing about what a trial could open. */
+  readonly verified: VerifyCache = new Set();
+  constructor(private readonly store: Pick<Store, 'meta' | 'metaNames'>, private readonly scope: OpeningScope, private readonly current: () => void,
+    private readonly limits: DeviceSetupReadLimits = ORDINARY_LIMITS) { readBudgets.set(this, { admitted: 0, opened: 0 }); }
 
   check(): void { this.scope.check(); this.current(); this.scope.check(); if (this.failed) invalid(); }
   readonly charge = (bytes: number): void => {
     this.check();
     if (!Number.isSafeInteger(bytes) || bytes < 0) invalid();
     const budget = budgetOf(this);
-    if (bytes > DEVICE_SETUP_OPEN_MAX_BYTES - budget.opened) { this.failed = true; large(); }
+    if (bytes > this.limits.bytes - budget.opened) { this.failed = true; large(); }
     budget.opened += bytes;
   };
 
@@ -48,7 +61,7 @@ export class DeviceSetupReads {
   private run<T>(start: () => T | PromiseLike<T>, adopt?: (value: T) => (() => Promise<void> | undefined)): Promise<T> {
     this.check();
     const budget = budgetOf(this);
-    if (budget.admitted >= DEVICE_SETUP_MAX_READS) { this.failed = true; large(); }
+    if (budget.admitted >= this.limits.reads) { this.failed = true; large(); }
     budget.admitted++;
     // Registration precedes provider code, including method lookup inside start.
     const raw = Promise.resolve().then(() => { this.check(); return start(); });

@@ -5,6 +5,7 @@ import { type Page, expect, test } from '@playwright/test';
 import { createAppOrigin } from '../e2e/fixtures/app-origin';
 import { createBlossomServer } from '../e2e/fixtures/blossom-server';
 import { tempDir } from '../e2e/fixtures/exports';
+import { deviceKeys } from '../e2e/fixtures/two-device';
 import { createRelay } from '../e2e/fixtures/relay';
 import { makeSyncFamilyFixture } from '../e2e/fixtures/sync-family';
 import { exportToFile, nav, png, writeEntry } from '../e2e/helpers';
@@ -77,13 +78,12 @@ test('mode 2 on the Android app: entries and photos both ways with a browser dev
 
     const dir = tempDir('android-device');
     mkdirSync(dir, { recursive: true });
-    const { path: seed } = await makeSyncFamilyFixture(dir, 'seed.fathom', { relays: relays.map((r) => r.endpoint), media: [blossom.origin], otherDevice: keys[0]!, facts: 2 });
+    const { path: seed } = await makeSyncFamilyFixture(dir, 'seed.fathom', { relays: relays.map((r) => r.endpoint), media: [blossom.origin], listed: [{ device: (await deviceKeys(a))[0]!, label: 'Laptop' }, { device: keys[0]!, label: 'Phone' }], facts: 2 });
     const [chooser] = await Promise.all([a.waitForEvent('filechooser'), a.getByRole('button', { name: 'Choose your file' }).click()]);
     await chooser.setFiles(seed);
     await a.getByRole('button', { name: 'Restore', exact: true }).click();
+    await a.getByRole('button', { name: 'Restore it', exact: true }).click(); // how old the backup is (05 §9)
     await expect(a.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
-    await a.getByRole('dialog').getByRole('button', { name: 'List the device' }).click({ timeout: 60_000 });
-    await expect(a.getByRole('dialog')).toHaveCount(0);
     const fromA = await exportToFile(a, dir);
 
     // The phone restores A's export through Android's document picker.
@@ -95,7 +95,7 @@ test('mode 2 on the Android app: entries and photos both ways with a browser dev
     await phone.pick(basename(fromA));
     await phone.run(`await desk.until(() => /\\.fathom \\(/.test(desk.text()), 'the chosen file', 30000); return true;`);
     shots.push(phone.screenshot('02-phone-restore-chosen'));
-    await phone.run(`await desk.click('button', /^\\s*Restore\\s*$/);
+    await phone.run(`await desk.click('button', /^\\s*Restore\\s*$/); await desk.click('button', /^\\s*Restore it\\s*$/);
       await desk.until(() => [...document.querySelectorAll('h1')].some((h) => /^Today/.test(h.textContent)), 'Today', 180000);
       await desk.until(() => !/Finishing your restore|could not be finished/.test(desk.text()), 'the restore recovery', 90000); return true;`, 300_000);
 

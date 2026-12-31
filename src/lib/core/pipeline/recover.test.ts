@@ -12,9 +12,9 @@ import { type DeviceKey, newDeviceKey, readFactTags } from '../events/fact-event
 import { parseWire, wireJson } from '../events/wire';
 import { deviceItemId } from '../facts/fields';
 import { itemKey } from '../model/model';
-import { rootKeyName } from '../keys/keyring';
+import { epochIndexName, epochKeyName, rootKeyName, rootsIndexName } from '../keys/keyring';
 import { buildRootLock } from '../keys/root-lock';
-import { rootFingerprint } from '../keys/vault';
+import { epochId, rootFingerprint, tierKey } from '../keys/vault';
 import { type Clock, type IdentitySigner, inProcessLocks, insecureSeededRng, type KeyStore, memoryKeyStore } from '../ports';
 import { readSealedMeta } from '../keys/meta-seal';
 import { type Fathom, openFathom } from '../session';
@@ -216,8 +216,8 @@ describe('recover (spec 02 §2 case 2, 05 §9, 16 §2)', () => {
     const clock = movingClock();
     const fathom = await open(store, keyStore, device, mum.pubkey, clock);
     expect((await restore({ file, signer: signer(), fathom, store, anchor: mum.pubkey, familyId: o.s.fx.familyId, keyStore })).ok).toBe(true);
-    // Without the replaced key named there is nothing the record lists that is still bound: nothing to do.
-    expect(await recover(fathom, { signer: signer() })).toEqual({ ok: false, reason: 'nothing-to-recover' });
+    // Where it isn't named as replaced it is another device of the person that counts, which the caller is told of (spec 02 §2 "Another device").
+    expect(await fathom.recover(signer(), { asked: [] })).toEqual({ ok: false, reason: 'waiting-for-signer', moved: true, unasked: [n1.device.pubkey] });
     expect(await recover(fathom, { signer: signer(), replaces: ['nope'] })).toEqual({ ok: false, reason: 'invalid-replaces' });
     expect(await recover(fathom, { signer: signer(), replaces: [n1.device.pubkey, mumPhone] })).toEqual({ ok: true, removed: [n1.device.pubkey] });
 
@@ -631,6 +631,197 @@ describe('recover (spec 02 §2 case 2, 05 §9, 16 §2)', () => {
     expect((await store.deletedRows()).map((d) => d.id)).toEqual([erased.id]);
   });
 
+  describe('where the newest version of the family record came without the fact that carries it (spec 02 §2, 05 §3)', () => {
+    /** Dad's new key, and one from an earlier restore. */
+    const NEW = newDeviceKey(insecureSeededRng('dad-new-key')), EARLIER = newDeviceKey(insecureSeededRng('dad-earlier-key')), LAPTOP = newDeviceKey(insecureSeededRng('dad-laptop-key'));
+    const ROOM = 1_048_576, STEP = 4_294_967_296;
+    /**
+     * Mum and dad, sync on throughout. Dad's file was made, then mum writes a good deal that dad's devices never see, and a new version of the family record. It comes to dad as a message to his identity; the
+     * fact that carries it doesn't. `old`: what dad's phone writes last, before the file. `earlier`: what a key of an earlier restore writes, before mum does. `laptop`: dad had one, which a version in between lists
+     * and the newest doesn't, and who removed it.
+     */
+    async function world(o: { old?: (s: ReturnType<typeof scenario>) => void; earlier?: (s: ReturnType<typeof scenario>, version: number) => void; laptop?: 'the identity' | 'another device' | 'nobody yet'; /** The newest version lists that earlier key too. */ earlierListed?: true } = {}) {
+      const s = scenario({ earlier: { key: EARLIER, owner: 'dad' }, laptop: { key: LAPTOP, owner: 'dad' } });
+      s.standardFamily();
+      const { mum, dad } = s.fx.people;
+      const carries = (record: VerifiedEvent, op: 'create' | 'edit') => s.fact('mumPhone', 'mum', 'family', { type: 'family', item: FAM, op, set: { record } });
+      s.fx.recordEvents.forEach((record, n) => carries(record, n === 0 ? 'create' : 'edit'));
+      if (o.laptop) {
+        s.bindChild('dadPhone', LAPTOP);
+        const now = JSON.parse(s.fx.recordEvents.at(-1)!.content) as { version: number; devices: Record<string, string[]> };
+        for (const devices of [{ ...now.devices, [dad.pubkey]: [...now.devices[dad.pubkey]!, LAPTOP.pubkey] }, now.devices]) {
+          s.fx.recordEvents.push(s.fx.signAs('mum', { kind: 4464, created_at: 1_700_000_100, tags: [], content: JSON.stringify({ ...now, version: s.fx.recordEvents.length + 1, devices }) }));
+          carries(s.fx.recordEvents.at(-1)!, 'edit');
+        }
+        if (o.laptop === 'the identity') s.removeByIdentity('dadPhone', LAPTOP, 'dad', '0'); else if (o.laptop === 'another device') s.removeByDevice('dadPhone', LAPTOP, '0');
+        s.batch('dadPhone');
+      }
+      s.batch('mumPhone');
+      o.old?.(s);
+      const last = JSON.parse(s.fx.recordEvents.at(-1)!.content) as { version: number; devices: Record<string, string[]> }, file = [...s.events];
+      o.earlier?.(s, last.version + 1);
+      const byEarlier = s.events.slice(file.length);
+      for (let k = 0; k < 9; k++) s.fact('mumPhone', 'mum', 'private', { type: 'entry', item: `a${k}`.repeat(16), op: 'create', set: { date: '2026-01-01', mode: 'write', text: 'mum private' } });
+      s.fx.recordEvents.push(s.fx.signAs('mum', { kind: 4464, created_at: 1_700_000_200, tags: [], content: JSON.stringify({ ...last, version: last.version + 1, ...(o.earlierListed ? { devices: { ...last.devices, [dad.pubkey]: [...last.devices[dad.pubkey]!, EARLIER.pubkey] } } : {}) }) }));
+      carries(s.fx.recordEvents.at(-1)!, 'edit');
+      s.batch('mumPhone');
+
+      const clock = movingClock();
+      const opened = async (device: DeviceKey, person: string, events: VerifiedEvent[], vaults: ('mum' | 'dad' | 'sam')[], tiers: ('mum' | 'dad')[]) => {
+        const store = memoryStore(), keyStore = memoryKeyStore();
+        for (const v of vaults.map((name) => s.fx.vaults[name])) {
+          await keyStore.put(rootKeyName(v.vaultId, rootFingerprint(v.root)), fromHex(v.root, 32));
+          await keyStore.put(rootsIndexName(v.vaultId), new TextEncoder().encode(JSON.stringify([rootFingerprint(v.root)])));
+        }
+        for (const v of tiers.map((name) => s.fx.vaults[name])) {
+          const tier = v.tiers.family!, epoch = epochId(1, v.root);
+          await keyStore.put(epochKeyName(tier, epoch), tierKey(v.root, epoch, tier));
+          await keyStore.put(epochIndexName(tier), new TextEncoder().encode(JSON.stringify([epoch])));
+        }
+        await store.commit({
+          events: { put: events.map((e) => rowOf(e, e.pubkey === device.pubkey)) },
+          meta: await sealedMeta(keyStore, { [META.anchor]: mum.pubkey, [META.familyId]: s.fx.familyId, [META.records]: JSON.stringify(s.fx.recordEvents.map(wireJson)) }),
+        });
+        return { store, fathom: await open(store, keyStore, device, person, clock) };
+      };
+      /** Dad's new phone from `events`, recovered; then mum's phone, which has everything. */
+      const restoredFrom = async (events: VerifiedEvent[], o: { opens?: boolean; replaces?: string[]; who?: 'mum' | 'dad' } = {}) => {
+        const who = o.who ?? 'dad', phone = await opened(NEW, s.fx.people[who].pubkey, events, [who, 'sam'], o.opens ? ['mum', 'dad'] : [who]);
+        const said = await recover(phone.fathom, { signer: fakeSigner({ key: s.fx.people[who].key }), ...(o.replaces ? { replaces: o.replaces } : {}) });
+        const wrote = (await phone.store.readAll()).events.filter((e) => e.author === NEW.pubkey).map((e) => verifySignedEvent(parseWire(e.wire))!);
+        const other = who === 'dad' ? 'mum' : 'dad', seen = (await opened(s.fx.devices[`${other}Phone`], s.fx.people[other].pubkey, [...s.events, ...wrote], ['mum', 'dad', 'sam'], ['mum', 'dad'])).fathom.snapshot()!.ledger;
+        const mine = phone.fathom.snapshot()!.ledger, names = mine.facts.get(mine.devices.get(NEW.pubkey)!.bindingFactId)!.content.set!.record_version, newest = s.fx.recordEvents.length;
+        return { said, mine, seen, names, newest, first: Number(mine.devices.get(NEW.pubkey)!.bindingL), wrote: wrote.filter((e) => e.kind === 4460).map((e) => e.id) };
+      };
+      const { mumPhone, dadPhone } = s.fx.devices;
+      return { s, file, byEarlier, dad: dad.pubkey, mum: mum.pubkey, dadPhone: dadPhone.pubkey, mumPhone: mumPhone.pubkey, opened, restoredFrom, everything: () => opened(mumPhone, mum.pubkey, s.events, ['mum', 'dad', 'sam'], ['mum', 'dad']) };
+    }
+
+    it.each([['opens', true], ['does not open yet', false]] as const)('the restored phone is bound for whoever has that fact, where the managing guardian\'s family tier %s', async (_how, opens) => {
+      const w = await world(), r = await w.restoredFrom(w.file, { opens });
+      expect(r.said).toEqual({ ok: true, removed: [w.dadPhone] });
+      expect([...r.seen.conflicts]).toEqual([]);
+      expect(r.seen.devices.get(NEW.pubkey)).toMatchObject({ person: w.dad, selfBound: true, cut: null });
+      expect(r.seen.devices.get(w.dadPhone)?.by).toBe('identity');
+      expect(r.wrote.map((id) => r.seen.status.get(id))).toEqual(r.wrote.map(() => ({ kind: 'accepted' })));
+    });
+
+    it('leaves room only where it can name no version whose place it knows: otherwise the next place is one further, as for every other save', async () => {
+      const w = await world({ laptop: 'another device' }), named = await world(), high = (ledger: { openedHighWater: string }) => Number(ledger.openedHighWater);
+      // Every version whose place it could know has a device of his, there or later, that only another device removed.
+      const without = high((await w.opened(NEW, w.dad, w.file, ['dad', 'sam'], ['dad'])).fathom.snapshot()!.ledger), all = high((await w.opened(NEW, w.dad, w.s.events, ['dad', 'sam'], ['mum', 'dad'])).fathom.snapshot()!.ledger);
+      expect((await w.restoredFrom(w.file)).first).toBe(without + ROOM + 1);
+      expect((await w.restoredFrom(w.s.events, { opens: true })).first).toBe(all + 1);
+      // A version whose place is known is as good without the room: nothing that isn't here can lie between.
+      const known = high((await named.opened(NEW, named.dad, named.file, ['dad', 'sam'], ['mum', 'dad'])).fathom.snapshot()!.ledger);
+      expect((await named.restoredFrom(named.file, { opens: true })).first).toBe(known + 1);
+    });
+
+    // The managing guardian's phone goes on from the highest place it has seen, so both are far ahead, or only the old phone, whose last facts never came to it.
+    it.each([['half a step ahead, and the managing guardian after it', STEP / 2, true], ['a whole step ahead, alone', STEP, false]] as const)('stays within one step of everything it is measured against: the old phone wrote %s', async (_how, by, followed) => {
+      const w = await world({ old: (s) => {
+        s.ahead(by - 1);
+        s.fact('dadPhone', 'dad', 'family', { type: 'entry', item: '1c'.repeat(16), op: 'create', set: { date: '2026-01-01', mode: 'write', text: 'far ahead' } });
+        if (!followed) s.ahead(-by);
+      } }), r = await w.restoredFrom(w.file);
+      expect(r.said).toEqual({ ok: true, removed: [w.dadPhone] });
+      expect(r.first).toBeLessThanOrEqual(STEP);
+      expect([...r.seen.conflicts]).toEqual([]);
+      expect(r.wrote.map((id) => r.seen.status.get(id))).toEqual(r.wrote.map(() => ({ kind: 'accepted' })));
+    });
+
+    // ---- the restored phone can't know how far on the newest version is: it names an earlier one, whose place it knows
+
+    /** A phone writes a fact far ahead, and the managing guardian's goes on from there. */
+    const farAhead = (by: 'dadPhone' | 'mumPhone' = 'dadPhone', followed = true) => (s: ReturnType<typeof scenario>): void => {
+      s.ahead(STEP - 200);
+      s.fact(by, by === 'dadPhone' ? 'dad' : 'mum', 'family', { type: 'entry', item: '1c'.repeat(16), op: 'create', set: { date: '2026-01-01', mode: 'write', text: 'far ahead' } });
+      if (!followed) s.ahead(200 - STEP);
+    };
+    const everybodyBinds = (r: { seen: Awaited<ReturnType<Awaited<ReturnType<typeof world>>['restoredFrom']>>['seen']; wrote: string[] }, person: string, not: string[] = []): void => {
+      expect([...r.seen.conflicts].filter((d) => d !== EARLIER.pubkey)).toEqual([]);
+      expect(r.seen.devices.get(NEW.pubkey)).toMatchObject({ person, selfBound: true, cut: null });
+      expect(r.wrote.map((id) => r.seen.status.get(id)!.kind).filter((kind) => kind !== 'accepted')).toEqual(not);
+    };
+
+    it('names the newest version where that version\'s place is known, however far on, and an earlier one where it isn\'t', async () => {
+      const near = await world(), far = await world({ old: farAhead() });
+      for (const [w, events, opens, names] of [[near, near.s.events, true, 3], [far, far.s.events, true, 3], [near, near.file, true, 2], [near, near.file, false, 1]] as const) { const r = await w.restoredFrom(events, { opens }); expect([r.names, r.newest]).toEqual([names, 3]); everybodyBinds(r, w.dad); }
+    });
+
+    it('is bound where the restored phone never got the fact far ahead, and so can\'t tell', async () => {
+      const w = await world({ old: farAhead() }), without = w.file.slice(0, -1); expect([w.file.at(-1)!.pubkey, w.file.length - without.length]).toEqual([w.dadPhone, 1]);
+      for (const opens of [false, true]) { const r = await w.restoredFrom(without, { opens }); expect(r.said).toEqual({ ok: true, removed: [w.dadPhone] }); expect(r.names).toBeLessThan(r.newest); expect(r.first).toBeLessThan(ROOM); everybodyBinds(r, w.dad); }
+    });
+
+    it.each([['no version that lists him opens there: the last one before his first device', false, 1], ['the versions in the file open there: the last of those', true, 2]] as const)('is bound for the others after a fact far ahead, and the managing guardian after it; %s', async (_what, opens, names) => {
+      const w = await world({ old: farAhead() }), r = await w.restoredFrom(w.file, { opens });
+      expect(r.said).toEqual({ ok: true, removed: [w.dadPhone] });
+      expect([r.names, r.newest]).toEqual([names, 3]);
+      everybodyBinds(r, w.dad);
+      expect(r.seen.devices.get(w.dadPhone)?.by).toBe('identity');
+    });
+
+    it('so is the managing guardian\'s own restored phone', async () => {
+      const w = await world({ old: farAhead('mumPhone') }), r = await w.restoredFrom(w.file, { who: 'mum' });
+      expect(r.said).toEqual({ ok: true, removed: [w.mumPhone] });
+      expect([r.names, r.newest]).toEqual([2, 3]);
+      everybodyBinds(r, w.mum);
+    });
+
+    it('never names a version from which on a device is listed that only another device removed: nobody would bind the phone', async () => {
+      // The managing guardian's phone never saw the fact far ahead, so the newest version does here.
+      const w = await world({ laptop: 'another device', old: farAhead('dadPhone', false) }), r = await w.restoredFrom(w.file);
+      expect(r.said).toMatchObject({ ok: true });
+      expect([r.names, r.newest]).toEqual([5, 5]);
+      everybodyBinds(r, w.dad);
+    });
+
+    it.each([['removed that device', 'the identity', false], ['removes that device in this same recovery', 'nobody yet', true]] as const)('does where the identity %s', async (_how, laptop, now) => {
+      for (const old of [undefined, farAhead()]) {
+        const w = await world({ laptop, ...(old ? { old } : {}) }), r = await w.restoredFrom(w.file);
+        expect(r.said).toEqual({ ok: true, removed: (now ? [w.dadPhone, LAPTOP.pubkey] : [w.dadPhone]).sort() });
+        expect([r.names, r.newest]).toEqual([1, 5]);
+        everybodyBinds(r, w.dad); expect(r.seen.devices.get(LAPTOP.pubkey)?.by).toBe('identity');
+      }
+    });
+
+    it('is bound beside a phone that is stuck from an earlier restore, from that phone\'s file', async () => {
+      const w = await world({ old: farAhead(), earlier: (s, version) => { s.ahead(200 - STEP); s.selfBind(EARLIER, version); s.removeByIdentity(EARLIER, 'dadPhone', 'dad', '0'); s.batch(EARLIER); s.ahead(STEP - 200); } });
+      expect([...(await w.everything()).fathom.snapshot()!.ledger.conflicts]).toEqual([EARLIER.pubkey]);
+      const r = await w.restoredFrom([...w.file, ...w.byEarlier], { replaces: [EARLIER.pubkey] });
+      expect(r.said).toMatchObject({ ok: true }); expect(r.names).toBeLessThan(r.newest);
+      everybodyBinds(r, w.dad); expect(r.seen.conflicts.has(NEW.pubkey)).toBe(false);
+    });
+
+    it.each([['the first phone\'s file', false], ['the second\'s', true]] as const)('is bound where a phone from an earlier restore is in use and still listed: it goes with the first, from %s', async (_from, own) => {
+      const w = await world({ old: farAhead(), earlierListed: true, earlier: (s, version) => { s.selfBind(EARLIER, version - 1); s.removeByIdentity(EARLIER, 'dadPhone', 'dad', '0'); s.batch(EARLIER); } });
+      expect((await w.everything()).fathom.snapshot()!.ledger.devices.get(EARLIER.pubkey)).toMatchObject({ selfBound: true, by: null });
+      const r = await w.restoredFrom(own ? [...w.file, ...w.byEarlier] : w.file, own ? { replaces: [EARLIER.pubkey] } : {});
+      expect(r.said).toMatchObject({ ok: true, removed: expect.arrayContaining([EARLIER.pubkey]) }); expect(r.names).toBeLessThan(r.newest);
+      // From the first phone's file it doesn't know that the second one had closed the first already: its own closing batch for that one is one too many.
+      everybodyBinds(r, w.dad, own ? [] : ['beyond-cut']); expect(r.seen.devices.get(EARLIER.pubkey)?.by).toBe('identity');
+    });
+
+    it.each([['the old phone\'s file', false], ['a file of the phone that is stuck', true]] as const)('a phone that nobody binds because its place was too early is freed by one more restore, from %s', async (_from, own) => {
+      const w = await world({ earlier: (s, version) => {
+        s.selfBind(EARLIER, version);
+        s.removeByIdentity(EARLIER, 'dadPhone', 'dad', '0');
+        s.fact(EARLIER, 'dad', 'family', { type: 'entry', item: '1d'.repeat(16), op: 'create', set: { date: '2026-01-01', mode: 'write', text: 'written on the stuck phone' } });
+        s.batch(EARLIER);
+      } });
+      expect([...(await w.everything()).fathom.snapshot()!.ledger.conflicts]).toEqual([EARLIER.pubkey]);
+      const r = await w.restoredFrom(own ? [...w.file, ...w.byEarlier] : w.file, own ? { replaces: [EARLIER.pubkey] } : {});
+      expect(r.said).toMatchObject({ ok: true });
+      expect(r.seen.devices.get(NEW.pubkey)).toMatchObject({ person: w.dad, selfBound: true, cut: null });
+      expect(r.seen.conflicts.has(NEW.pubkey)).toBe(false);
+      // What was written on the stuck phone isn't freed with it: only a phone restored from its file shows it.
+      expect(r.seen.status.get(w.byEarlier[3]!.id)).toEqual({ kind: 'parked', reason: 'binding-conflict' });
+      expect(r.mine.status.get(w.byEarlier[3]!.id)).toEqual(own ? { kind: 'accepted' } : undefined);
+      expect(r.wrote.map((id) => r.seen.status.get(id))).toEqual(r.wrote.map(() => ({ kind: 'accepted' })));
+    });
+  });
+
   it('dad\'s restored device keeps mum\'s imported rows past 30 days, though her phone is unbound here (spec 05 §6 step 3)', async () => {
     const { s, store, fathom, clock } = await dadRestored();
     const mumPhone = s.fx.devices.mumPhone.pubkey;
@@ -1032,6 +1223,7 @@ describe('recover (spec 02 §2 case 2, 05 §9, 16 §2)', () => {
     };
     const port: RecoveryPort = {
       device: n.device.pubkey,
+      epochHeld: () => true,
       person,
       rng: insecureSeededRng('fake-port'),
       nowSeconds: () => NOW,
@@ -1039,6 +1231,8 @@ describe('recover (spec 02 §2 case 2, 05 §9, 16 §2)', () => {
       queue,
       forget: async (ids) => void forgotten.push(...ids),
       locked: (fn) => fn(),
+      allRows: async () => { const all = await n.store.readAll(); return [...all.events, ...all.parked]; },
+      epochNow: () => null,
       factRows: async (author) => {
         const all = await n.store.readAll();
         return [...all.events, ...all.parked].filter((r) => r.author === author).flatMap((r) => {

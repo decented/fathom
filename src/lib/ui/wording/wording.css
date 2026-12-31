@@ -1,0 +1,24 @@
+/* The modal views of other wording and of what is still shared: as the app's questions are drawn, and able to scroll. */
+.wording-dialog {
+  --bar-top: 0px;
+  --bar-bottom: 0px;
+  width: min(40rem, 100vw - 24px);
+  max-width: calc(100vw - 24px);
+  max-height: calc(100% - 24px);
+  padding: min(1.25rem, 4vmin);
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+}
+.wording-dialog::backdrop {
+  background: rgb(0 0 0 / 0.5);
+}
+.wording-dialog h2 {
+  margin-top: 0;
+}
+.wording-dialog .close {
+  display: flex;
+  justify-content: flex-end;
+}

@@ -7,8 +7,12 @@ import { childTargetLimited } from './child-device-setup-target.svelte';
 // As the server renderer draws it (the repository has no DOM test environment; the hint stages and the presses are driven by test/e2e/child-device-scan.spec.ts).
 vi.mock('../../platform/browser/setup-network-status', () => ({ onSetupNetworkWaiting: () => () => {}, setupNetworkWaiting: () => false }));
 const { default: ChildTarget } = await import('./ChildDeviceSetupTarget.svelte');
-const childScreen = (state: object): string => render(ChildTarget, { props: { controller: { state: { phase: 'idle', words: null, hello: null, installing: false, error: null, ...state }, start: async () => {}, close: async () => {} } as never,
+const childScreen = (state: object): string => render(ChildTarget, { props: { controller: { state: { phase: 'idle', words: null, hello: null, installing: false, by: null, error: null, ...state }, start: async () => {}, close: async () => {} } as never,
   clock: { nowSeconds: () => 100 } as never, timers: { schedule: () => () => {} } as never } }).body;
+
+const { default: ChildSource } = await import('./ChildDeviceSetupSource.svelte');
+const guardianScreen = (state: object): string => render(ChildSource, { props: { name: 'Sam', controller: { state: { phase: 'idle', qr: null, words: null, held: null, relay: null, why: null, error: null, ...state }, start: async () => {}, close: async () => {} } as never,
+  clock: { nowSeconds: () => 100 } as never, timers: { schedule: () => () => {} } as never } }).body.replace(/&#39;/g, '’');
 
 // What the core issues for a child's device: the canonical payload, drawn in its compact form.
 const childWire = encodeDeviceSetupQr({ v: 1, type: 'fathom-child-device-setup', familyId: '01'.repeat(16), person: 'a'.repeat(64), manager: '03'.repeat(32), device: 'd'.repeat(64),
@@ -79,5 +83,44 @@ describe('a child\'s scan that ends without a usable code', () => {
     expect(childScreen({ phase: 'none', words, hello: 'failed' })).toContain('Send them again');
     expect(childScreen({ phase: 'receiving', words, hello: 'failed' })).not.toContain('Send them again');
     expect(childScreen({ phase: 'receiving', words, hello: 'failed', installing: true })).not.toContain('Send them again');
+  });
+});
+
+describe('a guardian\'s screen when a step of a child\'s set-up fails', () => {
+  const only = 'Only a guardian’s own device', servers = 'could not reach the family’s servers';
+  it.each([['other-tab', 'Fathom is open in another tab'], ['busy', 'several setup codes waiting'], ['not-ready', 'isn’t ready for this yet']])('no code (%s): the reason and Try again', (why, words) => {
+    const html = guardianScreen({ phase: 'not-started', why });
+    expect(html).toContain(words); expect(html).toContain('Try again'); expect(html).not.toContain(only); expect(html).not.toContain('Loading');
+  });
+  it('a confirmation that did not go through: Try again, and not only a guardian\'s device', () => {
+    const html = guardianScreen({ phase: 'not-confirmed', why: 'not-ready', words: ['a', 'b', 'c', 'd'] });
+    expect(html).toContain('isn’t ready for this yet'); expect(html).toContain('Try again'); expect(html).not.toContain(only);
+  });
+  it('setup data that could not be made ready says so, and only a failed transport names the servers', () => {
+    const html = guardianScreen({ phase: 'send-failed', why: 'not-prepared' });
+    expect(html).toContain('couldn’t be made ready on this device'); expect(html).not.toContain(servers); expect(html).toContain('Send the setup data again');
+    expect(guardianScreen({ phase: 'send-failed', why: 'other-tab' })).toContain('Fathom is open in another tab');
+    const failed = guardianScreen({ phase: 'send-failed', why: 'network' }); expect(failed).toContain(servers); expect(failed).toContain('Send the setup data again');
+  });
+  it('a new device that was removed meanwhile, and a family too large, are said as they are', () => {
+    expect(guardianScreen({ phase: 'refused', why: 'removed' })).toContain('it has been removed'); expect(guardianScreen({ phase: 'refused', why: 'too-large' })).toContain('holds too much');
+    expect(guardianScreen({ phase: 'refused', why: 'code-too-large' })).toContain('too long to fit in one setup code');
+    expect(guardianScreen({ phase: 'refused' })).toContain(only);
+  });
+});
+
+describe('a child\'s screen when receiving fails', () => {
+  const words = ['a', 'b', 'c', 'd'], screen = (state: object): string => childScreen({ words, ...state }).replace(/&#39;/g, '’');
+  it('data that could not be fetched is not told as data that has not arrived, and Receive stays', () => {
+    const html = screen({ phase: 'not-fetched' });
+    expect(html).toContain('couldn’t be fetched'); expect(html).not.toContain('No setup data arrived yet'); expect(html).toContain('>Receive setup data</button>'); expect(html).not.toContain('Receiving');
+  });
+  it('data that could not be saved says so, and Receive stays', () => {
+    const html = screen({ phase: 'not-saved' });
+    expect(html).toContain('couldn’t be saved on this device'); expect(html).toContain('>Receive setup data</button>'); expect(html).not.toContain('Setup has paused'); expect(html).not.toContain('Receiving');
+  });
+  it('a guardian\'s unfinished request names the guardian and what to do, and takes Receive away', () => {
+    const html = screen({ phase: 'being-made', by: 'Alex', words: null });
+    expect(html).toContain('Alex’s Fathom on this device'); expect(html).toContain('Open Alex’s Fathom'); expect(html).toContain('new code'); expect(html).not.toContain('already has a profile'); expect(html).not.toContain('>Receive setup data</button>');
   });
 });

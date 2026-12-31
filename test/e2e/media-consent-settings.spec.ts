@@ -11,6 +11,10 @@ for (const scheme of ['light', 'dark'] as const) test.describe('media consent in
   // stop or review (a family declines by naming no media servers). The fixture is a solo adult, so the words are the personal ones.
   test('says the family\'s media servers allow uploads and offers no stop or review', async ({ page }) => {
     await restoreFile(page, await makeStatusFixture(tempDir('media-review-settings-' + scheme), 'mode2'));
+    // None of its relays answers, so the restore waits, and goes on only after a yes (02 §2).
+    await page.getByRole('button', { name: 'Go on without it', exact: true }).click({ timeout: 60_000 });
+    await page.getByRole('button', { name: 'Yes, go on without it', exact: true }).click();
+    await expect(page.getByText(/until the restore is done|until it is done/)).toHaveCount(0, { timeout: 60_000 });
     await nav(page, '/settings'); await page.getByRole('navigation', { name: 'Settings sections', exact: true }).locator('a[href="/settings/sync"]').click();
     await expect(page.getByRole('heading', { name: 'Network sync', exact: true })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Media uploads', exact: true })).toBeVisible();
@@ -19,5 +23,12 @@ for (const scheme of ['light', 'dark'] as const) test.describe('media consent in
     assert.equal(await page.getByRole('button', { name: 'Stop media uploads', exact: true }).count(), 0, 'a profile cannot stop the family record\'s uploads');
     assert.equal(await page.getByRole('button', { name: 'Review media uploads', exact: true }).count(), 0);
     await expectNoSeriousViolations(page, 'Settings, Sync, media uploads (' + scheme + ')');
+  });
+  test('says nothing about media servers while the restore is finishing', async ({ page }) => {
+    await restoreFile(page, await makeStatusFixture(tempDir('media-review-finishing-' + scheme), 'mode2'));
+    await expect(page.getByRole('button', { name: 'Go on without it', exact: true })).toBeVisible({ timeout: 60_000 });
+    await nav(page, '/settings'); await page.getByRole('navigation', { name: 'Settings sections', exact: true }).locator('a[href="/settings/sync"]').click();
+    await expect(page.getByRole('heading', { name: 'Network sync', exact: true })).toBeVisible();
+    await expect(page.getByText(/You have not named any media servers/)).toHaveCount(0);
   });
 });

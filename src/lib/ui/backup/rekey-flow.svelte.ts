@@ -1,6 +1,7 @@
 import type { PendingCut } from '../../app/child-devices';
+import type { StaysRemovedList } from '../../app/confirm';
 import type { WillCut } from '../../core';
-import type { ChildPinRequest, RekeyResult, RekeyStep, UnescrowedChild } from '../../app/rekey';
+import type { ChildPinRequest, RekeyOptions, RekeyResult, RekeyStep, UnescrowedChild } from '../../app/rekey';
 import { findRekey, rekeyOf, rekeyRoute } from '../../app/rekey-state';
 import type { ProfileRow } from '../../app/profiles';
 import { shell } from '../shell/shell.svelte';
@@ -24,7 +25,7 @@ export type Phase =
   /** The new profile has the lock this re-key set: its PIN is asked for before the run goes on. */
   | { kind: 'new-pin'; wrong: boolean }
   | { kind: 'stopped'; failure: RekeyFailure }
-  | { kind: 'done'; unescrowed: UnescrowedChild[]; draftsLost: boolean; damaged: number; family: { resumed: number; undone: number }; cuts: PendingCut[]; willCut: WillCut[] }
+  | { kind: 'done'; unescrowed: UnescrowedChild[]; draftsLost: boolean; damaged: number; family: { resumed: number; undone: number; kept?: number }; cuts: PendingCut[]; willCut: WillCut[]; tell: StaysRemovedList }
   | { kind: 'cancelled'; npub: string | null };
 
 class RekeyFlow {
@@ -42,17 +43,22 @@ class RekeyFlow {
   pastCancel = $state(false);
   busy = $state(false);
 
+  /** The step the code on the screen was shown at. */
+  private uriStep: RekeyStep | null = null;
   private oldId = '';
   /** Whether the last run was "Finish anyway". */
   private finishing = false;
   /** The count the person agreed to carry on without in the last run, kept across the new lock's PIN detour (a stale count is harmless: the re-key compares it to the count it finds now). */
   private answered: number | undefined;
   private pin: string | undefined;
+  /** What the person has been told stays removed, kept in the same way. */
+  private told: { devices: string[]; hidden: number; lost?: number; removedHere?: true } | undefined;
   private controller: AbortController | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
 
   /** Reads the profile and any re-key already under way for it. */
   async load(id: string): Promise<void> {
+    if (this.oldId !== id) this.told = undefined;
     this.oldId = id;
     this.phase = { kind: 'loading' };
     const db = shell.db;
@@ -97,7 +103,11 @@ class RekeyFlow {
       if (db === null) return;
       void findRekey(db, this.oldId).then((r) => {
         const step = r ? (rekeyOf(r)?.step ?? null) : null;
-        if (step !== null) this.step = step;
+        if (step === null) return;
+        this.step = step;
+        // The work has moved on since the code was shown, so Signet has answered: a code still on the screen would be scanned again. A re-key carried on from a later step
+        // whose saved connection cannot be read shows a code at that step, and it stays until the step changes.
+        if (step !== 'pairing' && step !== this.uriStep) this.uri = null;
       });
     }, 700);
   }
@@ -131,6 +141,27 @@ class RekeyFlow {
     return this.go(this.finishing, false, count);
   }
 
+  /** After the `stay-removed` question (spec 02 §4): goes on, with those devices left removed. Anything more is asked about again. */
+  goOnRemoved(stay: readonly { device: string }[], hidden: number, lost = 0, removedHere = false): Promise<void> {
+    this.told = { devices: [...(this.told?.devices ?? []), ...stay.map((d) => d.device)], hidden, ...(lost > 0 ? { lost } : {}), ...(removedHere || this.told?.removedHere ? { removedHere: true as const } : {}) };
+    return this.go(this.finishing, false, this.answered);
+  }
+
+  /** The answer to the `child-device` question (spec 02 §2): the child still uses it, or it is removed too. The re-key keeps it; the next one is asked about on its own. */
+  answerChild(device: string, remove: boolean, hidden = 0): Promise<void> {
+    return this.go(this.finishing, false, this.answered, { childAnswer: { device, remove, ...(hidden > 0 ? { hidden } : {}) } });
+  }
+
+  /** The yes to the `own-device` question (spec 02 §2): the person no longer has that device of theirs. */
+  goneDevice(device: string, hidden = 0): Promise<void> {
+    return this.go(this.finishing, false, this.answered, { goneDevice: { device, ...(hidden > 0 ? { hidden } : {}) } });
+  }
+
+  /** The yes to going on without the relays the `relays` question named (spec 02 §2). */
+  goOnUnread(relays: readonly string[]): Promise<void> {
+    return this.go(this.finishing, false, this.answered, { acceptUnread: relays });
+  }
+
   /** "Finish anyway" (spec 15 §4), after the warning: the old profile's stray changes are discarded. */
   finishAnyway(): Promise<void> {
     return this.go(true);
@@ -142,7 +173,7 @@ class RekeyFlow {
     return this.go(this.finishing, false, this.answered);
   }
 
-  private async go(anyway: boolean, setAsideFamily = false, acceptDamaged?: number): Promise<void> {
+  private async go(anyway: boolean, setAsideFamily = false, acceptDamaged?: number, answer: Pick<RekeyOptions, 'childAnswer' | 'goneDevice' | 'acceptUnread'> = {}): Promise<void> {
     return shell.ordinary(async ordinarySignal => {
       if (this.busy) return;
       this.finishing = anyway;
@@ -158,12 +189,14 @@ class RekeyFlow {
       this.controller = new AbortController();
       this.startPolling();
       const opts = {
-        onUri: (u: string) => (this.uri = u),
+        onUri: (u: string) => { this.uri = u; this.uriStep = this.step; },
         signal: AbortSignal.any([ordinarySignal, this.controller.signal]),
         ...(shell.device ? { deviceLabel: shell.device.label, platform: shell.device.platform } : {}),
         ...(this.pin !== undefined ? { pin: this.pin } : {}),
         ...(setAsideFamily ? { setAsideFamily: true } : {}),
         ...(acceptDamaged !== undefined ? { acceptDamaged } : {}),
+        ...(this.told !== undefined ? { acceptStay: this.told } : {}),
+        ...answer,
       };
       let result: RekeyResult;
       try {
@@ -186,7 +219,7 @@ class RekeyFlow {
     this.pin = undefined;
     await shell.refreshSetups();
     if (result.ok) {
-      this.phase = { kind: 'done', unescrowed: result.unescrowed, draftsLost: result.draftsLost, damaged: result.damaged, family: result.family, cuts: result.cuts, willCut: result.willCut };
+      this.phase = { kind: 'done', unescrowed: result.unescrowed, draftsLost: result.draftsLost, damaged: result.damaged, family: result.family, cuts: result.cuts, willCut: result.willCut, tell: result.tell };
       return;
     }
     if (result.reason === 'needs-pin') {
@@ -240,6 +273,7 @@ class RekeyFlow {
       };
       const onAbort = (): void => settle(null);
       signal.addEventListener('abort', onAbort, { once: true });
+      this.uri = null;
       this.ask = { kind: 'child-pin', request, resolve: settle };
     });
   }
@@ -255,6 +289,7 @@ class RekeyFlow {
       };
       const onAbort = (): void => settle(null);
       signal.addEventListener('abort', onAbort, { once: true });
+      this.uri = null; // asked once Signet has answered the code
       this.ask = { kind: 'lock', weak: request.weak, resolve: settle };
     });
   }

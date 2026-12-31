@@ -4,6 +4,7 @@ import { verifySignedEvent, type VerifiedEvent } from '../events/event';
 import type { DeviceKey } from '../events/fact-event';
 import { parseWire, wireJson } from '../events/wire';
 import { isPlainObject } from '../facts/content';
+import { EPOCH_MESSAGE_MAX_EPOCHS } from '../keys/epoch-set';
 import { parseEpochId } from '../keys/vault';
 import type { OpeningScope } from '../opening';
 import { assertRecordSender, wireBytes } from './record-wrap';
@@ -12,7 +13,7 @@ import type { DeviceEpochEnvelopeRefusal } from './device-epoch-envelope-types';
 export const EPOCH_ENVELOPE_MAX_BYTES = 262_144;
 export const EPOCH_INNER_MAX_BYTES = 131_072;
 export const EPOCH_PAYLOAD_MAX_BYTES = 65_536;
-export const EPOCH_DELIVERY_MAX_KEYS = 64;
+export const EPOCH_DELIVERY_MAX_KEYS = EPOCH_MESSAGE_MAX_EPOCHS;
 export class DeviceEpochEnvelopeError extends Error {
   constructor(readonly reason: DeviceEpochEnvelopeRefusal) { super(`device epoch envelope: ${reason}`); }
 }

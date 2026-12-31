@@ -8,8 +8,9 @@ import { decodeHistoryProof, historyNamingKey, historyProofName } from './record
 import { retainedRecordNamingKey } from './retained-origin-scope';
 
 /** What a gift wrap this device staged names, read from its local origin: a record envelope names the record version it carries, a root hello a vault and the root
- * it asks the managing guardian to list. Anything else (a re-root's locks and deliveries, epoch deliveries, imported or received rows) names nothing. */
-export type WrapRootNames = { kind: 'record' | 'record-history'; recordId: string } | { kind: 'hello'; vaultId: string; rootFp: string } | null;
+ * it asks the managing guardian to list. A root lock to a guardian's identity (a re-root's, to the owner or another guardian) says whose it is; it names no root for the
+ * hold, being what the hold waits for. Anything else (a re-root's device deliveries, epoch deliveries, imported or received rows) names nothing. */
+export type WrapRootNames = { kind: 'identity-lock'; recipient: string } | { kind: 'record' | 'record-history'; recordId: string } | { kind: 'hello'; vaultId: string; rootFp: string } | null;
 
 /**
  * Reads the local origins of `wrapIds` (spec 05 §5 "Gift-wrap publication", 04 §6 step 4): a wrap that names a root this device re-rooted to waits, like a fact naming
@@ -34,6 +35,7 @@ export async function wrapRootNames(device: DeviceKey, wrapIds: readonly string[
           if (reroot !== null) {
             const proof = decodeRerootProof(reroot, rerootKey, rerootName);
             if (proof.wrapId === id && proof.tuple[7] === 'root-hello') named = { kind: 'hello', vaultId: proof.tuple[3], rootFp: proof.tuple[4] };
+            else if (proof.wrapId === id && (proof.tuple[7] === 'owner-identity' || proof.tuple[7] === 'guardian-identity')) named = { kind: 'identity-lock', recipient: proof.tuple[8] };
           }
         }
       } catch (error) {

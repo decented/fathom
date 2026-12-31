@@ -4,6 +4,8 @@
   let { ready, choose }: { ready: boolean; choose: () => void } = $props();
 </script>
 
+<svelte:head><title>{t('profile.passDevice')}</title></svelte:head>
+
 <main class="cover">
   <div>
     {#if ready}

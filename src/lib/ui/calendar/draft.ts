@@ -8,6 +8,8 @@ export interface CalendarDraftData {
   item:string; form:CalendarForm; scope:CalendarEditScope; recurrenceId?:string; nextId:string;
   base:NonNullable<SaveManyOptions['expectedItems']>;
   related:NonNullable<SaveManyOptions['expectedRelatedItems']>;
+  /** Who could read the event when the form was opened, or who it said would (spec 08 §4). Nobody in a draft from before this was kept, so its save asks. */
+  readers:readonly string[];
 }
 export const calendarDraftId = (owner:string,item:string):string => toHex(sha256(utf8(`calendar:${owner}:${item}`))).slice(0,32);
 const object = (value:unknown):value is Record<string,unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -24,5 +26,5 @@ export function readCalendarDraft(body:DraftBody, expected:{owner:string;item?:s
     const current = new Set(expected.currentChildren.map((child) => child.pubkey));
     form.children = form.children.filter((child) => current.has(child));
   }
-  return {item:f.item,form,scope:expected.scope,...(expected.recurrenceId ? {recurrenceId:expected.recurrenceId} : {}),nextId:f.nextId,base:structuredClone(f.base),related:structuredClone(f.related)} as CalendarDraftData;
+  return {item:f.item,form,scope:expected.scope,...(expected.recurrenceId ? {recurrenceId:expected.recurrenceId} : {}),nextId:f.nextId,base:structuredClone(f.base),related:structuredClone(f.related),readers:ids(f.readers) ? [...f.readers] : []} as CalendarDraftData;
 }

@@ -1,4 +1,4 @@
-import { isAttemptErrorCode, outboxQuorum, planOutbox, type AttemptErrorCode, type MediaAvailability, type PlanRow, type TrustedOutboxSnapshot } from '../core/sync/outbox';
+import { isAttemptErrorCode, outboxQuorum, planOutbox, uploadRefusalStatus, type AttemptErrorCode, type MediaAvailability, type PlanRow, type TrustedOutboxSnapshot } from '../core/sync/outbox';
 
 export type LocalQueueBlocker =
   | 'configuration' | 'invalid-configuration' | 'public-media-consent'
@@ -59,7 +59,7 @@ export interface MediaQueueDetail {
 }
 function mediaBlocker(value: MediaAvailability | undefined): LocalQueueBlocker {
   if (!value) return 'missing-media';
-  if (value.kind === 'device-only') return 'local-only-media';
+  if (value.kind === 'device-only') return value.localBytes ? 'local-only-media' : 'missing-media';
   if (value.kind === 'uploadable') return value.localBytes ? 'media-delivery' : 'missing-media';
   if (value.reason === 'consent-unknown' || value.reason === 'media-policy-error') return 'public-media-consent';
   if (value.reason === 'invalid-configuration') return 'invalid-configuration';
@@ -80,6 +80,8 @@ function blocker(row: PlanRow, reason: string | undefined, sent: boolean, mediaT
     case 'unknown-wrap-provenance': return null;
     // A fact or staged wrap naming a re-root's new root waits for that root's locks and deliveries to reach quorum (spec 04 §6, 05 §5): a wait, not a refusal.
     case 'awaiting-root-delivery': return 'root-delivery';
+    // A purge that goes after what its take-back kept (spec 05 §5): one more thing waiting to be sent, and what it waits for is in the queue too.
+    case 'awaiting-kept-words': return null;
     case 'device-only-mode': return 'device-only-mode';
     case 'unsupported-mode': return 'unsupported-mode';
     case 'awaiting-configuration': return 'configuration';
@@ -127,12 +129,11 @@ export function localQueueView(snapshot: TrustedOutboxSnapshot, nowSec: number, 
           const retryAt = receipt?.nextAt != null && receipt.nextAt > nowSec && receipt.nextAt <= nowSec + 600 ? receipt.nextAt : null;
           if (accepted.has(endpoint)) return { endpoint, outcome: 'accepted', retryAt: null, httpStatus: null };
           const refused = receipt?.state === 'refused';
-          const code = refused && typeof receipt.note === 'string' ? /^Upload refused \(HTTP ([1-5]\d{2})\)$/.exec(receipt.note)?.[1] : undefined;
           const note = !refused ? receipt?.note : undefined;
           const retryReason = isAttemptErrorCode(note, true) ? note : undefined;
           const failed = !!receipt && (receipt.attempts > 0 || retryReason !== undefined);
           return { endpoint, outcome: refused ? 'refused' : failed ? 'retry' : 'no-result', retryAt: refused || failed ? retryAt : null,
-            httpStatus: code === undefined ? null : Number(code), ...(hold ? { hold } : {}), ...(retryReason ? { retryReason } : {}) };
+            httpStatus: refused ? uploadRefusalStatus(receipt.note) : null, ...(hold ? { hold } : {}), ...(retryReason ? { retryReason } : {}) };
         });
         mediaBelowQuorum.push({ index: summary.total, blocker: status.blocked ? wait : null, servers });
       }
@@ -160,7 +161,8 @@ export function localQueueView(snapshot: TrustedOutboxSnapshot, nowSec: number, 
         if (receipt?.state === 'ok') accepted++;
         else if (receipt?.state === 'refused') {
           refused++;
-          if (typeof receipt.note === 'string') {
+          // A later attempt that failed another way leaves its code on the row: no reason the server gave.
+          if (typeof receipt.note === 'string' && !isAttemptErrorCode(receipt.note, true)) {
             notes.add(receipt.note.replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 240));
             if (notes.size > 8) notes.delete([...notes].sort().at(-1)!);
           }
@@ -178,7 +180,7 @@ export function localQueueView(snapshot: TrustedOutboxSnapshot, nowSec: number, 
       if (receipt?.state !== 'refused') continue;
       const held = refusedWraps.get(target.id);
       if (held && (held.createdAt > planned.row.createdAt || held.createdAt === planned.row.createdAt && held.ref >= planned.row.ref)) continue;
-      const note = typeof receipt.note === 'string' ? receipt.note.replace(/[\u0000-\u001f\u007f]/g, ' ').trim() : '';
+      const note = typeof receipt.note === 'string' && !isAttemptErrorCode(receipt.note, true) ? receipt.note.replace(/[\u0000-\u001f\u007f]/g, ' ').trim() : '';
       refusedWraps.set(target.id, { createdAt: planned.row.createdAt, ref: planned.row.ref, note: note === '' ? null : note });
     }
   }
@@ -198,7 +200,7 @@ export function savedFactsState(snapshot: TrustedOutboxSnapshot, ids: readonly s
   let pending = false;
   for (const id of ids) {
     const row = events.get(id);
-    if (!row || row.blocked || row.oversized || row.allRefused) return 'unknown';
+    if (!row || row.blocked && row.blocked !== 'awaiting-kept-words' || row.oversized || row.allRefused) return 'unknown';
     if (!row.sent) pending = true;
   }
   return pending ? 'pending' : 'sent';

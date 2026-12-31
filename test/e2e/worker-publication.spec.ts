@@ -65,7 +65,11 @@ for (const mode of ['accepted', 'queued-core-auth'] as const) test(`native owned
     await expect.poll(() => frames.length).toBe(1); assert.equal(frames[0], '["EVENT",' + first.wire + ']');
     if (mode === 'accepted') {
       const messages = await terminal('owned-1');
-      assert.deepEqual(messages.map(message => message.type), ['connected', 'publication-result', 'publication-settled']);
+      assert.deepEqual(messages.map(message => message.type), ['publication-result', 'publication-settled']);
+      // A gift wrap has no driver to tell of its socket: the page hears once that it opened, after the publication has settled (spec 05 §5).
+      const all = (await report()).messages, opened = all.filter(message => message.type === 'opened');
+      assert.equal(opened.length, 1); assert.equal((opened[0] as { endpoint: string }).endpoint, endpoint);
+      assert.ok(all.indexOf(opened[0]!) > all.findIndex(message => message.type === 'publication-settled'));
       assert.deepEqual(messages.find(message => message.type === 'publication-result'), { type: 'publication-result', scope: messages[0]!.scope, request: 'owned-1', outcome: { kind: 'accepted' } });
       await page.evaluate(() => (globalThis as unknown as BrowserGlobal).workerPublication.start('fresh')); await terminal('fresh'); assert.equal(connections, 1);
       // Since M4 task 5 the owned device publication sends a device-addressed gift wrap too (spec 05 §5); the capability decides which wraps reach it.

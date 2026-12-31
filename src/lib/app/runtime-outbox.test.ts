@@ -7,6 +7,16 @@ import { resumeRuntimeOutbox, retireRuntimeOutbox } from './runtime';
 import type { FiniteFactReceiveCallbacks, FiniteFactReceiveSummary } from './finite-receive';
 import type { OutboxTransportAttachment } from './outbox-driver';
 
+/** Stands in for the publish lane's part of the weekly repair in the one test that sets it; everything else is the real lane. */
+const publishLane = vi.hoisted(() => ({ repairLocks: null as ((answered: Set<string>) => Promise<boolean>) | null }));
+vi.mock('./session-outbox-lifecycle', async (original) => {
+  const actual = await original<typeof import('./session-outbox-lifecycle')>();
+  return { ...actual, createSessionOutboxLifecycle(ports: Parameters<typeof actual.createSessionOutboxLifecycle>[0]) {
+    const owner = actual.createSessionOutboxLifecycle(ports);
+    return { ...owner, repairLocks: (answered: Set<string>) => publishLane.repairLocks ? publishLane.repairLocks(answered) : owner.repairLocks(answered) };
+  } };
+});
+
 const cleanup: (() => Promise<unknown>)[] = [], unblock: (() => void)[] = [];
 afterEach(async () => { for (const release of unblock.splice(0)) release(); for (const close of cleanup.splice(0).reverse()) await close().catch(() => {}); vi.restoreAllMocks(); });
 const summary = (): FiniteFactReceiveSummary => ({ stop: { kind: 'eose', hints: { finish: true, more: false, auth: false } }, receivedEvents: 0, receivedBytes: 0, deliveredEvents: 0, relayComplete: 'unverified' });
@@ -64,6 +74,10 @@ it('a removal raises the keys-waiting line at once and the worse answer stays (0
   lease.subscribe(status => { seen.push(status.keysWaiting); });
   lease.raiseKeysWaiting('catching-up'); expect(lease.state().keysWaiting).toBe('catching-up'); expect(seen.at(-1)).toBe('catching-up');
   lease.raiseKeysWaiting('cannot-send'); lease.raiseKeysWaiting('catching-up'); expect(lease.state().keysWaiting).toBe('cannot-send');
+});
+it('a removal raises its own line over a store that was too large already, so that what the removed device can read is said at once (04 §6)', async () => {
+  const x = await lanes(), lease = x.make();
+  lease.raiseKeysWaiting('too-large'); lease.raiseKeysWaiting('cannot-send'); expect(lease.state().keysWaiting).toBe('cannot-send');
 });
 it('does not start in mode 1 and starts when the accepted record changes to mode 2', async () => {
   const x = await lanes(1), lease = x.make(); x.coordinator.select(lease);
@@ -322,6 +336,9 @@ it('the live body reports per-relay state and catch-up to the panel, Sync now nu
   expect(lease.state().checks).toEqual([{ endpoint: RELAY, checkedAtSec: 100, paged: true }, { endpoint: OTHER, checkedAtSec: 90, paged: false }]);
   body.checked!(RELAY, { checkedAtSec: null, paged: true }, [RELAY]);
   expect(lease.state().checks).toEqual([{ endpoint: RELAY, checkedAtSec: 100, paged: true }]);
+  // One that passes on no notices of removals is named as long as it doesn't (04 §5).
+  body.checked!(RELAY, { checkedAtSec: null, paged: true, noNotices: true }, [RELAY]); expect(lease.state().checks).toEqual([{ endpoint: RELAY, checkedAtSec: 100, paged: true, noNotices: true }]);
+  body.checked!(RELAY, { checkedAtSec: null, paged: true }, [RELAY]); expect(lease.state().checks).toEqual([{ endpoint: RELAY, checkedAtSec: 100, paged: true }]);
 });
 it('a poisoned pool keeps the network lock until it recovers into a fresh pool, which keeps holding it; closing the lease releases it', async () => {
   const x = await lanes(), release = vi.fn(), acquire = vi.fn(async (): Promise<Held> => ({ release }));
@@ -344,6 +361,26 @@ it('an explicit receive started while another holder (a live batch) has the Core
   await until(() => x.receives.length === 1); x.receives[0]!.finish();
   expect(await op.result).toMatchObject({ kind: 'finished' }); await op.settled;
 });
+it('the weekly repair asks the publish lane to offer root locks again, every seven days once done and each round until then (spec 05 §6)', async () => {
+  const asked: Set<string>[] = []; let answer: (all: boolean) => void = () => {};
+  publishLane.repairLocks = answered => { asked.push(answered); return new Promise<boolean>(resolve => { answer = resolve; }); };
+  cleanup.push(async () => { publishLane.repairLocks = null; });
+  const x = await lanes(); let body!: LiveLanePorts;
+  const lease = x.make({ device: 'ee'.repeat(32), live(ports) { body = ports; return { start() {}, changed() {}, close: async () => {} }; } });
+  x.coordinator.select(lease); await until(() => !!body && x.loads.length === 1);
+  // The same round starts the fact repair, which this transport cannot carry: it would fail and stop every lane. It waits for the Core's receive instead.
+  const holder = await x.core.openFiniteFactReceive({}); expect(holder.kind).toBe('ready');
+  cleanup.push(async () => { if (holder.kind === 'ready') holder.operation.cancel(); });
+  lease.repairIfDue(); expect(asked).toHaveLength(0);
+  body.caughtUp(true, 1); lease.repairIfDue(); lease.repairIfDue(); expect(asked).toHaveLength(1);
+  // The lane stopped first: due again, going on from what was answered.
+  answer(false); await until(() => { lease.repairIfDue(); return asked.length === 2; }); expect(asked[1]).toBe(asked[0]);
+  answer(true); for (let i = 0; i < 20; i++) { await turn(); lease.repairIfDue(); } expect(asked).toHaveLength(2);
+  const now = x.h.clock.nowSeconds(); vi.spyOn(x.h.clock, 'nowSeconds').mockReturnValue(now + 7 * 24 * 3600 - 1); lease.repairIfDue(); expect(asked).toHaveLength(2);
+  vi.mocked(x.h.clock.nowSeconds).mockReturnValue(now + 7 * 24 * 3600); lease.repairIfDue(); expect(asked).toHaveLength(3); answer(true); await turn();
+  vi.mocked(x.h.clock.nowSeconds).mockRestore();
+});
+
 it('a weekly repair that never ran (cancelled by hide) stays due, so the next round repairs again', async () => {
   await import('./runtime-fact-repair'); const x = await lanes(); let body!: LiveLanePorts;
   const lease = x.make({ device: 'ee'.repeat(32), live(ports) { body = ports; return { start() {}, changed() {}, close: async () => {} }; } });
@@ -361,6 +398,37 @@ it('a weekly repair that never ran (cancelled by hide) stays due, so the next ro
   await until(() => { lease.repairIfDue(); return lease.state().ingress !== 'idle'; });
 });
 
+it('a weekly repair that never reached a relay (every connection taken) is due again next round; an answer or a failure there waits the seven days', async () => {
+  await import('./runtime-fact-repair'); const x = await lanes(), FIFTH = 'wss://fifth.example'; let body!: LiveLanePorts, taken = true;
+  await x.h.relays(x.core, [RELAY, FIFTH]);
+  const compared: string[] = [];
+  const load = async () => ({ ...x.h.transport(), negentropy(scope: { endpoint: string }) {
+    compared.push(scope.endpoint);
+    const stop = scope.endpoint === RELAY ? { kind: 'error' as const, code: 'connection' as const } : taken ? { kind: 'unavailable' as const, reason: 'busy' as const } : { kind: 'refused' as const, reason: 'other' as const };
+    return { result: Promise.resolve({ stop, sentFrames: 0, receivedFrames: 0, binaryBytes: 0 }), settled: Promise.resolve(), cancel() {} };
+  } });
+  const lease = x.make({ load, device: 'ee'.repeat(32), live(ports) { body = ports; return { start() {}, changed() {}, close: async () => {} }; } });
+  x.coordinator.select(lease); await until(() => !!body); body.caughtUp(true, 2);
+  const round = async () => { lease.repairIfDue(); for (let i = 0; i < 20; i++) await turn(); await until(() => lease.state().ingress === 'idle'); };
+  await round(); expect(compared).toEqual([FIFTH, RELAY]);
+  taken = false; await round(); expect(compared).toEqual([FIFTH, RELAY, FIFTH, RELAY]);
+  await round(); expect(compared).toHaveLength(4);
+  const now = x.h.clock.nowSeconds(); vi.spyOn(x.h.clock, 'nowSeconds').mockReturnValue(now + 7 * 24 * 3600); await round(); expect(compared).toHaveLength(6);
+  vi.mocked(x.h.clock.nowSeconds).mockRestore();
+});
+
+it('sending stopped and asked for again keeps the wait a relay asked for, unless the app was away meanwhile (spec 05 §5)', async () => {
+  const x = await lanes(), lease = x.make(); x.h.setSend(async () => ({ kind: 'refused', note: 'rate-limited: slow down' }));
+  x.coordinator.select(lease); await until(() => x.loads.length === 1);
+  const event = await x.h.save(x.session), attempts = () => x.h.sends.filter(({ input }) => input.payload.kind === 'event' && input.payload.eventId === event.id).length;
+  await until(() => attempts() === 1); for (let i = 0; i < 5; i++) await turn();
+  await lease.stop(); lease.request(); await until(() => x.loads.length === 2); for (let i = 0; i < 20; i++) await turn();
+  expect(attempts()).toBe(1);
+  // Nothing sends while the app goes away and comes back, and the return counts all the same.
+  await lease.stop(); x.t.env.set({ visible: false }); x.t.env.set({ visible: true });
+  lease.request(); await until(() => attempts() === 2);
+});
+
 it('the publish lane hands the transport\'s Blossom delete to the removal half, so a queued blob removal reaches the media server (spec 05 §7)', async () => {
   const h = await runtimeOutboxFixture(cleanup, 2, { automatic: true });
   const hash = 'ab'.repeat(32), deleteBlob = vi.fn(async () => ({ kind: 'accepted' as const }));
@@ -370,4 +438,36 @@ it('the publish lane hands the transport\'s Blossom delete to the removal half, 
   await h.mode(session.fathom(), 2, true); await until(() => session.mediaConsentState() === 'record');
   await until(() => deleteBlob.mock.calls.length > 0);
   expect(deleteBlob).toHaveBeenCalledWith(expect.objectContaining({ sha256: hash, endpoint: expect.objectContaining({ id: 'https://media.example' }) }), expect.any(AbortSignal));
+});
+
+describe('what counts as read before this device\'s keys go (spec 04 §5)', () => {
+  const HOUR = 3600;
+  async function read(o: { notices?: () => { read: boolean; behind: readonly string[] }; mono?: () => number } = {}) {
+    const x = await lanes(); let body!: LiveLanePorts, wall: number | null = null;
+    const clock = { nowSeconds: () => wall ?? x.h.clock.nowSeconds() };
+    // How often the publisher looks at its queue.
+    const { read: look, ...port } = x.core.outbox(), looks = vi.fn(look); vi.spyOn(x.core, 'outbox').mockReturnValue({ ...port, read: looks } as never);
+    const lease = x.make({ device: 'ee'.repeat(32), clock, ...(o.mono ? { monotonic: o.mono } : {}), live(ports) { body = ports; return { start() {}, changed() {}, close: async () => {}, ...(o.notices ? { notices: o.notices } : {}) }; } });
+    x.coordinator.select(lease); await until(() => !!body);
+    return { x, lease, body, looks, at: (sec: number) => { wall = x.h.clock.nowSeconds() + sec; }, now: () => clock.nowSeconds() };
+  }
+  it('is the facts and everybody\'s notices, both asked for at that moment', async () => {
+    let notices = { read: false, behind: [] as string[] }; const r = await read({ notices: () => notices }); expect(r.lease.familyRead().read).toBe(false);
+    r.body.factsRead!(r.now()); expect(r.lease.familyRead().read).toBe(false); notices = { read: true, behind: [] }; expect(r.lease.familyRead().read).toBe(true);
+    notices = { read: false, behind: [] }; expect(r.lease.familyRead().read).toBe(false); notices = { read: true, behind: [] }; r.body.factsRead!(null); expect(r.lease.familyRead().read).toBe(false);
+  });
+  it('is over after a quarter of an hour by the wall clock or by the running one, whichever comes first', async () => {
+    let ms = 5_000; const r = await read({ mono: () => ms }); r.body.factsRead!(r.now()); expect(r.lease.familyRead().read).toBe(true);
+    r.at(15 * 60 - 1); expect(r.lease.familyRead().read).toBe(true); r.at(15 * 60); expect(r.lease.familyRead().read).toBe(false);
+    // The wall clock was set back an hour: the running one ends it all the same.
+    r.at(-HOUR); ms += 15 * 60_000 - 1; expect(r.lease.familyRead().read).toBe(true); ms += 1; expect(r.lease.familyRead().read).toBe(false);
+    r.body.factsRead!(r.now()); expect(r.lease.familyRead().read).toBe(true);
+    // Nothing can be asked for at all: that doesn't grow old.
+    r.body.factsRead!(Number.MAX_SAFE_INTEGER); ms += 60 * 60_000; expect(r.lease.familyRead().read).toBe(true);
+  });
+  it('lets a publisher that was told no go on once it is read, though the facts were read all along', async () => {
+    let notices = { read: true, behind: [] as string[] }; const r = await read({ notices: () => notices }), told = async () => { for (let n = 0; n < 10; n++) await turn(); r.looks.mockClear(); r.body.factsRead!(r.now()); for (let n = 0; n < 10; n++) await turn(); return r.looks.mock.calls.length > 0; };
+    await told(); expect(await told()).toBe(false);
+    notices = { read: false, behind: [] }; expect(r.lease.familyRead().read).toBe(false); notices = { read: true, behind: [] }; expect(await told()).toBe(true); expect(await told()).toBe(false);
+  });
 });

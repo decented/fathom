@@ -57,7 +57,7 @@ test('a guardian checks the fields and audience before saving, and keeps the ori
   await page.getByRole('group', { name: 'Who can see this event?', exact: true }).getByLabel('Sam').check();
   await page.getByLabel('Keep the original', { exact: false }).check();
   await page.getByRole('button', { name: 'Save event', exact: true }).click();
-  await page.getByRole('dialog').getByRole('button', { name: 'Create audience' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Continue', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Museum club' })).toBeVisible();
   const detail = page.url();
   await nav(page, '/log');
@@ -88,6 +88,226 @@ test('abandoning a capture leaves no resumable draft and missing times stay blan
   await expect(page.getByText(/Continue this event|Place from poster/)).toHaveCount(0);
 });
 
+test('a repeat the post states is asked about in words and set only when the person says so; one in doubt gets a word beside the field', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await firstRun(page, { name: 'Rae' });
+  const offer = page.getByRole('group', { name: /This looks like it repeats/ });
+  const line = page.locator('#repeat-offer');
+
+  // Unanswered, it is saved as a single event, and the offer says so.
+  await reviewPost(page, 'Football every Tuesday from 5 January 2027, 7pm');
+  await expect(line).toHaveText('This looks like it repeats: every Tuesday, with no end date. If you don’t choose, it is saved as a single event.');
+  await expect(line).toHaveAttribute('role', 'status');
+  await expect(page.locator('#event-repeat')).toHaveValue('none');
+  await expect(page.locator('#event-repeat-unread')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Save event', exact: true })).toHaveAccessibleDescription(/saved as a single event/);
+  await offer.getByText('Show the post').click();
+  await expect(offer.getByText('Football every Tuesday from 5 January 2027, 7pm')).toBeVisible();
+  for (const name of ['Repeat it', 'Just this once']) expect((await offer.getByRole('button', { name }).boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  expect((await offer.getByText('Show the post').boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+  await page.getByRole('button', { name: 'Save event', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Continue', exact: true }).click();
+  await expect(page.getByRole('heading', { name: /^Football every Tuesday/ })).toBeVisible();
+  await expect(page.locator('dt', { hasText: 'Repeat' })).toHaveCount(0);
+
+  // "Repeat it", by keyboard, sets what was said and goes to the fields that show it.
+  await nav(page, '/');
+  await reviewPost(page, 'Yoga every other Tuesday from 5 January 2027 to 16 February 2027, 7pm');
+  await expect(line).toContainText('every 2 weeks on Tuesday until 16 February 2027.');
+  await offer.getByRole('button', { name: 'Repeat it' }).focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#event-repeat')).toBeFocused();
+  await expect(page.locator('#event-start-date')).toHaveValue('2027-01-05');
+  await expect(page.locator('#event-repeat')).toHaveValue('WEEKLY');
+  await expect(page.locator('#event-interval')).toHaveValue('2');
+  await expect(page.getByLabel('Tue', { exact: true })).toBeChecked();
+  await expect(page.locator('#event-until')).toHaveValue('2027-02-16');
+  await expect(line).toHaveText('It now repeats. You can change this under Repeat.');
+  await expect(page.getByRole('button', { name: 'Just this once' })).toHaveCount(0);
+  await page.locator('#event-until').fill('2027-03-02');
+  await page.getByRole('button', { name: 'Save event', exact: true }).click();
+  await expect(page.locator('dt', { hasText: 'Repeat' })).toBeVisible();
+  await expect(page.getByText(/Until Tuesday 2 March/)).toBeVisible();
+
+  // "Just this once" leaves the event as it is.
+  await nav(page, '/');
+  await reviewPost(page, 'Chess every Saturday for six weeks');
+  await expect(line).toContainText('every Saturday, 6 times.');
+  await offer.getByRole('button', { name: 'Just this once' }).focus();
+  await page.keyboard.press('Enter');
+  await expect(line).toHaveText('This is a single event.');
+  await expect(line).toBeFocused();
+  await expect(page.locator('#event-repeat')).toHaveValue('none');
+
+  await nav(page, '/');
+  await reviewPost(page, 'Yoga every Tuesday, term time only');
+  await expect(page.locator('#event-repeat')).toHaveValue('none');
+  await expect(page.locator('#event-repeat')).toHaveAccessibleDescription(/The post mentions a repeat, but Fathom couldn.t be sure of it/);
+  await expect(line).toHaveCount(0);
+  await page.getByText('Show the post').click();
+  await expect(page.locator('details p', { hasText: 'Yoga every Tuesday, term time only' })).toBeVisible();
+});
+
+async function saveNew(page: Page, title: RegExp, first: boolean) {
+  await page.getByRole('button', { name: 'Save event', exact: true }).click();
+  // Fathom explains once, before the first save, who can see an event.
+  if (first) await page.getByRole('dialog').getByRole('button', { name: 'Continue', exact: true }).click();
+  await expect(page.getByRole('heading', { name: title })).toBeVisible();
+}
+async function updateInstead(page: Page, title: string) {
+  await page.getByRole('button', { name: 'Save event', exact: true }).click();
+  const before = page.getByRole('button', { name: `Update ${title}` });
+  await expect(before).toBeVisible();
+  return before;
+}
+/** What was stored, read back in the event's own form. */
+async function openStored(page: Page) {
+  await page.locator('main a.button[href*="/edit"]').first().click();
+  await expect(page.locator('#event-summary')).toBeVisible();
+}
+
+test('updating a saved event instead keeps the answer about a repeat, and never changes a series', async ({ page }) => {
+  await firstRun(page, { name: 'Rae' });
+  const line = page.locator('#repeat-offer');
+  const stated = (name: string) => `${name}\nEvery Tuesday from 5 January 2027 7pm`;
+  for (const name of ['Swim', 'Band', 'Judo', 'Yoga']) {
+    await nav(page, '/');
+    await reviewPost(page, `${name}\n5 January 2027 7pm`);
+    await saveNew(page, new RegExp(`^${name}`), name === 'Swim');
+  }
+
+  // Said yes to, also after Fathom has already asked which event is meant.
+  await nav(page, '/');
+  await reviewPost(page, stated('Swim'));
+  const swim = await updateInstead(page, 'Swim');
+  await page.getByRole('button', { name: 'Repeat it' }).click();
+  await swim.click();
+  await expect(page.locator('#event-repeat')).toHaveValue('WEEKLY');
+  await page.getByRole('button', { name: 'Save event', exact: true }).click();
+  await expect(page.locator('dt', { hasText: 'Repeat' })).toBeVisible();
+  await openStored(page);
+  await expect(page.locator('#event-repeat')).toHaveValue('WEEKLY');
+  await expect(page.getByLabel('Tue', { exact: true })).toBeChecked();
+
+  // Not answered: asked again, and set only by the answer.
+  await nav(page, '/');
+  await reviewPost(page, stated('Band'));
+  await (await updateInstead(page, 'Band')).click();
+  await expect(line).toContainText('every Tuesday, with no end date.');
+  await expect(page.locator('#event-repeat')).toHaveValue('none');
+  await page.getByRole('button', { name: 'Repeat it' }).click();
+  await page.getByRole('button', { name: 'Save event', exact: true }).click();
+  await expect(page.locator('dt', { hasText: 'Repeat' })).toBeVisible();
+
+  // "Just this once" is an answer too: not asked again.
+  await nav(page, '/');
+  await reviewPost(page, stated('Judo'));
+  await page.getByRole('button', { name: 'Just this once' }).click();
+  await (await updateInstead(page, 'Judo')).click();
+  await expect(page.locator('#event-summary')).toHaveValue('Judo');
+  await expect(line).toHaveCount(0);
+  await page.getByRole('button', { name: 'Save event', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Judo' })).toBeVisible();
+  await expect(page.locator('dt', { hasText: 'Repeat' })).toHaveCount(0);
+
+  // A note about a repeat in doubt stays.
+  await nav(page, '/');
+  await reviewPost(page, 'Yoga\nEvery Tuesday, term time only, from 5 January 2027 7pm');
+  await expect(page.locator('#event-repeat-unread')).toBeVisible();
+  await (await updateInstead(page, 'Yoga')).click();
+  await expect(page.locator('#event-repeat-unread')).toBeVisible();
+  await expect(page.getByText('Show the post')).toBeVisible();
+
+  // A series keeps the repeat it has.
+  await nav(page, '/');
+  await reviewPost(page, 'Swim\nEvery other Tuesday from 5 January 2027 7pm');
+  await page.getByRole('button', { name: 'Repeat it' }).click();
+  await (await updateInstead(page, 'Swim')).click();
+  await expect(line).toHaveCount(0);
+  await page.getByRole('button', { name: 'Save event', exact: true }).click();
+  await expect(page.locator('dt', { hasText: 'Repeat' })).toBeVisible();
+  // The series itself, not the one date that was changed.
+  await page.getByRole('link', { name: 'Change them all', exact: true }).click();
+  await expect(page.locator('#event-repeat')).toHaveValue('WEEKLY');
+  await expect(page.locator('#event-interval')).toHaveValue('1');
+});
+
+test('the question about a repeat goes once the repeat is set by hand, and gives way to the note on a date it does not fit', async ({ page }) => {
+  await firstRun(page, { name: 'Rae' });
+  const line = page.locator('#repeat-offer');
+  const save = page.getByRole('button', { name: 'Save event', exact: true });
+  await reviewPost(page, 'Football every Tuesday from 5 January 2027, 7pm');
+  await expect(line).toContainText('every Tuesday');
+  await page.locator('#event-repeat').selectOption('DAILY');
+  await expect(line).toBeHidden();
+  await expect(page.getByRole('group', { name: /This looks like it repeats/ })).toHaveCount(0);
+  await expect(save).not.toHaveAttribute('aria-describedby');
+  await expect(page.getByText('Show the post')).toBeVisible();
+  await page.locator('#event-repeat').selectOption('none');
+  await expect(line).toContainText('every Tuesday');
+  await expect(save).toHaveAttribute('aria-describedby', 'repeat-offer');
+
+  // A Wednesday is not a Tuesday.
+  await page.locator('#event-start-date').fill('2027-01-06');
+  await expect(line).toHaveCount(0);
+  await expect(page.locator('#event-repeat-unread')).toBeVisible();
+  await expect(save).not.toHaveAttribute('aria-describedby');
+  await expect(page.getByText('Show the post')).toHaveCount(1);
+  await page.locator('#event-start-date').fill('2027-01-12');
+  await expect(line).toContainText('every Tuesday');
+  await expect(page.locator('#event-repeat-unread')).toHaveCount(0);
+
+  // Past the last date.
+  await nav(page, '/');
+  await reviewPost(page, 'Yoga every Tuesday from 5 January 2027 to 9 February 2027, 6pm');
+  await page.locator('#event-start-date').fill('2027-02-16');
+  await expect(line).toHaveCount(0);
+  await expect(page.locator('#event-repeat-unread')).toBeVisible();
+});
+
+test('a repeat a model reads from a text that leaves it in doubt gets the note, not the question', async ({ page }) => {
+  const events = [{ title: 'Poster club', start: '2026-12-04T14:00', end: null, all_day: false, place: null, link: null, repeat: 'FREQ=WEEKLY', notes: null }];
+  const server = createServer(selfSignedTls(), async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Headers', 'authorization,content-type');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+    if (req.method === 'OPTIONS') { res.writeHead(204).end(); return; }
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url?.endsWith('/models')) { res.end(JSON.stringify({ data: [{ id: 'hosted-one', architecture: { input_modalities: ['text', 'image'] } }] })); return; }
+    req.resume();
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ events }) } }] }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    await firstRun(page, { name: 'Rae' });
+    await nav(page, '/settings');
+    await page.locator('a[href="/settings/models"]').click();
+    await page.getByRole('button', { name: 'Add connection' }).click();
+    await page.getByLabel('Connection name').fill('Studio');
+    await page.getByLabel('Provider', { exact: true }).selectOption('custom');
+    await page.getByLabel('Model API address').fill(`https://localhost:${(server.address() as AddressInfo).port}/hosted`);
+    await page.getByLabel('This server requires a bearer token').check();
+    await page.getByLabel('API key or token').fill('fixture-account');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.getByRole('button', { name: 'Find models on Studio' }).click();
+    await page.getByLabel('Models on Studio', { exact: true }).selectOption('0');
+    await page.getByLabel('Use this as').selectOption('primary');
+    await page.getByRole('button', { name: 'Use model', exact: true }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Saved.' })).toBeVisible();
+    await openCapture(page);
+    await page.getByLabel('Paste a post or link').fill('Poster club every Friday, term time only, 4 December 2026 2pm');
+    await page.getByRole('button', { name: 'Read with hosted-one' }).click();
+    await expect(page.locator('#event-summary')).toHaveValue('Poster club');
+    await expect(page.locator('#event-repeat-unread')).toBeVisible();
+    await expect(page.locator('#repeat-offer')).toHaveCount(0);
+    await expect(page.locator('#event-repeat')).toHaveValue('none');
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test('one-off import offers to update a matching event and preserves its identity', async ({ page }) => {
   await firstRun(page, { name: 'Rae' });
   const source = [
@@ -110,7 +330,7 @@ test('one-off import offers to update a matching event and preserves its identit
   }
   await importFile(source);
   await page.getByRole('button', { name: 'Save event', exact: true }).click();
-  await page.getByRole('dialog').getByRole('button', { name: 'Create audience' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Continue', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Art club' })).toBeVisible();
   const original = page.url();
   await importFile(source.replace('END:VEVENT', 'LOCATION:Studio 4\r\nEND:VEVENT'));
@@ -153,7 +373,7 @@ test('a tapped page supplies text without requesting images or following links',
     await expect(page.locator('#event-start-time')).toHaveValue('15:00');
     await page.getByLabel('Keep the original', { exact: false }).check();
     await page.getByRole('button', { name: 'Save event', exact: true }).click();
-    await page.getByRole('dialog').getByRole('button', { name: 'Create audience' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Continue', exact: true }).click();
     await page.getByRole('link', { name: 'Original event post or poster' }).click();
     await expect(page.locator('main')).toContainText(url);
     await expect(page.locator('main')).not.toContainText('Page-only reference 7361');
@@ -186,7 +406,7 @@ test('a dropped poster can be read beside the form and kept with the saved event
   await page.getByLabel('All-day event', { exact: true }).check();
   await page.getByLabel('Keep the original', { exact: false }).check();
   await page.getByRole('button', { name: 'Save event', exact: true }).click();
-  await page.getByRole('dialog').getByRole('button', { name: 'Create audience' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Continue', exact: true }).click();
   await page.getByRole('link', { name: 'Original event post or poster' }).click();
   await expect
     .poll(() =>
@@ -217,7 +437,7 @@ test('poster consent, a named fallback and reconnecting an encrypted backup on a
       notes: null,
     },
   ];
-  let installed = true;
+  let installed = true, garbled = false;
   const server = createServer(selfSignedTls(), async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Headers', 'authorization,content-type');
@@ -243,6 +463,10 @@ test('poster consent, a named fallback and reconnecting an encrypted backup on a
     for await (const chunk of req) chunks.push(Buffer.from(chunk));
     const body = Buffer.concat(chunks).toString();
     calls.push({ path: req.url!, model: JSON.parse(body).model, body });
+    if (local && garbled) {
+      res.end(JSON.stringify({ choices: [{ message: { content: 'It looks like a club on Friday.' } }] }));
+      return;
+    }
     if (local) {
       res.writeHead(503).end();
       return;
@@ -311,7 +535,7 @@ test('poster consent, a named fallback and reconnecting an encrypted backup on a
       expect(body).not.toMatch(/fixture-account|private-source|Fixture guardian/);
     }
     await page.getByRole('button', { name: 'Save event', exact: true }).click();
-    await page.getByRole('dialog').getByRole('button', { name: 'Create audience' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Continue', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'Poster club' })).toBeVisible();
 
     await openCapture(page);
@@ -319,9 +543,12 @@ test('poster consent, a named fallback and reconnecting an encrypted backup on a
     await page.getByLabel('Paste a post or link').fill(announcement);
     await expect(page.getByRole('heading', { name: 'Read post with AI' })).toBeVisible();
     expect(calls).toHaveLength(2);
+    // This time it answers, but not in the form asked for: that is dropped without a word (spec 12 §4), and the other model is offered all the same.
+    garbled = true;
     await page.getByRole('button', { name: 'Read with installed-reader' }).click();
     const postFallback = page.getByRole('button', { name: 'Use fallback hosted-two for this post' });
     await expect(postFallback).toBeVisible();
+    await expect(page.getByText('The model could not read the post.', { exact: false })).toHaveCount(0);
     expect(calls).toHaveLength(3);
     await expect(page.getByLabel('Paste a post or link')).toHaveValue(announcement);
     await postFallback.click();

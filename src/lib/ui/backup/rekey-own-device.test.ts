@@ -1,0 +1,39 @@
+import { render } from 'svelte/server';
+import { afterEach, expect, it, vi } from 'vitest';
+import OwnDeviceAsk from './OwnDeviceAsk.svelte';
+
+// Spec 02 §2 "Another device": what a new sign-in says of another device of the person's, of relays it couldn't read, and of a phone that was removed itself. The real flow and screen, with the re-key stood in for.
+const rekey = vi.hoisted(() => ({ given: [] as Record<string, unknown>[], answers: [] as unknown[], cancellable: true }));
+vi.mock('$app/state', () => ({ page: { url: new URL('http://localhost/setup/forgotten?profile=p1') } }));
+vi.mock('../../app/rekey', () => ({ rekeyProfile: async (_p: unknown, _ports: unknown, { goneDevice, childAnswer, acceptUnread, acceptStay }: Record<string, unknown>) => { rekey.given.push(JSON.parse(JSON.stringify({ goneDevice, childAnswer, acceptUnread, acceptStay })) as Record<string, unknown>); return rekey.answers.shift(); }, finishRekeyAnyway: async () => { throw new Error('not in this test'); }, canCancelRekey: async () => rekey.cancellable }));
+vi.mock('../../app/rekey-state', () => ({ findRekey: async () => ({ id: 'new' }), rekeyOf: () => null, rekeyRoute: () => 'rekey' }));
+vi.mock('../shell/shell.svelte', () => ({ shell: { snap: { screen: 'picker', sessionState: null, rekeys: [] }, db: { profile: async () => null }, device: null, ordinary: (run: (s: AbortSignal) => unknown) => Promise.resolve(run(new AbortController().signal)),
+  rekeyPorts: (extra: object) => extra, restorePorts: () => ({}), refreshSetups: async () => undefined } }));
+const { rekeyFlow } = await import('./rekey-flow.svelte');
+const { default: ForgottenScreen } = await import('./ForgottenScreen.svelte');
+const shown = (): string => render(ForgottenScreen).body.replace(/<!--.*?-->/g, '');
+afterEach(() => rekeyFlow.destroy());
+
+it('names the relays first, then the other device, and hands on each answer for what was shown', async () => {
+  const a = 'a'.repeat(64), stop = (more: object) => ({ ok: false, step: 'recovering', ...more });
+  rekey.answers.push(stop({ reason: 'relays', relays: ['wss://one.example'] }), stop({ reason: 'own-device', device: a, label: 'Laptop', children: [], hidden: 3 }), stop({ reason: 'child-device', device: a, label: 'Red phone', name: 'Sam', here: true, unread: true }), stop({ reason: 'refused', detail: 'removed-here' }));
+  await rekeyFlow.begin(); let html = shown(); expect(html).toContain('wss://one.example'); expect(html).toContain('Try again</button>'); expect(html).toContain('Go on without it</button>'); expect(html).toContain('Give this attempt up</button>');
+  await rekeyFlow.goOnUnread(['wss://one.example']); html = shown(); expect(html).toContain('another device of yours, “Laptop”'); expect(html).toContain('I no longer have that device</button>'); expect(html).toContain('Give this attempt up</button>'); expect(html).not.toContain('Try again');
+  await rekeyFlow.goneDevice(a, 3); expect(shown()).toContain('Red phone');
+  await rekeyFlow.answerChild(a, true); html = shown(); expect(html).toContain('This device has been removed from your family'); expect(html).toContain('use “add a device” on your other one.'); expect(html).not.toContain('Try again');
+  expect(rekey.given).toEqual([{}, { acceptUnread: ['wss://one.example'] }, { goneDevice: { device: a, hidden: 3 } }, { childAnswer: { device: a, remove: true } }]);
+});
+it('where this device was removed itself says so before the yes, puts giving up first, and hands on that it was said', async () => {
+  rekey.given.length = 0; const b = 'b'.repeat(64); rekey.answers.push({ ok: false, reason: 'stay-removed', step: 'recovering', stay: [], hidden: 0, added: [{ name: 'Laptop', device: b }], removedHere: true }, { ok: false, reason: 'waiting', step: 'recovering' });
+  await rekeyFlow.begin(); const html = shown(); expect(html).toContain('This device was removed from your family. If you use “Laptop” now, go on there instead'); expect(html).toContain('A yes here removes it, and what was written on it and isn’t confirmed yet will be hidden.');
+  expect(html.split('Give this attempt up</button>')).toHaveLength(2); expect(html.indexOf('Give this attempt up</button>')).toBeLessThan(html.indexOf('Yes, remove and go on</button>')); expect(html).not.toContain('Go on</button>');
+  await rekeyFlow.goOnRemoved([{ device: b }], 0, 0, true); expect(rekey.given.map((g) => g['acceptStay'])).toEqual([undefined, { devices: [b], hidden: 0, removedHere: true }]);
+});
+it('and where the attempt can\'t be given up any more, leaving it comes first', async () => {
+  rekey.cancellable = false; rekey.answers.push({ ok: false, reason: 'stay-removed', step: 'recovering', stay: [], hidden: 0, added: [{ name: '', device: 'b'.repeat(64) }], removedHere: true });
+  await rekeyFlow.begin(); const html = shown(); rekey.cancellable = true; expect(html).toContain('If you use one of the devices named as added for you now, go on there instead.'); expect(html).not.toContain('Give this attempt up');
+  expect(html.split('>Back</a>')).toHaveLength(2); expect(html.indexOf('>Back</a>')).toBeLessThan(html.indexOf('Yes, remove and go on</button>'));
+});
+it('asks before it says that the device is gone', () => {
+  const html = render(OwnDeviceAsk, { props: { label: '', gone: () => { throw new Error('not yet'); } } }).body; expect(html).toContain('lists another device of yours, and signing in again'); expect(html).not.toContain('Yes, remove it');
+});

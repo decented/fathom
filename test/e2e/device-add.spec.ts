@@ -6,7 +6,7 @@ import { tempDir } from './fixtures/exports';
 import { createRelay } from './fixtures/relay';
 import { makeSyncFamilyFixture } from './fixtures/sync-family';
 import { addDeviceByCamera, authRelay, createHarness } from './fixtures/two-device';
-import { nav, writeEntry } from './helpers';
+import { nav, writeEntry, pressRestoreIt, restoreOver } from './helpers';
 
 // Spec 02 §3, 06 §5 (a), 01 §10 (M4 task 6), the add-a-device hello over relays: device A (a solo adult in mode 2 on two fixture relays) shows its setup code;
 // a new browser B scans it (its camera is a canvas stream of A's rendered code), signs in as the same person (the signer's NIP-46 relays are answered in
@@ -39,8 +39,9 @@ for (const mode of ['plain', 'auth'] as const) test(`add a device over ${mode ==
   const [chooser] = await Promise.all([a.waitForEvent('filechooser'), a.getByRole('button', { name: 'Choose your file' }).click()]);
   await chooser.setFiles(seed);
   await a.getByRole('button', { name: 'Restore', exact: true }).click();
+  await pressRestoreIt(a); // how old the backup is (05 §9)
   await expect(a.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
-  await expect(a.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0, { timeout: 60_000 });
+  await restoreOver(a);
   // B gets the family's history by catch-up from the relays only (the packet names just the device, batch and vault.config facts), so the seed entry
   // ("Seed entry 1", a fact in the person's private tier) must be on every relay before set-up begins.
   await expect.poll(() => relays.every((relay) => relay.events().some((event) => event.kind === 4460 && event.tags[0]?.[0] === 'v' && event.tags[0]?.[1] === privateTier)),

@@ -109,4 +109,26 @@ class DocumentSaveCleanupTest {
         slot.reset()
         assertTrue(exists(uri)); assertEquals(65536L, size(uri))
     }
+
+    private fun chosen(uri: Uri, open: () -> java.io.OutputStream) = ChosenDocument({ documentHolds(resolver, uri) }, open, { deleteDocumentQuietly(resolver, uri) })
+    private fun create(vararg bytes: Byte): Uri {
+        val uri = DocumentsContract.createDocument(resolver, root, "application/octet-stream", "Fathom-${UUID.randomUUID()}.fathom")!!
+        made += uri
+        if (bytes.isNotEmpty()) resolver.openOutputStream(uri, "wt")!!.use { it.write(bytes) }
+        return uri
+    }
+
+    @Test fun anEarlierFileIsUnchangedAfterARefusedSaveAndAfterARestoredOne() {
+        val uri = create(1, 2, 3)
+        val document = chosen(uri) { resolver.openOutputStream(uri, "wt")!! }
+        try { document.openForWriting(); fail("Expected NameTaken") } catch (error: DocumentFailure) { assertEquals("NameTaken", error.code) }
+        document.discard()
+        assertArrayEquals(byteArrayOf(1, 2, 3), resolver.openInputStream(uri)!!.use { it.readBytes() })
+    }
+
+    @Test fun aFailedOpenRemovesTheEmptyDocumentThePickerMade() {
+        val uri = create()
+        try { chosen(uri) { throw java.io.IOException("offline") }.openForWriting(); fail("Expected the failure") } catch (_: java.io.IOException) { }
+        assertFalse(exists(uri))
+    }
 }

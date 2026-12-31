@@ -17,7 +17,7 @@ vi.mock('../shell/shell.svelte', () => ({
   shell: { editsHeld: false, db: null, storagePersisted: async () => true, snap: { profile: { id: 'p', person: 'person', device: 'device', get role() { return mocks.role; } }, session: null, sessionState: null, get profiles() { return mocks.roles.map((role, i) => ({ id: 'q' + i, role })); } } },
 }));
 vi.mock('./local-state.svelte', () => ({
-  localSettingsState: () => ({ get snapshot() { return mocks.view === null ? null : { ledger: { record: { storage: { mode: mocks.panelMode } } }, records: [] }; }, status: { kind: 'closed' }, get leftRelays() { return mocks.left; }, refresh: () => undefined }),
+  localSettingsState: () => ({ get snapshot() { return mocks.view === null ? null : { ledger: { ownApart: new Set(), devices: new Map(), record: { storage: { mode: mocks.panelMode }, devices: {} } }, records: [] }; }, status: { kind: 'closed' }, get leftRelays() { return mocks.left; }, refresh: () => undefined }),
 }));
 vi.mock('./ai-configured', () => ({ aiConfigured: () => mocks.ai }));
 vi.mock('../log/live.svelte', () => ({ liveSnapshot: () => ({ get value() { return mocks.snap; } }) }));
@@ -54,6 +54,14 @@ function setMode(mode: 1 | 2 | 3, media: readonly string[] = FAMILY_MEDIA): void
 const flat = (body: string): string => body.replace(/<[^>]*>/g, ' ').replace(/&#39;|&#x27;/g, "'").replace(/&amp;/g, '&').replace(/\s+/g, ' ');
 const SCREENS = { About: AboutSection, 'Settings, Storage': StorageSection, 'Sync panel': SyncSection } as const;
 const text = (name: keyof typeof SCREENS): string => flat(render(SCREENS[name], { props: {} }).body);
+
+it('two sentences in one paragraph have a space between them, with media servers named', () => {
+  setMode(2);
+  const html = render(StorageSection, { props: {} }).body.replace(/<!--[\s\S]*?-->/g, '');
+  const words = html.replace(/<[^>]*>/g, '').replace(/&#39;|&#x27;/g, "'");
+  expect(words).toContain('A media server also sees');
+  expect(words).not.toMatch(/\.A media server also sees/);
+});
 
 describe.each(Object.keys(SCREENS) as (keyof typeof SCREENS)[])('%s names who is contacted, per mode', (name) => {
   it('mode 1: names the signer relays from the build, says everything else stays, and the 30 days after leaving mode 2', () => {
@@ -532,5 +540,18 @@ describe('About: the link to the source', () => {
     expect(anchors).toHaveLength(1);
     expect(anchors[0]).toMatch(/\btarget="_blank"/);
     expect(anchors[0]).toMatch(/\brel="noopener noreferrer"/);
+  });
+});
+
+describe('what leaves the device is folded below the storage mode, so the state and the action come first; About stays open', () => {
+  const FOLDED = /<details(?![^>]*\sopen)[^>]*>\s*<summary[^>]*>What leaves this device<\/summary>\s*<div class="where/;
+  const body = (name: keyof typeof SCREENS): string => render(SCREENS[name], { props: {} }).body.replace(/<!--[\s\S]*?-->/g, '');
+  it.each([1, 2, 3] as const)('mode %i', (mode) => {
+    setMode(mode);
+    for (const name of ['Settings, Storage', 'Sync panel'] as const) expect(body(name)).toMatch(FOLDED);
+    expect(body('About')).not.toContain('<details');
+  });
+  it('the line that opens it is a full-size target', () => {
+    expect(readFileSync(new URL('./settings.css', import.meta.url), 'utf8')).toMatch(/\.settings \.leaves > summary \{[^}]*min-height: var\(--target\)/);
   });
 });

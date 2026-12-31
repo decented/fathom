@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import type { KeyWait } from '../../core/keys/epoch-standing';
+import { saveErrorMessage } from '../log/errors';
 import { t } from '../t';
 import { finalRecoveryProblem } from './errors';
 import { flowView } from './flow-errors';
@@ -11,6 +13,7 @@ describe('flowView', () => {
   });
 
   it('names what a waiting flow is waiting for', () => {
+    expect(flowView({ reason: 'signer-refused', detail: 'answer-not-saved' })).toEqual({ kind: 'problem', why: 'family.problem.answerNotSaved', retry: true, drop: false });
     expect(flowView({ reason: 'signer-asleep' })).toEqual({ kind: 'waiting', what: 'family.wait.asleep' });
     expect(flowView({ reason: 'offline' })).toEqual({ kind: 'waiting', what: 'family.wait.offline' });
     expect(flowView({ reason: 'cant-reach-signer' })).toEqual({ kind: 'waiting', what: 'family.wait.cantReach' });
@@ -69,6 +72,7 @@ describe('beginProblem', () => {
     const { beginProblem } = await import('./flow-errors');
     expect(beginProblem('already-member')).toBe('family.begin.alreadyMember');
     expect(beginProblem('running')).toBe('family.begin.running');
+    expect(beginProblem('too-many-devices')).toBe('family.begin.tooManyDevices');
     expect(beginProblem('anything else')).toBe('family.begin.generic');
   });
 
@@ -115,5 +119,18 @@ describe('the sync panel words', () => {
     expect(waitingItem('child-batch')).toBe('sync.item.other');
     expect(waitingItem('mystery')).toBe('sync.item.other');
     expect(waitingItem('restore-recover')).toBe('sync.item.restoreRecover');
+  });
+});
+
+describe('a save there is no key for (spec 04 §6)', () => {
+  const OWN = 'The newest keys are on another device of yours. Open Fathom there. If you no longer have it, remove it in Settings, Devices.';
+  it('says whose keys it waits for, or who has to say yes', () => {
+    const words = (waits?: KeyWait) => saveErrorMessage({ ok: false, reason: 'no-key', ...(waits ? { waits } : {}) });
+    expect(words({ name: 'Dad', newPhone: { by: 'Mum' } })).toBe('You can write in Dad’s calendar again once Mum has said yes to Dad’s new phone.');
+    expect(words({ name: 'Dad', newPhone: { by: null } })).toBe('You can write in Dad’s calendar again once you have said yes to Dad’s new phone.');
+    expect(words({ name: 'Dad', newPhone: null })).toMatch(/waiting for new keys from Dad’s devices/);
+    // Their own: another device of theirs has them. While the yes to a new phone is waited for, it says that.
+    expect(words({ name: 'Dad', own: true, newPhone: null })).toBe(OWN); expect(words({ name: 'Dad', own: true, newPhone: { by: 'Mum' } })).toMatch(/once Mum has said yes/);
+    expect(words()).toBe('That could not be saved. Try again.');
   });
 });

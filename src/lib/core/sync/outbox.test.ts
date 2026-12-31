@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { outboxKeyOf, type OutboxRow } from '../store/store';
-import { outboxQuorum, planOutbox, reduceEndpoint, type EndpointReceipt, type FairCursors, type MediaAvailability, type OutboxConfiguration, type PlanRow, type TrustedOutboxSnapshot } from './outbox';
+import { outboxQuorum, planOutbox, recordTransitionTargets, reduceEndpoint, type EndpointReceipt, type FairCursors, type MediaAvailability, type OutboxConfiguration, type PlanRow, type TrustedOutboxSnapshot } from './outbox';
 const hash = (n: number) => n.toString(16).padStart(64, '0');
 const target = (id: string) => ({ id, url: id, aliases: [id] });
 const config: OutboxConfiguration = { revision: 'record:1:policy:1', mode: 2, relays: [target('wss://a'), target('wss://b'), target('wss://c')], media: [target('https://a'), target('https://b')], invalid: [] };
@@ -35,6 +35,8 @@ describe('outbox endpoint reducer and quorum', () => {
   });
 
   it('remembers explicit refusal independently of later network errors and resets only its retry schedule', () => {
+    // The wait a relay asked for is its own: a later failure to reach it is not that wait.
+    expect(reduceEndpoint({ ...refused, note: 'rate-limited: slow down' }, { kind: 'result', nowSec: 200, outcome: { kind: 'error', code: 'connection' } })).toMatchObject({ state: 'refused', note: 'connection' });
     const next = reduceEndpoint(refused, { kind: 'result', nowSec: 200, outcome: { kind: 'error', code: 'connection' } });
     expect(next).toEqual({ state: 'refused', attempts: 2, nextAt: 210, note: 'restricted: size' });
     expect(reduceEndpoint(next, { kind: 'reset', nowSec: 205 })).toEqual({ state: 'refused', attempts: 0, nextAt: 205, note: 'restricted: size' });
@@ -117,8 +119,10 @@ describe('pure bounded fair outbox planning', () => {
     expect(planOutbox({ nowSec: 100, snapshot: snapshot([event, text]), active: true, reserved: [], cursors }).dispatch.every((d) => d.key.ref === hash(2))).toBe(true);
     event.dependencies = new Map([[hash(10), { kind: 'uploadable', localBytes: false, accepted: ['https://a', 'https://b'] }], [hash(11), { kind: 'blocked', reason: 'poster-not-uploaded' }]]);
     expect(planOutbox({ nowSec: 100, snapshot: snapshot([event]), active: true, reserved: [], cursors }).dispatch).toEqual([]);
-    event.dependencies = new Map([[hash(10), { kind: 'device-only', localBytes: true, reason: 'child-media-declined' }]]);
-    expect(planOutbox({ nowSec: 100, snapshot: snapshot([event]), active: true, reserved: [], cursors }).dispatch).toHaveLength(3);
+    for (const localBytes of [true, false]) {
+      event.dependencies = new Map([[hash(10), { kind: 'device-only', localBytes, reason: 'child-media-declined' }]]);
+      expect(planOutbox({ nowSec: 100, snapshot: snapshot([event]), active: true, reserved: [], cursors }).dispatch).toHaveLength(3);
+    }
     event.dependencies = new Map();
     expect(planOutbox({ nowSec: 100, snapshot: snapshot([event]), active: true, reserved: [], cursors }).dispatch).toEqual([]);
   });
@@ -131,4 +135,13 @@ describe('pure bounded fair outbox planning', () => {
     expect(planOutbox({ nowSec: 100, snapshot: snapshot([r]), active: true, reserved: [], cursors }).dispatch.some((d) => d.endpoint === 'wss://a')).toBe(true);
     expect(() => planOutbox({ nowSec: 100, snapshot: snapshot([r]), active: true, reserved: [], cursors, limits: { eventSlots: NaN, blobSlots: 1, maxDispatch: 5 } })).toThrow();
   });
+});
+
+describe('the relays a change of storage left', () => {
+  const left = { previous: [target('wss://old1'), target('wss://old2')], transitions: [{ record: 'r3', relays: ['wss://old1'] }, { record: 'r5', relays: ['wss://old2'] }] };
+  const records = ['r1', 'r2', 'r3', 'r4', 'r5', 'r6'].map((eventId) => ({ eventId })), ids = (record: string) => recordTransitionTargets(left, records, record).map((value) => value.id);
+  it('also get a copy of that record version and of each one before it, and none of a later one', () => {
+    expect(['r1', 'r3', 'r4', 'r5', 'r6'].map(ids)).toEqual([['wss://old1', 'wss://old2'], ['wss://old1', 'wss://old2'], ['wss://old2'], ['wss://old2'], []]);
+  });
+  it('get nothing of a version that isn\'t in the chain', () => { expect(ids('other')).toEqual([]); });
 });

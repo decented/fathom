@@ -58,7 +58,7 @@ async function harness(count = 65, proof = 65, makeStore?: (s: Scenario, hooks: 
   await put(keys, epochIndexName(dad.tiers.family!), utf8(JSON.stringify([recipientEpoch])));
   await store.commit({ events: { put: s.events.map(row) } });
   const actual = await loadKeyRing({ records: [s.fx.record], keyStore: keys, record: s.fx.record, vaultConfigs: new Map(), recipientPerson: v.owner });
-  const snapshot = (await rebuild({ events: s.events, seedRecords: s.fx.recordEvents, anchor: v.owner, familyId: s.fx.familyId, keys: async () => actual, caches: caches() }))!;
+  const snapshot = (await rebuild({ removals: [], events: s.events, seedRecords: s.fx.recordEvents, anchor: v.owner, familyId: s.fx.familyId, keys: async () => actual, caches: caches() }))!;
   const configs = foldedConfigs(snapshot), metaKey = rng.bytes(32), vault = createMetaVault(metaKey.slice(), rng), notified = vi.fn();
   const baseDeps = { device: s.fx.devices.mumPhone, person: v.owner, keyStore: keys, keyPrimitives, rawStore: store, metaVault: vault,
     clock: fixedClock(1800000000), rng, open: () => true, writable: () => true, snapshot: () => snapshot, ring: () => actual,
@@ -102,6 +102,12 @@ describe('private physical atomic owner-family epoch producer', () => {
     try { await new Promise(resolve => setImmediate(resolve)); expect(settled).toBe(false); expect(nextEntered).toBe(false); }
     finally { release.resolve(); await pending; await next; }
     expect(await pending).toEqual({ kind: 'refused', reason: 'stale-record' }); expect(close).toHaveBeenCalled(); expect(await h.wraps()).toEqual([]);
+  });
+
+  it('sends a tier with 300 epochs without 44 of them, says so, and makes nothing new the next time', async () => {
+    const h = await harness(300, 65); expect(await h.run()).toMatchObject({ kind: 'committed', created: 5, remaining: 0, leftOut: 44 });
+    expect(await h.run()).toMatchObject({ kind: 'unchanged', created: 0, existing: 5, leftOut: 44 });
+    const few = await harness(256, 65); expect(await few.run()).not.toHaveProperty('leftOut');
   });
 
   it('continues a bounded prefix and preserves earlier exact ciphertext and relay receipts', async () => {
@@ -167,7 +173,7 @@ describe('private physical atomic owner-family epoch producer', () => {
     const config = h.s.fact('mumPhone', 'mum', 'private', { type: 'vault.config', item: '81'.repeat(16), op: 'edit', set: {
       roots: { [rootFingerprint(v.root)]: { current: true, n: 2 } } } });
     await h.store.commit({ events: { put: [row(config)] } });
-    const ordinary = (await rebuild({ events: h.s.events, seedRecords: h.s.fx.recordEvents, anchor: h.s.fx.people.mum.pubkey,
+    const ordinary = (await rebuild({ removals: [], events: h.s.events, seedRecords: h.s.fx.recordEvents, anchor: h.s.fx.people.mum.pubkey,
       familyId: h.s.fx.familyId, keys: async () => h.actual, caches: caches() }))!;
     expect(ordinary.ledger.status.get(config.id)?.kind).toBe('accepted'); expect(foldedConfigs(ordinary)).not.toEqual(h.configs);
     const entropy = vi.spyOn(h.rng, 'bytes'); expect(await h.run()).toEqual({ kind: 'refused', reason: 'state-not-ready' }); expect(entropy).not.toHaveBeenCalled(); expect(await h.wraps()).toEqual([]);

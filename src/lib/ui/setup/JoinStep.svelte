@@ -49,6 +49,8 @@
   let asked: string | null = null;
   /** A join this screen has shown: when it leaves the unfinished list (done, or removed) the person goes on to the app, never back to sign-in. */
   let shown = $state(false);
+  // Sign-in has a title of its own; this screen's is set again when it is done.
+  const signInShown = $derived(joining === null && signingIn && invite !== null && !shown);
   /** "Used Fathom before?" was answered yes: the join is over and the screen goes on to restoring itself, not home. */
   let leaving = false;
   $effect(() => {
@@ -174,10 +176,10 @@
 </script>
 
 <svelte:head>
-  <title>{t('setup.join.title')}</title>
+  {#if !signInShown}<title>{t('setup.join.title')}</title>{/if}
 </svelte:head>
 
-{#if joining === null && signingIn && invite && !shown}
+{#if signInShown && invite}
   <SignIn {invite} />
 {:else if removing && joining}
   <main class="setup-page">

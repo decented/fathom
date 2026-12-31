@@ -3,6 +3,7 @@
   import { STORAGE_MODE_FLOW } from '../../app/storage-mode';
   import { browserEndpointCodec } from '../../platform/browser/sync-endpoint';
   import type { StorageView } from '../../views/storage';
+  import { focusOnMount, focusWhen } from '../setup/focus';
   import { shell } from '../shell/shell.svelte';
   import { t } from '../t';
   import { familyHost } from './family-host.svelte';
@@ -15,6 +16,7 @@
   let { storage }: { storage: StorageView } = $props();
 
   let open = $state(false);
+  let cancelled = $state(false);
   let relays = $state('');
   let media = $state('');
   let busy = $state(false);
@@ -27,6 +29,7 @@
     relays = textOf(on ? storage.relays.map((r) => r.address) : SUGGESTED_RELAYS);
     media = textOf(on ? storage.media.map((r) => r.address) : SUGGESTED_MEDIA);
     problem = null;
+    cancelled = false;
     open = true;
   }
 
@@ -70,7 +73,7 @@
       <div class="field">
         <label for="storage-relays">{t('storage.form.relays')}</label>
         <p class="help" id="storage-relays-help">{t('storage.form.relaysHelp')}</p>
-        <textarea id="storage-relays" bind:value={relays} rows="5" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="storage-relays-help"></textarea>
+        <textarea id="storage-relays" use:focusOnMount bind:value={relays} rows="5" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="storage-relays-help"></textarea>
       </div>
       <div class="field">
         <label for="storage-media">{t('storage.form.media')}</label>
@@ -80,14 +83,14 @@
       {#if !on && linesOf(relays).length > 0}<p class="help">{t(personal('storage.form.suggested', 'solo.storage.form.suggested'))}</p>{/if}
       <div class="actions">
         <button type="submit" class="primary" disabled={busy || shell.editsHeld}>{t('storage.form.review')}</button>
-        <button type="button" disabled={busy} onclick={() => (open = false)}>{t('common.cancel')}</button>
+        <button type="button" disabled={busy} onclick={() => { cancelled = true; open = false; }}>{t('common.cancel')}</button>
       </div>
     </form>
   {:else if storage.mode === 3}
     <p class="help">{t(personal('storage.form.unsupported', 'solo.storage.form.unsupported'))}</p>
   {:else}
     <div class="actions">
-      <button type="button" class="primary" disabled={shell.editsHeld} onclick={edit}>{on ? t('storage.form.change') : t('storage.form.turnOn')}</button>
+      <button type="button" class="primary" use:focusWhen={cancelled} disabled={shell.editsHeld} onclick={edit}>{on ? t('storage.form.change') : t('storage.form.turnOn')}</button>
       {#if on}<button type="button" disabled={shell.editsHeld || busy} onclick={() => void begin({ mode: 1 })}>{t('storage.form.turnOff')}</button>{/if}
     </div>
   {/if}

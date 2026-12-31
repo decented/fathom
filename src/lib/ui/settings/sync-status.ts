@@ -75,13 +75,19 @@ const RELAY_STATE: Readonly<Record<LiveRelayState, MessageId>> = {
 /** Spec 05 §6 per-relay live state; connected never means the server holds everything. */
 export function relayStateMessage(state: LiveRelayState): MessageId { return RELAY_STATE[state]; }
 /** Spec 04 §6: what the Sync panel and the removal screen say while a rotation's keys wait. */
-export function keysWaitingMessage(why: KeysWaiting): MessageId { return why === 'cannot-send' ? 'sync.panel.keysWaitingCannotSend' : 'sync.panel.keysWaiting'; }
+export function keysWaitingMessage(why: KeysWaiting): MessageId {
+  return why === 'too-large' ? 'sync.panel.keysTooLargeToSend' : why === 'cannot-send' ? 'sync.panel.keysWaitingCannotSend' : 'sync.panel.keysWaiting';
+}
 /** Per-lane lines where a lane does something the person may notice. */
 export function laneMessages(transport: SyncTransportStatus): MessageId[] {
   const lines: MessageId[] = [];
   if (transport.publish === 'stopped' && transport.network !== 'off') lines.push('sync.panel.stopped');
   if (transport.wrapBlocker === 'record-too-large') lines.push('sync.panel.recordTooLarge');
   if (transport.keysWaiting) lines.push(keysWaitingMessage(transport.keysWaiting));
+  if (transport.keysRefused) lines.push('sync.panel.keysTooLargeToTake');
+  if (transport.keysRefused === 'too-large-removed') lines.push('sync.panel.keysTooLargeRemoved');
+  if (transport.ownKeysWait && transport.network === 'running') lines.push('sync.panel.ownKeysWait');
+  if (transport.keysLeftOut) lines.push('sync.panel.keysLeftOut');
   if (transport.identityRefused) lines.push('sync.panel.identityAuthRequired');
   if (transport.ingress === 'running') lines.push('sync.panel.receiving');
   else if (transport.ingress === 'queued') lines.push('sync.panel.receiveQueued');

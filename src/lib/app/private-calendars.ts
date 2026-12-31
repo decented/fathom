@@ -7,7 +7,7 @@ import {
   encodePcalEntry, newestPcalMeta, openPcalEntry, openPcalMeta, pcalEntryEvent, pcalPlaintextHash, PCAL_ENTRY_KIND, PCAL_LIVE_MAX, PCAL_TOTAL_MAX_BYTES, readPcalTags,
   utf8Bytes, verifyPcalEvent, type PcalEntry, type PcalEvent, type PcalMeta,
 } from '../core/calendar/pcal-wire';
-import { addDays, isWallTime, wallToInstant } from '../core/calendar';
+import { dayAfter, isWallTime, wallToInstant } from '../core/calendar';
 import { pickEvent, type VerifyCache } from '../core/events/event';
 import type { SignedEvent } from '../core/ports';
 import {
@@ -195,7 +195,7 @@ export function privateCommunityEvent(pub: string, d: string, entry: PcalEntry, 
     entry: pcalEntryEvent(entry, d),
   };
   if (!isWallTime(entry.start)) {
-    return { ...base, allDay: true, startDate: entry.start.date, ...(entry.end ? { endDate: addDays(entry.end.date, 1) } : {}) };
+    return { ...base, allDay: true, startDate: entry.start.date, ...(entry.end ? { endDate: dayAfter(entry.end.date) } : {}) };
   }
   const start = wallToInstant(entry.start);
   const end = entry.end && isWallTime(entry.end) ? wallToInstant(entry.end) : undefined;

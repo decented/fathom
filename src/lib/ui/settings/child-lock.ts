@@ -1,4 +1,5 @@
 import { childLockSelfKey, type DeviceDb } from '../../app/device-db';
+import type { ProfileRow } from '../../app/profiles';
 
 export { childLockSelfKey };
 
@@ -13,4 +14,9 @@ export async function childMayChangeLock(db: Pick<DeviceDb, 'setting'>, childPro
 /** A guardian lets the child change their own lock, or takes that back (the setting is removed: off is the default). */
 export async function allowChildLockChange(db: Pick<DeviceDb, 'putSetting'>, childProfileId: string, allowed: boolean): Promise<void> {
   await db.putSetting(childLockSelfKey(childProfileId), allowed ? '1' : null);
+}
+
+/** Whether a guardian of this child's family has a finished profile on this device: only there can a child's lock be set or reset (spec 15 §3). */
+export function guardianOnThisDevice(child: Pick<ProfileRow, 'familyId'>, profiles: readonly Pick<ProfileRow, 'id' | 'role' | 'familyId'>[], unfinished: readonly { profileId: string }[]): boolean {
+  return profiles.some((p) => p.role === 'guardian' && p.familyId === child.familyId && !unfinished.some((u) => u.profileId === p.id));
 }

@@ -91,6 +91,8 @@ describe.skipIf(!large)('a flood of a removed device\'s dropped rows does not st
     const present = async () => { const held = new Set([...await rig.held(), ...await rig.parked()]); return real.filter(event => held.has(event.id)).length; };
     expect(rig.verdicts).toEqual(['partial']);
     expect(await present()).toBe(real.length);
+    // The sweep ended, so the family's facts count as read and this phone's own keys may go out (04 §5).
+    expect(rig.reads.at(-1) ?? null).not.toBeNull();
     // It is never called caught up while the flood lasts, and what it costs is bounded: the finished sweep rests.
     const reads = rig.relay.log.reqs.filter(req => req['ids'] === undefined && (req['kinds'] as number[]).includes(4460)).length;
     expect(await rig.pass()).toBe(false);

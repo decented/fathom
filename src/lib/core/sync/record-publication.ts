@@ -6,11 +6,12 @@ import { parseWire, wireJson } from '../events/wire';
 import { KIND_FACT, readFactTags } from '../events/fact-event';
 import { MetaSealError } from '../keys/meta-seal';
 import { outboxKeyOf, type DeletedRow, type Store } from '../store/store';
-import { transitionTargets, type OutboxConfiguration } from './outbox';
+import { recordTransitionTargets, type OutboxConfiguration } from './outbox';
 import { captureEpochFanoutRows } from './epoch-fanout-retry';
 import { EpochFanoutEvidenceError } from './epoch-fanout-evidence';
 import { EpochFanoutInventoryError } from './epoch-fanout-inventory';
 import { recordFanoutGuard } from './record-fanout';
+import { olderRecordCopy } from './record-versions';
 import type { RecordPublicationContext } from './record-publication-entry';
 import type { InspectRecordPublicationOptions, InspectRecordPublicationResult, RecordPublicationRefusal } from './record-publication-types';
 import { captureRetainedOriginCut, retainedHex64 } from './retained-origin-scope';
@@ -26,8 +27,9 @@ class PublicationError extends Error {
 }
 function fail(reason: RecordPublicationRefusal): never { throw new PublicationError(reason); }
 
-/** Current-head-only, actual-writer proof. Historical origin is an input to this
- * proof, never a current permission. This function performs no writes or I/O to a relay. */
+/** Actual-writer proof under the current head. Historical origin is an input to this
+ * proof, never a current permission. A copy of an older version in the accepted chain is proved the same way, for whoever is owed the newest (05 §5, record-versions.ts).
+ * This function performs no writes or I/O to a relay. */
 export async function inspectCurrentRecordPublication(deps: Deps, options: Pick<InspectRecordPublicationOptions, 'expectedRecord' | 'wrapId' | 'endpoint'>): Promise<InspectRecordPublicationResult> {
   const { context, scope, check } = deps, store = context.rawStore;
   try {
@@ -38,16 +40,22 @@ export async function inspectCurrentRecordPublication(deps: Deps, options: Pick<
     const initial = guard();
     if (!initial.record.guardians.some(person => person.pubkey === context.person)) fail('not-managing');
     const configuration = deps.configuration(); check();
-    // spec 05 §1: the record version that changed storage also goes to the relays it left.
     if ((configuration.mode !== 2 && !configuration.farewell) || configuration.invalid.some(value => value.role === 'relay')
-      || ![...configuration.relays, ...transitionTargets(configuration, options.expectedRecord)].some(target => target.id === options.endpoint && target.url === options.endpoint)) fail('invalid-configuration');
-    const source = context.source(snapshot!); check();
-    if (!source || source.id !== options.expectedRecord) fail('record-unavailable');
-    const sourceWire = recordSourceWire(source), signed = verifySignedEvent(parseWire(sourceWire)); check();
-    const parsed = signed && parseFamilyRecord(signed);
-    if (!signed || signed.id !== options.expectedRecord || !parsed || parsed.familyId !== initial.record.familyId
-      || parsed.managing !== context.person) fail('record-unavailable');
-    const sourceDigest = wireDigest(sourceWire);
+      || ![...configuration.relays, ...(configuration.previous ?? [])].some(target => target.id === options.endpoint && target.url === options.endpoint)) fail('invalid-configuration');
+    // spec 05 §1: the record version that changed storage also goes to the relays it left, and so does each one before it.
+    const reaches = (recordId: string): boolean => [...configuration.relays, ...recordTransitionTargets(configuration, snapshot!.records, recordId)]
+      .some(target => target.id === options.endpoint && target.url === options.endpoint);
+    const chain = context.chain(snapshot!); check();
+    const digestOf = (recordId: string): string => {
+      const source = chain?.find(value => value.id === recordId);
+      if (!source) fail('record-unavailable');
+      const sourceWire = recordSourceWire(source), signed = verifySignedEvent(parseWire(sourceWire)); check();
+      const parsed = signed && parseFamilyRecord(signed);
+      if (!signed || signed.id !== recordId || !parsed || parsed.familyId !== initial.record.familyId
+        || recordId === options.expectedRecord && parsed.managing !== context.person) fail('record-unavailable');
+      return wireDigest(sourceWire);
+    };
+    digestOf(options.expectedRecord);
     const read = async <T>(name: keyof Store, start: (method: unknown) => Promise<T>): Promise<T> => {
       check(); const method = store[name]; check(); const result = await scope.wait(() => start(method)); check(); return result;
     };
@@ -77,11 +85,14 @@ export async function inspectCurrentRecordPublication(deps: Deps, options: Pick<
     // Recompute sender and recipient authority from the current accepted model,
     // independently of the authenticated historical tuple and queue receipts.
     const current = guard();
-    // This device's envelope of an older record version: the accepted record never goes back, so it is never publishable again.
-    if (tuple[2] === current.record.familyId && tuple[3] !== current.record.eventId && tuple[4] === context.person && tuple[5] === context.device.pubkey) fail('superseded');
-    if (tuple[2] !== current.record.familyId || tuple[3] !== current.record.eventId || tuple[4] !== context.person
-      || tuple[5] !== context.device.pubkey || proof.senderBinding !== current.senderBinding || proof.sourceDigest !== sourceDigest) fail('invalid-local-state');
-    const recipient = current.recipients.find(value => value.role === tuple[6] && value.key === tuple[7]);
+    if (tuple[2] !== current.record.familyId || tuple[4] !== context.person || tuple[5] !== context.device.pubkey) fail('invalid-local-state');
+    // This device's envelope of an older record version: still owed to whoever is owed the newest, which is taken in only after it.
+    if (tuple[3] !== current.record.eventId && olderRecordCopy(snapshot!, tuple, proof.senderBinding, proof.recipientBinding) === 'gone') fail('superseded');
+    if (!reaches(tuple[3])) fail('invalid-configuration');
+    if (proof.senderBinding !== current.senderBinding || proof.sourceDigest !== digestOf(tuple[3])) fail('invalid-local-state');
+    // One made while the device's binding couldn't be read stays good once it can be, and the device proves live: the record is the same.
+    const recipient = tuple[6] === 'listed-device' && current.recipients.some(value => value.role === 'device' && value.key === tuple[7])
+      ? { role: tuple[6], key: tuple[7], binding: null } : [...current.recipients, ...current.listed].find(value => value.role === tuple[6] && value.key === tuple[7]);
     if (!recipient || recipient.binding !== proof.recipientBinding) fail('recipient-not-ready');
     const proveBindings = (all: Awaited<ReturnType<typeof rows>>): void => {
       for (const id of new Set([current.senderBinding, ...(recipient.binding === null ? [] : [recipient.binding])])) {
@@ -96,7 +107,7 @@ export async function inspectCurrentRecordPublication(deps: Deps, options: Pick<
     proveBindings(initialRows);
     const finalRows = await rows(), final = select(finalRows, await barriers()); check(); proveBindings(finalRows);
     if (JSON.stringify([final.row, final.queue]) !== JSON.stringify([held.row, held.queue])) fail('invalid-local-state');
-    const guarded = new Set([source.id, proof.wrapId, current.senderBinding, ...(recipient.binding === null ? [] : [recipient.binding])]);
+    const guarded = new Set([options.expectedRecord, tuple[3], proof.wrapId, current.senderBinding, ...(recipient.binding === null ? [] : [recipient.binding])]);
     if (final.barriers.some(row => row.type === 'event' && guarded.has(row.id))) fail('invalid-local-state');
     const afterConfiguration = deps.configuration(); check(); guard();
     if (afterConfiguration.revision !== configuration.revision) fail('invalid-configuration');

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PartFailed from '../shell/PartFailed.svelte';
   import { t } from '../t';
   import { shell } from '../shell/shell.svelte';
   import TryList from './TryList.svelte';
@@ -13,7 +14,7 @@
   <!-- The build target is compared alone, so other builds drop the branch and its import (desktop/DesktopNote.svelte). -->
   {#if import.meta.env.VITE_FATHOM_TARGET === 'desktop'}
     {#if shell.snap.failure === 'keychain' || shell.snap.failure === 'keychain-mismatch'}
-      {#await import('../desktop/DesktopNote.svelte') then { default: DesktopNote }}<DesktopNote which={shell.snap.failure === 'keychain' ? 'keychainUnavailable' : 'keychainMismatch'} />{/await}
+      {#await import('../desktop/DesktopNote.svelte') then { default: DesktopNote }}<DesktopNote which={shell.snap.failure === 'keychain' ? 'keychainUnavailable' : 'keychainMismatch'} />{:catch}<PartFailed />{/await}
     {/if}
   {/if}
   <TryList problem="unknown" />

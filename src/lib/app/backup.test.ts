@@ -1,12 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import { CATCH_UP_PROGRESS_NAME, readSignerConnection, SESSION_KEY_NAME, writeNip55Link } from './key-names';
 import { addChild, ADA, familyWorld, type FamilyWorld, GUARDIAN_ANSWERS, SAM, startAdd, until } from '../../../test/fakes/family-world';
-import { withDamagedBlob } from '../../../test/fixtures/damaged-export';
+import { withDamagedBlob, withHeaderFormat, withManifestFormat } from '../../../test/fixtures/damaged-export';
 import { fakeSigner } from '../../../test/fake-signer';
 import { type ExportSource, itemKey, memoryStore, newDeviceKey, readExportHeader, rootFingerprint, rootKeyName, type Store, wireJson, writeExport, writeExportTo } from '../core';
-import { abandonRestore, anchorOf, type AnchorChoice, makeExport, measureContents, noteExported, readBackExport, readRecoverNote, corruptNoteMoot, RECOVERY_ID, recoverRestored, restoredRole, restoreFromFile, type RestoreHooks, type RestoreOutcome, restoreOf, type RestorePorts, resumeRecovery, stopFinishingRestore, verifyExport } from './backup';
+import { abandonRestore, anchorOf, goOnWithRestore, type RecoverNote, backupShown, type AnchorChoice, makeExport, measureContents, noteExported, readBackExport, readRecoverNote, corruptNoteMoot, RECOVERY_ID, recoverRestored, restoredRole, restoreFromFile, type RestoreHooks, type RestoreOutcome, restoreOf, type RestorePorts, resumeRecovery, stopFinishingRestore, verifyExport } from './backup';
+import { sealRemovalNotice } from '../core/sync/removal-notice';
+import { signDeterministic } from '../../../test/deterministic-sign';
 import { type RekeyPorts, rekeyProfile } from './rekey';
 import { childDevicesBoundBy, pendingCuts, removeChildDevice } from './child-devices';
+import { readRestoreWait, type RestoreWait } from './restore-wait';
 import { finishingView } from '../ui/backup/finishing';
 import { stopsForGood } from '../ui/backup/outcomes';
 import { lastExportKey, restoreRecoverKey } from './device-db';
@@ -464,6 +467,20 @@ describe('a read that fails is not a damaged file (spec 05 §9)', () => {
   });
 });
 
+describe('a file made by a newer version (spec 05 §9)', () => {
+  it('is said to be newer, by the number in its header or in its manifest, and the file this version knows still restores', async () => {
+    const w = familyWorld();
+    const { g0, file } = await exported(w);
+    const fresh = await freshDevice(w, g0);
+    const restored = async (bytes: Uint8Array) => restoreFromFile((await w.db.profile(fresh.id))!, bytes, restorePorts(w), hooks());
+    expect(await restored(withHeaderFormat(file, 2))).toEqual({ ok: false, reason: 'cannot-open', detail: 'newer' });
+    expect(await restored(await withManifestFormat(file, w.guardianSigner, 2))).toEqual({ ok: false, reason: 'cannot-open', detail: 'newer' });
+    expect(await restored(withHeaderFormat(file, 0))).toEqual({ ok: false, reason: 'cannot-open' });
+    expect(await restored(await withManifestFormat(file, w.guardianSigner, '2'))).toEqual({ ok: false, reason: 'cannot-open' });
+    done(await restored(file));
+  });
+});
+
 describe('export (spec 05 §9)', () => {
   it('builds a file that reads back as this device\'s export for this person, and notes the time', async () => {
     const w = familyWorld();
@@ -727,17 +744,17 @@ describe('restore into a fresh profile, then recovery (spec 05 §9, 02 §2; 16 "
     expect(await restoreFromFile(out.profile, file, restorePorts(w), hooks())).toEqual({ ok: false, reason: 'not-restorable' });
   });
 
-  it('is refused while the record lists another live device of the person (02 §2), and can then be given up', async () => {
+  it('names another device the record still lists before the recovery (02 §2), touches nothing until the person answers, and can then be given up', async () => {
     const w = familyWorld();
     const { g0, file } = await exported(w, { otherDevice: true });
     const fresh = await freshDevice(w, g0);
-    const out = await restoreFromFile(fresh, file, restorePorts(w), hooks());
-    expect(out).toEqual({ ok: false, reason: 'other-device' });
-    const row = (await w.db.profile(fresh.id))!;
-    // The restore stays a restore (setup `usedBefore`, no family id): nothing finished, nothing noted for the recovery.
-    expect(readSetup(row)).toMatchObject({ state: 'usedBefore' });
-    expect(row.familyId).toBeUndefined();
-    expect(await w.db.setting(restoreRecoverKey(fresh.id))).toBeNull();
+    const out = done(await restoreFromFile(fresh, file, restorePorts(w), hooks()));
+    const s = await w.open(w.main.runtime, out.profile);
+    expect(await resumeRecovery(s, { db: w.db, clock: w.clock })).toBe(true); await s.settled();
+    const other = s.snapshot()!.records.at(-1)!.devices[g0.person]!.find((d) => d !== g0.device)!;
+    expect(readRestoreWait(s.state().scheduler.waiting.find((x) => x.what === RECOVERY_ID)?.detail)).toEqual({ kind: 'device', device: other, label: '', children: [], others: false });
+    expect(s.snapshot()!.ledger.devices.get(g0.device)?.by).toBeNull(); expect(s.state().finishingRestore).toBe(true);
+    await s.close();
     // It authored nothing in the family's name, so it can be given up: keys, database and row go, and My Signet is named.
     const gone = await abandonRestore(restorePorts(w), fresh.id);
     expect(gone).toMatchObject({ ok: true, disconnect: { clientPubkey: expect.not.stringMatching(fresh.device) as unknown as string } });
@@ -746,11 +763,30 @@ describe('restore into a fresh profile, then recovery (spec 05 §9, 02 §2; 16 "
     expect(await abandonRestore(restorePorts(w), fresh.id)).toEqual({ ok: false, reason: 'no-profile' });
   });
 
+  it('removes that device with the recovery once the person says it is gone, and keeps the answer when the app closes in between', async () => {
+    const w = familyWorld();
+    const { g0, file } = await exported(w, { otherDevice: true });
+    const fresh = await freshDevice(w, g0);
+    const out = done(await restoreFromFile(fresh, file, restorePorts(w), hooks()));
+    const s = await w.open(w.main.runtime, out.profile);
+    await resumeRecovery(s, { db: w.db, clock: w.clock }); await s.settled();
+    const wait = readRestoreWait(s.state().scheduler.waiting.find((x) => x.what === RECOVERY_ID)?.detail)!;
+    if (wait.kind !== 'device') throw new Error('not asked about the device');
+    const raw = JSON.parse((await w.db.setting(restoreRecoverKey(fresh.id)))!) as object;
+    await s.close();
+    await w.db.putSetting(restoreRecoverKey(fresh.id), JSON.stringify({ ...raw, gone: [wait.device, 'not a key'] }));
+    const again = await recovered(w, out.profile), ledger = again.snapshot()!.ledger;
+    expect(ledger.identityCuts(wait.device, g0.person)).toEqual(['0']);
+    expect(ledger.devices.get(g0.device)?.by).toBe('identity'); expect(ledger.devices.get(fresh.device)).toMatchObject({ person: g0.person, cut: null });
+    expect(again.state().finishingRestore).toBe(false);
+    await again.close();
+  });
+
   it('giving up repeated after the keys went (a native vault says `Destroyed`) finishes', async () => {
     const w = familyWorld();
     const { g0, file } = await exported(w, { otherDevice: true });
     const fresh = await freshDevice(w, g0);
-    expect(await restoreFromFile(fresh, file, restorePorts(w), hooks())).toEqual({ ok: false, reason: 'other-device' });
+    done(await restoreFromFile(fresh, file, restorePorts(w), hooks()));
     const ports = restorePorts(w), keyStoreFor = ports.keyStoreFor;
     const gone = await abandonRestore({ ...ports, keyStoreFor: (id) => Object.assign(keyStoreFor(id), { destroy: () => Promise.reject(Object.assign(new Error('gone'), { name: 'Destroyed' })) }) }, fresh.id);
     expect(gone).toMatchObject({ ok: true });
@@ -905,7 +941,7 @@ describe('the restore finishes before anything is saved (spec 01 §4 "Resuming, 
     const unlisted = newDeviceKey(w.rng).pubkey;
     expect((snap.records.at(-1)!.devices[g0.person] ?? []).includes(unlisted)).toBe(false);
     const bound = new Map(snap.ledger.devices);
-    bound.set(unlisted, { person: g0.person, by: null } as never);
+    bound.set(unlisted, { person: g0.person, by: null, bindingL: '1' } as never);
     expect(await moot('{"from": 7}', bound)).toBe(false);
     expect(await moot('not json', bound)).toBe(false);
     // The same unlisted device does not matter when the note names another device that is gone.
@@ -969,7 +1005,7 @@ describe('the restore finishes before anything is saved (spec 01 §4 "Resuming, 
     let recoverCalls = 0;
     const seen = { ...real, snapshot: () => changed, recover: (...a: Parameters<typeof real.recover>) => (recoverCalls++, real.recover(...a)) } as typeof real;
     const outcome = await s.withHost((host) => recoverRestored({ ...host, fathom: () => seen }, { db: w.db, clock: w.clock }, note, new AbortController().signal));
-    expect(outcome).toEqual({ status: 'refused', detail: 'other-device' });
+    expect(outcome.status === 'refused' && readRestoreWait(outcome.detail)).toMatchObject({ kind: 'device', device: other });
     // Core's recovery was never called (it would have removed that device), nothing was bound, and the note is still there.
     expect(recoverCalls).toBe(0);
     expect(real.snapshot()!.ledger.devices.get(fresh.device)?.person).toBeUndefined();
@@ -978,6 +1014,39 @@ describe('the restore finishes before anything is saved (spec 01 §4 "Resuming, 
     const fine = await s.withHost((host) => recoverRestored(host, { db: w.db, clock: w.clock }, note, new AbortController().signal));
     expect(fine).toEqual({ status: 'done' });
     await s.close();
+  });
+});
+
+describe('a device of the person that the record doesn\'t list (spec 02 §2 "Another device")', () => {
+  it('is asked about like a listed one, after those; the last eight added by name and the rest by their number, once, and one that turns up after that goes with them unasked', async () => {
+    const w = familyWorld(), { g0, file } = await exported(w), fresh = await freshDevice(w, g0), out = done(await restoreFromFile(fresh, file, restorePorts(w), hooks())), s = await w.open(w.main.runtime, out.profile), real = s.fathom(), snap = real.snapshot()!;
+    const key = (n: number): string => (n + 16).toString(16).repeat(32), listed = key(99), inRecord = [listed], unlisted = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), calls: (readonly string[] | undefined)[] = [];
+    let answer: Awaited<ReturnType<typeof real.recover>> = { ok: false, reason: 'waiting-for-signer' };
+    const record = snap.records.at(-1)!, at = () => ({ ...snap, records: [{ ...record, devices: { ...record.devices, [g0.person]: [...record.devices[g0.person]!, ...inRecord] } }],
+      ledger: Object.create(snap.ledger, { devices: { value: new Map<string, object>([...snap.ledger.devices, ...[...unlisted].map((n) => [key(n), { person: g0.person, by: null, cut: null, cuts: [], bindingL: String(n), bindingFactId: '' }] as const)]) } }) as typeof snap.ledger });
+    const seen = { ...real, snapshot: at, recover: async (_: unknown, o: { asked?: readonly string[] }) => (calls.push(o.asked), answer) } as unknown as typeof real, ports = { db: w.db, clock: w.clock };
+    const round = async (): Promise<RestoreWait | null> => {
+      const o = await s.withHost(async (host) => recoverRestored({ ...host, fathom: () => seen }, ports, readRecoverNote((await w.db.setting(restoreRecoverKey(fresh.id)))!) as RecoverNote, new AbortController().signal));
+      return o.status === 'refused' ? readRestoreWait(o.detail) : null;
+    };
+    const asked: unknown[] = []; for (let wait = await round(); wait !== null; wait = await round()) { asked.push(wait.kind === 'device' ? [wait.device, wait.unconfirmed === true] : wait.kind === 'stay' ? wait.more : wait.kind); expect(calls).toEqual([]); await goOnWithRestore(s, { db: w.db }, wait); }
+    expect(asked).toEqual([[listed, false], ...[10, 9, 8, 7, 6, 5, 4, 3].map((n) => [key(n), true]), [key(2), key(1)]]);
+    expect(calls).toEqual([expect.arrayContaining([g0.device, listed, ...[...unlisted].map(key)])]);
+    unlisted.add(11); expect(await round()).toBeNull(); expect(calls.at(-1)).toContain(key(11));
+    // One that the record comes to list is asked about by name, however many were agreed to.
+    inRecord.push(key(98)); expect(await round()).toMatchObject({ kind: 'device', device: key(98) }); inRecord.pop();
+    // One that core finds in the round itself: noted, and the round begins again.
+    answer = { ok: false, reason: 'waiting-for-signer', moved: true, unasked: [key(12)] }; expect(await round()).toBeNull(); expect((readRecoverNote((await w.db.setting(restoreRecoverKey(fresh.id)))!) as RecoverNote).gone).toContain(key(12));
+    // A listed one is asked about whenever it comes.
+    answer = { ok: false, reason: 'waiting-for-signer', moved: true, unasked: [key(99)] }; await w.db.putSetting(restoreRecoverKey(fresh.id), JSON.stringify({ from: g0.device, label: 'New phone', platform: 'web', later: true }));
+    expect(await round()).toMatchObject({ kind: 'device', device: listed }); await s.close();
+  });
+  it('is asked about, once the person agreed that what still arrives may be cut, only where core says that it would count', async () => {
+    const w = familyWorld(), { g0, file } = await exported(w), fresh = await freshDevice(w, g0), out = done(await restoreFromFile(fresh, file, restorePorts(w), hooks())), s = await w.open(w.main.runtime, out.profile), real = s.fathom(), snap = real.snapshot()!, other = 'ab'.repeat(32), calls: unknown[] = [];
+    const ledger = Object.create(snap.ledger, { devices: { value: new Map<string, object>([...snap.ledger.devices, [other, { person: g0.person, by: null, cut: null, cuts: [], bindingL: '1', bindingFactId: '' }]]) } }) as typeof snap.ledger; let answer: object = { ok: false, reason: 'waiting-for-signer' };
+    const round = () => s.withHost((host) => recoverRestored({ ...host, fathom: () => ({ ...real, snapshot: () => ({ ...snap, ledger }), recover: async (_: unknown, o: object) => (calls.push(o), answer) }) as unknown as typeof real }, { db: w.db, clock: w.clock }, { from: g0.device, label: 'New phone', platform: 'web', later: true }, new AbortController().signal));
+    expect(await round()).toEqual({ status: 'waiting', cause: 'signer' }); expect(calls).toEqual([expect.objectContaining({ asked: [g0.device], dropLater: true })]);
+    answer = { ok: false, reason: 'waiting-for-signer', moved: true, unasked: [other] }; const o = await round(); expect(o.status === 'refused' && readRestoreWait(o.detail)).toMatchObject({ kind: 'device', device: other, unconfirmed: true }); await s.close();
   });
 });
 
@@ -1060,6 +1129,17 @@ describe('size warning before an in-memory export', () => {
 });
 
 describe('export read-back (spec 05 §9 "reads the result back and verifies it"; review L3)', () => {
+  it('is not held up by this device\'s own notices of removals, which no file holds', async () => {
+    const w = familyWorld(), g0 = await w.setUpGuardian(SOLO, { lock: false }), s = await w.open(w.main.runtime, g0), by = newDeviceKey(w.rng);
+    const notice = sealRemovalNotice(signDeterministic({ kind: 4469, created_at: 1_800_000_000, tags: [['p', 'ab'.repeat(32)], ['cut', '0'], ['app', 'fathom']], content: '' }, by.secretKey), 'ab'.repeat(16), by, 1_800_000_000, w.rng);
+    expect(await s.withHost(async (host) => {
+      await host.store.commit({ events: { put: [{ id: notice.id, wire: wireJson(notice), kind: notice.kind, author: notice.pubkey, v: null, c: null, authored: false, storedAt: 1_800_000_000 }] } });
+      const made = await makeExport(host, { clock: w.clock, rng: w.rng, app: APP });
+      return made.ok && await readBackExport(made.bytes, host.store, host.device, host.profile.person);
+    })).toBe(true);
+    await s.close();
+  });
+
   it('opens the body with the device\'s own key and counts the events and blobs; a garbled body, a missing blob and another person fail', async () => {
     const w = familyWorld();
     const g0 = await w.setUpGuardian(SOLO, { lock: false });
@@ -1233,7 +1313,14 @@ describe('a guardian\'s recovery also removes the child devices the replaced dev
   it('a guardian the child has linked removes the child device in the recovery itself, closing its last facts first', async () => {
     const w = familyWorld();
     const { g0, sam, out } = await lostTablet(w, SAM);
-    const s = await recovered(w, out.profile);
+    // Without relays Sam's profile lived on that tablet: the person is told that it goes too, before anything is signed.
+    const s = await w.open(w.main.runtime, out.profile);
+    await resumeRecovery(s, { db: w.db, clock: w.clock, onError: (e) => w.errors.push(e) }); await s.settled();
+    const wait = readRestoreWait(s.state().scheduler.waiting.find((x) => x.what === RECOVERY_ID)?.detail);
+    expect(wait).toMatchObject({ kind: 'stay', names: [], hidden: 0, kids: { named: [{ device: sam.device, child: 'Sam' }], more: [], lived: true } });
+    expect(s.snapshot()!.ledger.devices.get(sam.device)).toMatchObject({ by: null });
+    expect(await goOnWithRestore(s, { db: w.db }, wait!)).toBe(true);
+    await until(async () => (await w.db.setting(restoreRecoverKey(out.profile.id))) === null, 'the recovery finished'); await s.settled();
     const snap = s.snapshot()!;
     expect(snap.ledger.devices.get(sam.device)).toMatchObject({ person: sam.person, by: 'identity' });
     // Sam's entry is inside the cut: confirmed by the closing batch, not dropped.
@@ -1264,7 +1351,7 @@ describe('a guardian\'s recovery also removes the child devices the replaced dev
     const asked: unknown[] = [];
     const declined = await s.withHost((host) => removeChildDevice(host, { db: w.db, confirm: async (r) => (asked.push(r), false) }, { device: sam.device }, new AbortController().signal));
     expect(declined).toEqual({ status: 'refused', detail: 'declined' });
-    expect(asked).toEqual([{ kind: 'cut-child-device', name: 'Sam', person: sam.person, device: sam.device, count: 1 }]);
+    expect(asked).toEqual([{ kind: 'cut-child-device', name: 'Sam', person: sam.person, device: sam.device, count: 1, all: true }]);
     expect(s.snapshot()!.ledger.devices.get(sam.device)?.by).toBeNull();
     // Confirmed: the guardian's device writes a device removal at the child's last valid batch (none: `0`), and asks for its own batch so it takes effect.
     const yes = await s.withHost((host) => removeChildDevice(host, { db: w.db, confirm: async () => true }, { device: sam.device }, new AbortController().signal));
@@ -1297,5 +1384,15 @@ describe('a guardian\'s recovery also removes the child devices the replaced dev
       expect(finishingView({ what: RECOVERY_ID, reason: 'signer-refused', detail: reason, since: 0 })).toMatchObject({ id: 'restore.finishing.final', retry: true });
     }
     await s.close();
+  });
+});
+
+describe('the date a person sees before a restore (05 §9)', () => {
+  it('is the one the file carries, else its newest entry\'s, and says which', () => {
+    const record = { storage: { mode: 1 as const } }, line = (at: number) => JSON.stringify({ created_at: at });
+    const file = (created: number, events: string[]) => ({ manifest: { created } as never, events: events as never });
+    expect(backupShown(file(1_800_000_000, [line(1_900_000_000)]), record)).toEqual({ at: 1_800_000_000, from: 'file', deviceOnly: true });
+    expect(backupShown(file(0, [line(5), line(9), 'broken', line(7)]), record)).toEqual({ at: 9, from: 'newest', deviceOnly: true });
+    expect(backupShown(file(0, []), record)).toEqual({ at: null, from: 'newest', deviceOnly: true });
   });
 });

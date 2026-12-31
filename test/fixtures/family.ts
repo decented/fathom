@@ -38,7 +38,7 @@ export interface Fixture {
   keyFor: KeyLookup;
   tierIndex(tierId: string): { vaultOwner: string; tierName: TierName } | null;
   seal(device: DeviceName, owner: PersonName, tier: TierName, content: Omit<FactContent, 'v'>, counter: number): VerifiedEvent;
-  sealWith(key: DeviceKey, owner: PersonName, tier: TierName, content: Omit<FactContent, 'v'>, counter: number): VerifiedEvent;
+  sealWith(key: DeviceKey, owner: PersonName, tier: TierName, content: Omit<FactContent, 'v'>, counter: number, createdAt?: number): VerifiedEvent;
   signAs(person: PersonName, t: EventTemplate): VerifiedEvent;
 }
 
@@ -51,7 +51,7 @@ const CREATED_AT = 1_700_000_000;
  * `audienceRecordContent`; `vaults.mum.tiers.audience` is its tier id. It's passed in because this fixture must not import app code: that would load the core's `pipeline/save`
  * eagerly for every test using the fixture, and `session-save-loading.test.ts` relies on that module loading lazily.
  */
-export function makeFixtureFamily(opts: { offline?: boolean; noLink?: readonly (readonly [PersonName, PersonName])[]; audience?: (prev: VerifiedEvent, owner: string, tierId: string) => string } = {}): Fixture {
+export function makeFixtureFamily(opts: { offline?: boolean; noLink?: readonly (readonly [PersonName, PersonName])[]; audience?: (prev: VerifiedEvent, owner: string, tierId: string) => string; /** Whose vault has the audience: mum's, if not said. */ audienceOf?: 'mum' | 'dad' } = {}): Fixture {
   const rng = insecureSeededRng('fixture-family-v1');
   const person = (name: PersonName): Person => {
     const key = newDeviceKey(rng);
@@ -132,9 +132,9 @@ export function makeFixtureFamily(opts: { offline?: boolean; noLink?: readonly (
     signAs('mum', { kind: 4464, created_at: CREATED_AT, tags: [], content: JSON.stringify({ ...base, version: 2, devices: directory }) }),
   ];
   if (opts.audience) {
-    const id = toHex(rng.bytes(16));
-    recordEvents.push(signAs('mum', { kind: 4464, created_at: CREATED_AT, tags: [], content: opts.audience(recordEvents[1]!, people.mum.pubkey, id) }));
-    vaults.mum.tiers.audience = id;
+    const id = toHex(rng.bytes(16)), whose = opts.audienceOf ?? 'mum';
+    recordEvents.push(signAs('mum', { kind: 4464, created_at: CREATED_AT, tags: [], content: opts.audience(recordEvents[1]!, people[whose].pubkey, id) }));
+    vaults[whose].tiers.audience = id;
   }
   const records: FamilyRecord[] = recordEvents.map((e) => {
     const r = parseFamilyRecord(e);
@@ -161,7 +161,7 @@ export function makeFixtureFamily(opts: { offline?: boolean; noLink?: readonly (
   };
   // One shared stream: calling order changes the sealed bytes, never their validity.
   const sealRng = insecureSeededRng('fixture-seal-v1');
-  const sealWith = (key: DeviceKey, owner: PersonName, tier: TierName, c: Omit<FactContent, 'v'>, counter: number) => {
+  const sealWith = (key: DeviceKey, owner: PersonName, tier: TierName, c: Omit<FactContent, 'v'>, counter: number, createdAt = CREATED_AT) => {
     const v = vaults[owner];
     const tierId = v.tiers[tier];
     if (!tierId) throw new Error(`fixture: ${owner} has no ${tier} tier`);
@@ -173,7 +173,7 @@ export function makeFixtureFamily(opts: { offline?: boolean; noLink?: readonly (
       tierKey: tierKey(v.root, epoch, tierId),
       content: { v: 1, ...c },
       counter,
-      createdAt: CREATED_AT,
+      createdAt,
       rng: sealRng,
     });
     // sealFact's signature uses fresh randomness; re-sign the same fields deterministically (same id).

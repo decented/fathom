@@ -23,6 +23,14 @@ let a: Page, b: Page, aContext: BrowserContext, bContext: BrowserContext;
 
 const entryLink = (page: Page, title: string) => page.getByRole('link', { name: new RegExp(title) });
 const openLog = (page: Page) => nav(page, '/log');
+/** Spec 05 §2, 16 §2: all a relay ever sees of the family is facts (4460), gift wraps (1059) deletions (5) and, once a device is removed, a guardian's notices of that (4470, 02 §4). Calendars shared by link would add two kinds; nobody shares one here. */
+function expectOnlyFathomKinds(): void {
+  for (const relay of relays) {
+    const kinds = new Set(relay.events().map((event) => event.kind));
+    expect(kinds.has(4460)).toBe(true); expect(kinds.has(1059)).toBe(true);
+    expect([...kinds].filter((kind) => ![4460, 1059, 5, 4470].includes(kind))).toEqual([]);
+  }
+}
 const recordsSigned = async (page: Page): Promise<number> => (await signerRequests(page)).filter((r) => r === 'sign_event:4464').length;
 
 async function openSettings(page: Page, section: 'storage' | 'me' | 'devices' | 'sync'): Promise<void> {
@@ -172,7 +180,7 @@ test('catch-up: B offline while A writes, back online shows it; then A offline w
   await expect(entryLink(b, 'A wrote while B was away')).toBeVisible(SLOW);
   // B asked the relays to reconcile its facts (Negentropy) on a connection opened after it came back, as its catch-up lane does. (The live subscription's look-back of 600 s would also
   // cover an entry written this recently, and waiting out that window would take over ten minutes per direction, so the entry's arrival alone does not prove the catch-up; this does.)
-  expect(caughtUp(connectionsBefore)).toBe(true);
+  await expect.poll(() => caughtUp(connectionsBefore), SLOW).toBe(true);
 
   await aContext.setOffline(true);
   await a.waitForTimeout(1_500);
@@ -185,7 +193,7 @@ test('catch-up: B offline while A writes, back online shows it; then A offline w
   const connectionsBeforeA = relays.map((relay) => relay.connections.length);
   await aContext.setOffline(false);
   await expect(entryLink(a, 'B wrote while A was away')).toBeVisible(SLOW);
-  expect(caughtUp(connectionsBeforeA)).toBe(true);
+  await expect.poll(() => caughtUp(connectionsBeforeA), SLOW).toBe(true);
 });
 
 test('a family record change made on A (a member renamed, same relays) reaches B and shows there', async () => {
@@ -194,7 +202,7 @@ test('a family record change made on A (a member renamed, same relays) reaches B
   await expect(b.getByRole('button', { name: /^Rowan\. Choose whose space to show/ })).toBeVisible();
   await openSettings(a, 'me');
   const row = a.locator('.me-person').filter({ has: a.getByText('Rowan', { exact: true }) });
-  await row.getByRole('button', { name: 'Your colour', exact: true }).click();
+  await row.getByRole('button', { name: 'Name and colour', exact: true }).click();
   await row.getByRole('textbox', { name: 'Name', exact: true }).fill('Ro');
   await row.getByRole('button', { name: 'Review changes' }).click();
   await a.getByRole('dialog').getByRole('button', { name: 'Save name and colour' }).click();
@@ -218,7 +226,14 @@ test('removing B from A in Settings, Devices: B stops receiving what A writes af
   await expect(row.getByText(`My Signet lists this device as ${bSessionNpub}.`, { exact: true })).toBeVisible(SLOW);
   await row.getByRole('button', { name: 'Remove this device' }).click();
   await expect(a.getByRole('dialog').getByText(`Afterwards, also disconnect ${bSessionNpub} in My Signet.`, { exact: true })).toBeVisible();
-  await a.getByRole('dialog').getByRole('button', { name: 'Remove the device' }).click();
+  // The question is there at once, with both presses. While B's own facts are read it says so, and once they are read that line goes by itself: the presses keep their place and their words (02 §4).
+  const dialog = a.getByRole('dialog'), now = dialog.getByRole('button', { name: 'Remove it now' }), line = dialog.getByRole('status');
+  await expect(dialog.getByRole('button', { name: 'Wait', exact: true })).toBeFocused();
+  const at = await now.boundingBox();
+  await expect(line).toContainText(/Fathom has now read everything it has sent|items so far: \d+/, SLOW);
+  await expect(line).not.toContainText('still reading', SLOW); // the count shows while it reads too
+  expect(await now.boundingBox()).toEqual(at);
+  await now.click();
   await expect(a.getByText(/is removed and Fathom changed your keys/)).toBeVisible({ timeout: 90_000 });
   await expect(a.locator('li').filter({ has: a.getByText('Removed', { exact: true }) })).toHaveCount(1);
 
@@ -243,12 +258,14 @@ test('removing B from A in Settings, Devices: B stops receiving what A writes af
   await openLog(a);
   await expect(entryLink(a, 'After B was removed')).toBeVisible();
   for (const title of ['Written before B', 'Live from A', 'A wrote while B was away']) await expect(entryLink(a, title)).toBeVisible();
-  // B's own entries stay on A only up to B's last signed batch, which is where the removal cut falls (spec 02 §4: positions, never clocks); what B wrote after it was never batched, so A drops it
-  // (B's Sync panel says "dropped for good: written after a device was removed"). Which of B's entries made the last batch depends on when B's batch ran, so it is reported, not asserted.
+  // B's own entries stay on A only up to B's last signed batch, which is where the removal cut falls (spec 02 §4: positions, never clocks); what B wrote after it was never batched, so A hides it
+  // (B's Sync panel says "hidden: written after a device was removed"). Which of B's entries made the last batch depends on when B's batch ran, so it is reported, not asserted.
   console.log('B entries still on A after the removal: ' + JSON.stringify(await Promise.all(['Live from B', 'B wrote while A was away'].map(async (title) => [title, await entryLink(a, title).count()]))));
   // No page problem on either device since the removal began. Nothing is filtered out: a message belongs on this list only with the reason it is expected.
   const expectedProblems: RegExp[] = [];
   expect(harness.problems.slice(problemsFrom).filter((problem) => !expectedProblems.some((pattern) => pattern.test(problem)))).toEqual([]);
+  // Set-up, entries, a photo, a record change and a removal have all gone over the relays by now, and nothing has been deleted yet.
+  expectOnlyFathomKinds();
 });
 
 test('deleting the photo entry on A and running through to erasure asks the media server to delete the photo, signed by the device that uploaded it', async () => {
@@ -274,4 +291,5 @@ test('deleting the photo entry on A and running through to erasure asks the medi
   await expect(a.getByRole('heading', { level: 1 }).first()).toBeVisible({ timeout: 60_000 });
   await expect.poll(() => blossom.requests.filter((request) => request === `DELETE /${uploaded!.sha256}`).length, { timeout: 120_000 }).toBe(1);
   await expect.poll(() => blossom.blobs(), SLOW).toEqual([]);
+  expectOnlyFathomKinds();
 });

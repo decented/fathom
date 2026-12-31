@@ -5,12 +5,12 @@ import { tempDir } from './fixtures/exports';
 import { createRelay, type RelayFixture } from './fixtures/relay';
 import { makeSyncFamilyFixture } from './fixtures/sync-family';
 import { selfSignedTls } from './fixtures/tls';
-import { exportToFile, nav, writeEntry } from './helpers';
+import { exportToFile, nav, writeEntry, pressRestoreIt, restoreOver } from './helpers';
 
 // Spec 05 §5–6 on relays with real-world limits (M4 task 12a): two browsers of one family on three fixture relays.
 //   - `small` reads websocket messages up to 64 KiB and closes the connection with no OK on a bigger one, as nos.lol does (strfry's payload limit);
 //   - `large` and `capped` take any size but have no NIP-77 (NEG-OPEN refused, as on Primal) and serve at most 12 events a REQ, whatever `limit` asks.
-// The two devices come to be as in sync-live.spec.ts: a Node-made file restored on A (which lists B), then A's export restored on B.
+// The two devices come to be as in sync-live.spec.ts: a Node-made file that binds and lists both browsers is restored on A, then A's export on B.
 test.use(appOriginUse);
 test.describe.configure({ mode: 'serial' });
 
@@ -56,8 +56,9 @@ async function restoreWith(page: Page, file: string): Promise<void> {
   await chooser.setFiles(file);
   await expect(page.getByText(/\.fathom \(/)).toBeVisible();
   await page.getByRole('button', { name: 'Restore', exact: true }).click();
+  await pressRestoreIt(page); // how old the backup is (05 §9)
   await expect(page.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
-  await expect(page.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0, { timeout: 60_000 });
+  await restoreOver(page);
 }
 async function openSync(page: Page): Promise<void> {
   await nav(page, '/settings');
@@ -78,10 +79,8 @@ test.beforeAll(async ({ browser }) => {
   await openRestore(a); await openRestore(b);
   const dir = tempDir('relay-limits');
   mkdirSync(dir, { recursive: true });
-  const { path: seed } = await makeSyncFamilyFixture(dir, 'seed.fathom', { relays: [small.endpoint, large.endpoint, capped.endpoint], otherDevice: await deviceKey(b), facts: 2 });
+  const { path: seed } = await makeSyncFamilyFixture(dir, 'seed.fathom', { relays: [small.endpoint, large.endpoint, capped.endpoint], listed: [{ device: await deviceKey(a), label: 'First browser' }, { device: await deviceKey(b), label: 'Second browser' }], facts: 2 });
   await restoreWith(a, seed);
-  await a.getByRole('dialog').getByRole('button', { name: 'List the device' }).click({ timeout: 60_000 });
-  await expect(a.getByRole('dialog')).toHaveCount(0);
   const fromA = await exportToFile(a, dir);
   await restoreWith(b, fromA);
   await nav(b, '/log');

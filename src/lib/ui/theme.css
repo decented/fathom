@@ -199,6 +199,11 @@ textarea {
   color: inherit;
 }
 
+/* A button has its own background, so its text is the colour made for that, whatever it sits on. A class that paints another background names its own. */
+button {
+  color: var(--text);
+}
+
 /* Visible focus on everything that takes it (WCAG 2.4.7, 2.4.11); outlines survive forced-colours mode. */
 :focus-visible {
   outline: 3px solid var(--focus);

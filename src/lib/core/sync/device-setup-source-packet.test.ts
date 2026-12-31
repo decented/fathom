@@ -11,7 +11,7 @@ import { OpeningScope } from '../opening';
 import { META, type EventRow } from '../store/store';
 import { prepareDeviceSetupTargetInstallationFromHeld } from '../../app/device-setup-target-inspect';
 import { withExistingDeviceSetupJournalStore } from '../../platform/idb/device-setup-existing-store';
-import { rootFingerprint } from '../keys/vault';
+import { epochId, rootFingerprint } from '../keys/vault';
 import { encodeRerootLocksMarker, rerootLocksMarkerName } from './reroot-locks-marker';
 import { fromHex } from '../bytes';
 import { buildDeviceSetupDirectory, buildDeviceSetupHello, buildDeviceSetupIndex, buildDeviceSetupRoot } from './device-setup-message';
@@ -407,14 +407,28 @@ it('holds while an own vault.config names a re-rooted root whose queued locks la
   await h.sourceStore.commit({ outbox: { del: ['event:' + lock] } });
   expect((await h.run()).kind).toBe('packet');
 });
-it('refuses to issue a code while a re-root\'s queued locks lack quorum, and issues once they have it', async () => {
+it('refuses to issue a code while the queued locks of a re-root that is named lack quorum, and issues once they have it; one nothing names yet holds nothing (04 §6)', async () => {
   vi.stubGlobal('IDBKeyRange', IDBKeyRange); const h = await deviceSetupPairFixture(); cleanup.push(() => h.close());
-  const own = h.s.fx.vaults.mum, fp = rootFingerprint(own.root), lock = 'ad'.repeat(32);
+  const mum = h.s.fx.people.mum.pubkey, own = h.s.fx.vaults.mum, fp = rootFingerprint(own.root), lock = 'ad'.repeat(32);
   const put = (relays: Record<string, { state: 'ok'; attempts: number; nextAt: null }>) => h.sourceStore.commit({
     meta: { [rerootLocksMarkerName(own.vaultId, fp)]: encodeRerootLocksMarker([lock]) },
     outbox: { put: [{ id: 'event:' + lock, type: 'event', ref: lock, relays, createdAt: h.clock.nowSeconds() }] } });
   await put({ 'wss://gone.example': { state: 'ok', attempts: 0, nextAt: null } });
+  expect((await h.source.issueDeviceSetupSource()).kind).toBe('issued');
+  expect((await h.source.save({ vaultOwner: mum, tierName: 'private', content: { type: 'vault.config', item: own.vaultId, op: 'create',
+    set: { vault: own.vaultId, roots: { [fp]: { current: true, n: 1 } }, tiers: {} } } })).ok).toBe(true);
   expect(await h.source.issueDeviceSetupSource()).toEqual({ kind: 'refused', reason: 'removal-pending' });
   await put({ 'wss://relay.example': { state: 'ok', attempts: 0, nextAt: null } });
   expect((await h.source.issueDeviceSetupSource()).kind).toBe('issued');
+});
+it('waits after a removal known from a notice alone until the settings name the removed device (02 §3), and doesn\'t send the notice: the new device asks the relays for them (02 §4)', async () => {
+  const h = await harness(), removed = h.s.fx.devices.samPhone.pubkey, event = h.s.fx.signAs('mum', { kind: 4469, created_at: h.clock.nowSeconds(), tags: [['p', removed], ['cut', '0'], ['app', 'fathom']], content: '' });
+  expect(await h.source.keepRemovals([{ event, from: h.s.fx.devices.mumPhone.pubkey }])).toBe(true);
+  const notices = (await h.sourceStore.events()).filter(row => row.kind === 4470); expect(notices).toHaveLength(1);
+  expect(await h.run()).toEqual({ kind: 'refused', reason: 'state-not-ready' });
+  const v = h.s.fx.vaults.sam, fp = rootFingerprint(v.root);
+  expect((await h.source.save({ vaultOwner: v.owner, tierName: 'keepers', content: { type: 'vault.config', item: v.vaultId, op: 'create', set: { vault: v.vaultId, roots: { [fp]: { current: true, n: 1 } },
+    tiers: { [v.tiers.own!]: { name: 'own', members: [v.owner], epochs: [{ id: epochId(1, v.root), root_fp: fp }, { id: epochId(2, v.root), root_fp: fp, removed: [removed] }] } } } } })).ok).toBe(true);
+  const packet = await h.run(); expect(packet.kind).toBe('packet'); if (packet.kind !== 'packet') return;
+  expect(packet.wires).not.toContain(notices[0]!.wire);
 });

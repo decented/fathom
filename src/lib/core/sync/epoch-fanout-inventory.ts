@@ -1,3 +1,4 @@
+import { listedDevice } from '../bindings/signer-only';
 import { equalBytes, HEX32, HEX64, toHex } from '../bytes';
 import type { DeviceKey } from '../events/fact-event';
 import { isPlainObject } from '../facts/content';
@@ -8,7 +9,8 @@ import type { Ledger } from '../model/ledger';
 import type { OpeningScope } from '../opening';
 import type { Snapshot } from '../pipeline/rebuild';
 import { captureEpochHistory } from './device-epoch-history';
-import { EPOCH_INDEX_MAX_BYTES, EPOCH_INDEX_MAX_OCCURRENCES, type EpochBaseline, type EpochKeyPrimitives, type EpochProtectedReads } from './device-epoch-state';
+import { EPOCH_INDEX_MAX_BYTES, type EpochBaseline, type EpochKeyPrimitives, type EpochProtectedReads } from './device-epoch-state';
+import { chooseEpochs, EPOCHS_KNOWN_MAX, EPOCHS_SENT_MAX } from './epoch-choice';
 import { captureSourceEpochMetadata, type SourceEpochMetadata } from './epoch-fanout-metadata';
 import { liveEpochBinding } from './epoch-trial';
 import { assertRecordSender, wireDigest } from './record-wrap';
@@ -75,7 +77,8 @@ export function captureSourceEpochPlan(args: {
   if (identities.has(device.pubkey)) fail('invalid-local-state');
   assertRecordSender(device); check();
   const source = liveEpochBinding(snapshot.ledger, device.pubkey, person);
-  if (!source) fail('sender-not-bound');
+  // Spec 04 §5: a device the accepted record doesn't list yet sends no keys to devices; the version that lists it brings them out.
+  if (!source || !listedDevice(record, person, device.pubkey)) fail('sender-not-bound');
   const frontier = captureEpochHistory(record, snapshot.records, reads, args.configs);
   try {
     const own = args.child !== undefined, audience = args.audience !== undefined;
@@ -112,7 +115,7 @@ export function captureSourceEpochPlan(args: {
     if (!proof || proof.vaultOwner !== person || proof.tierId !== bindingTier || proof.tierName !== 'family' || !parseEpochId(proof.epochId)) fail('sender-not-bound');
     const metadata = captureSourceEpochMetadata(entry, args.configs.get(entry.vaultId), check, tierName), roots = new Set(metadata.roots);
     const promised = new Set(metadata.epochs);
-    const promise = (epoch: string): void => { if (!promised.has(epoch) && promised.size >= 256) fail('scope-too-large'); promised.add(epoch); };
+    const promise = (epoch: string): void => { if (!promised.has(epoch) && promised.size >= EPOCHS_KNOWN_MAX) fail('scope-too-large'); promised.add(epoch); };
     const proofEpoch = tierClass === 'family' ? proof.epochId : firstEpoch(metadata.currentRoot);
     promise(proofEpoch);
     for (const value of frontier.history.values()) if (value.tier === tier) { check(); promise(firstEpoch(value.fp)); roots.add(value.fp); }
@@ -140,6 +143,10 @@ export interface SourceEpochInventory {
   keys: ReadonlyMap<string, Uint8Array>;
   chunks: readonly (readonly string[])[];
   digest: string;
+  /** Epochs known here that aren't in it for want of room. */
+  left: number;
+  /** Epochs named here whose key this device hasn't got (04 §5): they hold nothing up, and it isn't all there is. One that comes makes another inventory. */
+  lacking: number;
 }
 
 /** Fresh protected history only; this private helper authors and persists nothing. */
@@ -163,9 +170,9 @@ export async function buildSourceEpochInventory(args: {
   const epochs = new Set<string>();
   const promise = (epoch: string): void => {
     current(); if (!parseEpochId(epoch)) fail('invalid-local-state');
-    if (!epochs.has(epoch) && epochs.size >= 256) fail('scope-too-large'); epochs.add(epoch);
+    if (!epochs.has(epoch) && epochs.size >= EPOCHS_KNOWN_MAX) fail('scope-too-large'); epochs.add(epoch);
   };
-  const roots = new Set(plan.roots);
+  const roots = new Set(plan.roots), stored = new Set<string>();
   try {
     current();
     if (ledger.record.eventId !== plan.head || ledger.record.familyId !== plan.familyId) fail('state-not-ready');
@@ -199,8 +206,8 @@ export async function buildSourceEpochInventory(args: {
         let decoded: unknown;
         try { decoded = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw)); } catch { fail('invalid-local-state'); }
         if (!Array.isArray(decoded)) fail('invalid-local-state');
-        if (decoded.length > EPOCH_INDEX_MAX_OCCURRENCES) fail('scope-too-large');
-        for (let index = 0; index < decoded.length; index++) { const value: unknown = decoded[index]; if (typeof value !== 'string') fail('invalid-local-state'); promise(value); }
+        if (decoded.length > EPOCHS_KNOWN_MAX) fail('scope-too-large');
+        for (let index = 0; index < decoded.length; index++) { const value: unknown = decoded[index]; if (typeof value !== 'string') fail('invalid-local-state'); promise(value); stored.add(value); }
       }
     } finally { release(raw); }
     raw = null;
@@ -208,31 +215,43 @@ export async function buildSourceEpochInventory(args: {
       raw = own(await reads.get(epochSetName(plan.tier))); current();
       if (raw !== null) {
         const set = parseEpochSet(raw, { familyId: plan.familyId, recipientPerson: plan.person, vaultOwner: plan.owner, vaultId: plan.vault, tierId: plan.tier, tierClass: plan.tierClass }, { HEX32, HEX64, isPlainObject, parseEpochId });
-        for (const epoch of Object.keys(set.epochs)) promise(epoch);
+        for (const epoch of Object.keys(set.epochs)) { promise(epoch); stored.add(epoch); }
       }
     } finally { release(raw); }
-    for (const epoch of [...epochs].sort(compareEpoch)) {
+    // Spec 04 §5: more than a receiver takes are left out in a set order, never a reason to send none.
+    // Where there are more, those without a key here take none of the room.
+    const fp8 = plan.metadata.currentRoot.slice(0, 8), always = [currentEpoch, plan.proofEpoch];
+    const here = (epoch: string): boolean => {
+      if (always.includes(epoch) || stored.has(epoch) || parseEpochId(epoch)!.fp8 === fp8) return true;
+      const key = own(baseline.freshKeyFor(plan.tier, epoch)), is = key !== null; release(key); return is;
+    };
+    const known = epochs.size > EPOCHS_SENT_MAX ? new Set([...epochs].filter(epoch => { current(); return here(epoch); })) : epochs;
+    const sent = chooseEpochs(ledger, plan.tier, known, [...always, ...[...roots].sort().map(firstEpoch).filter(epoch => known.has(epoch))]);
+    let lacking = epochs.size - known.size;
+    for (const epoch of sent.epochs.sort(compareEpoch)) {
       current(); let held: Uint8Array | null = null, fresh: Uint8Array | null = null, legacy: Uint8Array | null = null, derived: Uint8Array | null = null;
       try {
         held = own(baseline.keyFor(plan.tier, epoch)); fresh = own(baseline.freshKeyFor(plan.tier, epoch));
         legacy = own(await reads.get(args.keyPrimitives.epochKeyName(plan.tier, epoch))); current();
-        if (parseEpochId(epoch)!.fp8 === plan.metadata.currentRoot.slice(0, 8)) derived = own(tierKey(toHex(root), epoch, plan.tier));
+        if (parseEpochId(epoch)!.fp8 === fp8) derived = own(tierKey(toHex(root), epoch, plan.tier));
         const candidate = fresh ?? legacy ?? derived;
-        if (!candidate) fail('missing-keys');
+        // The current epoch's key always goes, with every earlier one that is here (04 §5): a key that isn't holds none of them up.
+        if (!candidate) { if (always.includes(epoch)) fail('missing-keys'); lacking++; continue; }
         if ([held, fresh, legacy, derived, ...(epoch === currentEpoch ? [selected.key] : [])].some(value => value && !equalBytes(value, candidate))) fail('invalid-local-state');
         keys.set(epoch, new Uint8Array(candidate)); current();
       } finally { release(held); release(fresh); release(legacy); release(derived); }
     }
     const rest = [...keys.keys()].filter(epoch => epoch !== plan.proofEpoch), chunks: string[][] = [];
-    for (let offset = 0; offset < rest.length || !chunks.length; offset += 63) chunks.push([plan.proofEpoch, ...rest.slice(offset, offset + 63)]);
+    // From the top, and the last one filled up with keys that another brings too: of several every one is full, so who lacks one can tell by how many it has, whichever came first (04 §1).
+    for (let end = rest.length; end > 0 || !chunks.length; end -= 63) chunks.unshift([plan.proofEpoch, ...rest.slice(Math.max(0, end - 63), Math.max(end, Math.min(63, rest.length)))]);
     current();
     // The `family` shape keeps its original digest basis; the `own` shape has its own label and names the child. The `audience` label names no class of
     // reader since other guardians read it too (Ruling 6); a new label means each audience's wraps are staged once more after the upgrade.
-    const label = plan.tierClass === 'family' ? ['fathom-owner-family-epochs', 1] : plan.tierClass === 'own' ? ['fathom-child-own-epochs', 1, plan.owner]
-      : ['fathom-audience-epochs', 1, plan.tierName, plan.readers];
+    const label = plan.tierClass === 'family' ? ['fathom-owner-family-epochs', 2] : plan.tierClass === 'own' ? ['fathom-child-own-epochs', 2, plan.owner]
+      : ['fathom-audience-epochs', 2, plan.tierName, plan.readers];
     const digest = wireDigest(JSON.stringify([...label, plan.familyId, plan.head, plan.person, plan.device, plan.vault, plan.tier,
       plan.binding, plan.proofEpoch, plan.metadata.currentRoot, currentEpoch, [...roots].sort(), [...keys].map(([epoch, key]) => [epoch, toHex(key)]), chunks]));
-    current(); return { plan, currentEpoch, keys, chunks, digest };
+    current(); return { plan, currentEpoch, keys, chunks, digest, left: sent.left, lacking };
   } catch (error) { dispose(); throw error; }
   finally { release(root); release(selected?.key ?? null); }
 }

@@ -1,8 +1,9 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { HEX64, toHex } from '../../core/bytes';
 import { MAX_UPLOAD_CIPHERTEXT_BYTES, MIN_UPLOAD_CIPHERTEXT_BYTES } from '../../core/sync/upload-limits';
-import { BLOSSOM_NETWORK_TIMEOUT_MS, BLOSSOM_READ_YIELD_EVERY } from './blossom-policy';
+import { BLOSSOM_NETWORK_TIMEOUT_MS, BLOSSOM_READ_YIELD_EVERY, BLOSSOM_STALL_TIMEOUT_MS } from './blossom-policy';
 import type { BlobFetchOutcome, BlossomFetchInput, BlossomFetchPorts, FetchOperation } from './blossom-fetch-types';
+import { cancelBody, cancelReader } from './broken-body';
 import { browserEndpointCodec } from './sync-endpoint';
 
 // Spec 05 §6 (M4 task 8): a blob a received entry names is read from the family's media servers with `GET /<sha256>` (BUD-01) and checked against the hash the entry gives.
@@ -29,7 +30,7 @@ export function startBlossomFetch(input: BlossomFetchInput, ports: BlossomFetchP
   const settled = new Promise<void>((resolve) => { settledResolve = resolve; });
   const cancellation = new AbortController();
   let outcome: BlobFetchOutcome | null = null, runnerDone = false, pending = 0, blocked = false, retired = false;
-  let cancelTimer: (() => void) | null = null, detachSignal: (() => void) | null = null;
+  let cancelTimer: (() => void) | null = null, stallTimer: (() => void) | null = null, detachSignal: (() => void) | null = null;
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null, response: Response | null = null, cleaning = false;
   const cleanup = (fn: () => void): void => { try { fn(); } catch { blocked = true; } };
   function maybeSettled(): void {
@@ -47,17 +48,19 @@ export function startBlossomFetch(input: BlossomFetchInput, ports: BlossomFetchP
     if (reader) {
       cleaning = true;
       const current = reader;
-      void raw(() => current.cancel()).then(() => {}, () => { blocked = true; }).finally(() => { cleanup(() => current.releaseLock()); reader = null; response = null; maybeSettled(); });
+      void raw(() => cancelReader(current)).then((ended) => { if (!ended) blocked = true; }, () => { blocked = true; }).finally(() => { cleanup(() => current.releaseLock()); reader = null; response = null; maybeSettled(); });
     } else if (response) {
       cleaning = true;
       const current = response;
-      void raw(() => current.body?.cancel()).then(() => {}, () => { blocked = true; }).finally(() => { response = null; maybeSettled(); });
+      void raw(() => cancelBody(current.body)).then((ended) => { if (!ended) blocked = true; }, () => { blocked = true; }).finally(() => { response = null; maybeSettled(); });
     }
   }
+  function clearStall(): void { const remove = stallTimer; stallTimer = null; if (remove) cleanup(remove); }
   function finish(value: BlobFetchOutcome): void {
     if (outcome) return;
     outcome = value;
     const remove = cancelTimer; cancelTimer = null; if (remove) cleanup(remove);
+    clearStall();
     const detach = detachSignal; detachSignal = null; if (detach) cleanup(detach);
     resultResolve(value);
     // Fetch abort errors an unread response stream. Request its cancellation while it is still readable.
@@ -77,6 +80,13 @@ export function startBlossomFetch(input: BlossomFetchInput, ports: BlossomFetchP
       if (outcome) abort();
     });
   }
+  /** `wait` for something the server owes (its response, the next piece of the body): a server silent for this long has stalled, however much of the ceiling is left. */
+  async function fromServer<T>(start: () => T | PromiseLike<T>): Promise<T> {
+    const remove = ports.timers.schedule(BLOSSOM_STALL_TIMEOUT_MS, () => finish({ kind: 'error', code: 'timeout' }));
+    if (outcome) { cleanup(remove); throw new Stopped(); }
+    stallTimer = remove;
+    try { return await wait(start); } finally { clearStall(); }
+  }
   async function run(): Promise<void> {
     try {
       if (outcome) return;
@@ -92,7 +102,7 @@ export function startBlossomFetch(input: BlossomFetchInput, ports: BlossomFetchP
       cancelTimer = ports.timers.schedule(BLOSSOM_NETWORK_TIMEOUT_MS, () => finish({ kind: 'error', code: 'timeout' }));
       if (outcome) { const remove = cancelTimer; cancelTimer = null; cleanup(remove); throw new Stopped(); }
       const url = endpoint + '/' + hash;
-      const received = await wait(() => ports.fetch(url, { method: 'GET', mode: 'cors', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+      const received = await fromServer(() => ports.fetch(url, { method: 'GET', mode: 'cors', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
         cache: 'no-store', keepalive: false, signal: cancellation.signal }));
       response = received; if (outcome) cleanResponse();
       check();
@@ -105,7 +115,7 @@ export function startBlossomFetch(input: BlossomFetchInput, ports: BlossomFetchP
         reader = received.body!.getReader(); if (outcome) { cleanResponse(); throw new Stopped(); }
         while (true) {
           check();
-          const chunk: ReadableStreamReadResult<Uint8Array> = await wait(() => reader!.read());
+          const chunk: ReadableStreamReadResult<Uint8Array> = await fromServer(() => reader!.read());
           check();
           if (chunk.done) break;
           if (!(chunk.value instanceof Uint8Array)) protocol();

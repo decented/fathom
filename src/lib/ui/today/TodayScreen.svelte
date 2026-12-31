@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PartFailed from '../shell/PartFailed.svelte';
   import { dateIn, habits, localParts, projects, syncPanel, today } from '$lib/views';
   import { liveSnapshot } from '../log/live.svelte';
   import { copyLinks } from '../calendar/copy-links.svelte';
@@ -9,26 +10,32 @@
   import '../plan/plan.css';
   import HabitCard from '../plan/HabitCard.svelte';
   import TodoItem from '../plan/TodoItem.svelte';
+  import GoneForms from '../plan/GoneForms.svelte';
   import UndoToast from '../plan/UndoToast.svelte';
   import { FAMILY_VIEW } from '../shell/controller';
   import { BACKUP_HREF, SYNC_PANEL_HREF } from '../shell/nav';
+  import { part } from '../shell/lazy-part.svelte';
   import { shell } from '../shell/shell.svelte';
   import { t } from '../t';
   import { exportReminderDue } from './export-reminder';
   import { backupStatus } from './backup-status.svelte';
+  import { everythingSaved } from './child-saved';
   import { calendarView } from '../../views/calendar';
   import { calendarAccess } from '../../app/audience-access';
   import { dayPlan } from '../../views/today';
   import DayRuler from './DayRuler.svelte';
   import { personNames } from '../person-names';
   import CalendarRowItem from '../calendar/CalendarRowItem.svelte';
+  import { onlyMine } from '../calendar/marks';
   import { calendarHref } from '../calendar/navigation';
   import { hiddenParts, type TodayPart } from './parts';
+  import { waitsHere } from '../shell/waits-here';
 
   // Today (spec 15 §1-§2): start a log entry; the to-dos due or overdue; the active projects; the sync state, which in storage mode 1 is "on this
   // device only" with the last export and what is not yet confirmed (05 §1); and the export reminder. Calm by design: no totals, no alarm
   // colours. The habits in use show today's tick and the run still going (08 §7), never a day missed. Derived when the snapshot or the minute changes, never per keystroke.
   const live = liveSnapshot();
+  const waits = $derived(waitsHere(live.value));
   const actions = createPlanActions();
   const ticking = liveClock();
   const clock = $derived(ticking.value);
@@ -63,15 +70,21 @@
   });
 
   const plan = $derived(dayPlan(calendar?.events ?? [], viewing, clock.nowSec));
+  const unmarked = $derived(onlyMine([...plan.stillToCome, ...plan.soFar], viewer));
   const guardians = $derived(personNames(live.value?.ledger.record.guardians ?? []));
 
+  const child = $derived(profile?.role === 'child');
+  const allSaved = $derived(child && panel !== null && everythingSaved(panel, shell.snap.sessionState));
   const backup = backupStatus();
   const saved = $derived(backup.saved);
+  // Every state and commit replaces `shell.snap`: the effect follows the session and the profile's id, which change far less often.
+  const openSession = $derived(shell.snap.session);
+  const profileId = $derived(profile?.id);
   $effect(() => {
-    const id = profile?.id;
+    const id = profileId;
     if (!id) return;
     // Rebuild the device-local links used for the calendar copy allowance when the session changes.
-    void shell.snap.session;
+    void openSession;
     void import('../../app/communities').then(({ readCommunities }) => readCommunities(shell, id)).catch(() => undefined);
   });
   const reminder = $derived(
@@ -94,6 +107,7 @@
 <div class="today columns">
   <header class="day-head">
     <h1 tabindex="-1" bind:this={heading}>{own || !who ? t('nav.today') : t('today.titleFor', { name: who.name })}</h1>
+    {#if shell.snap.viewing === FAMILY_VIEW}<p>{t('family.ownOnly')}</p>{/if}
     {#if view}
       <h2 class="date">{dayHeading(view.date)}</h2>
       {#if calendar && !calendar.issues.length}
@@ -108,6 +122,7 @@
       <a class="write" href="/log/new">{t('log.write')}</a>
       <div class="secondary"><a href="/log/new?guided=1">{t('log.guided')}</a><a href="/log/new?voice=1">{t('log.voice')}</a></div>
     {/if}
+    {#if own && !readOnly}{#await part(import('../log/UnfinishedLine.svelte')) then line}{#if line}<line.default />{/if}{/await}{/if}
     {#if view?.latestEntry}
       {@const entry = view.latestEntry}
       {@const instant = new Date(entry.createdAt * 1000)}
@@ -122,6 +137,8 @@
     {:else if own && live.value && view?.latestEntry}
       {#await import('../log/WritingReaders.svelte') then readers}
         <readers.default snap={live.value} owner={viewer} child={false} savedId={view.latestEntry.id} />
+      {:catch}
+        <PartFailed />
       {/await}
     {/if}
     {#if !own && who?.role === 'child' && profile?.role === 'guardian' && view?.latestEntry}
@@ -136,6 +153,8 @@
       {#if shows('plan') && live.value && (own || who?.role === 'child')}
         {#await import('./DayPlanSection.svelte') then day}
           {#key viewing}<day.default snap={live.value} owner={viewing} {viewer} {clock} {readOnly} events={plan.events} {actions} />{/key}
+        {:catch}
+          <PartFailed />
         {/await}
       {/if}
       {#if showHabits}
@@ -148,7 +167,7 @@
             </ul>
             <a href="/plan/habits">{t('habits.all')}</a>
           {:else}
-            <p class="empty">{own ? t('habits.todayEmpty') : t('habits.empty')}</p>
+            <p class="empty">{own ? t('habits.todayEmpty') : waits ? t('waits.nothingHere') : t('habits.empty')}</p>
             <a href="/plan/habits">{readOnly ? t('habits.all') : t('habits.addFirst')}</a>
           {/if}
         </section>
@@ -160,7 +179,7 @@
         {:else if calendar.issues.length > 0}<p role="status">{t('calendar.someUnavailable')}</p>{/if}
         {#each calendar?.cutShort ?? [] as series (`${series.owner}:${series.id}`)}<p role="note">{t('calendar.lastDatesHidden', { title: series.summary })}</p>{/each}
         {#if plan.stillToCome.length}
-          <ul class="upcoming">{#each plan.stillToCome as row (row.key)}<CalendarRowItem {row} />{/each}</ul>
+          <ul class="upcoming">{#each plan.stillToCome as row (row.key)}<CalendarRowItem {row} {unmarked} />{/each}</ul>
         {:else if calendar && !calendar.issues.length}
           <p>{!plan.events.length && own && profile?.role === 'guardian' ? t('today.emptyOwn') : t('today.emptyPlans')}</p>
         {/if}
@@ -168,7 +187,7 @@
       {#if plan.soFar.length}
         <section class="so-far" aria-labelledby="so-far-h">
           <h2 id="so-far-h">{t('today.soFar')}</h2>
-          <ul>{#each plan.soFar as row (row.key)}<CalendarRowItem {row} />{/each}</ul>
+          <ul>{#each plan.soFar as row (row.key)}<CalendarRowItem {row} {unmarked} />{/each}</ul>
         </section>
       {/if}
       <a href={calendarHref('day', view.date)}>{t('nav.calendar')}</a>
@@ -187,6 +206,7 @@
             {#each dueRows as row (row.id)}<TodoItem {row} {actions} {clock} projects={allProjects} {readOnly} />{/each}
           </ul>
         {/if}
+        {#if live.value}<GoneForms snap={live.value} {actions} {clock} projects={allProjects} {readOnly} />{/if}
         <a href="/plan">{t('today.allTodos')}</a>
       </section>
       {/if}
@@ -195,7 +215,7 @@
       <section aria-labelledby="projects-h">
         <h2 id="projects-h">{t('plan.projects')}</h2>
         {#if view.activeProjects.length === 0}
-          <p class="empty">{t('plan.emptyProjects')}</p>
+          <p class="empty">{waits ? t('waits.nothingHere') : t('plan.emptyProjects')}</p>
         {:else}
           <ul>
             {#each view.activeProjects as p (p.id)}
@@ -226,6 +246,9 @@
         </aside>
       {/if}
 
+      {#if allSaved}
+        <p class="sync">{t('today.allSaved')}</p>
+      {:else}
       <section class="sync" aria-labelledby="sync-h">
         <h2 id="sync-h" tabindex="-1" bind:this={syncHeading}>{t('sync.title')}</h2>
         <ul>
@@ -234,23 +257,26 @@
           {:else if panel.storageMode === 3}
             <li>{t(profile?.role === 'adult' ? 'solo.storage.backendUnavailable' : 'storage.backendUnavailable')}</li>
           {/if}
-          {#if backup.loadFailed}
+          {#if !child && backup.loadFailed}
             <li>
               <span role="alert">{t('backup.historyFailed')}</span>
               <button type="button" onclick={() => { syncHeading?.focus(); void backup.refresh(); }}>{t('common.retry')}</button>
             </li>
-          {:else if saved}
+          {:else if !child && saved}
             <li>{saved.lastExportAt !== null ? t('backup.lastExport', { date: longDate(dateIn(saved.lastExportAt, clock.tz)) }) : t('backup.never')}</li>
           {/if}
           <li>{panel.unconfirmed === 0 ? t('today.allConfirmed') : t('today.unconfirmed', { count: panel.unconfirmed })}</li>
           {#if panel.storageMode === 2}<li>{t('today.checkUploads')}</li>{/if}
         </ul>
-        <a href={SYNC_PANEL_HREF}>{t('today.syncDetails')}</a>
+        {#if !child}<a href={SYNC_PANEL_HREF}>{t('today.syncDetails')}</a>{/if}
       </section>
+      {/if}
       {#if own}<a href="/settings/me#today-parts">{t('today.choose')}</a>{/if}
       {#if own && profile?.role === 'guardian' && live.value}
         {#await import('./FamilyPanel.svelte') then family}
           <family.default record={live.value.ledger.record} events={calendar?.events ?? []} {clock} />
+        {:catch}
+          <PartFailed />
         {/await}
       {/if}
     </footer>

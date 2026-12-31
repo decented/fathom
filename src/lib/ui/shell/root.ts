@@ -13,6 +13,7 @@ import type { ChildPorts } from '../../app/child-profile';
 import type { FamilyPorts } from '../../app/family';
 import type { RekeyPorts } from '../../app/rekey';
 import { retireRuntimeOutbox, resumeRuntimeOutbox, createRuntime, type Runtime, type ProfileSession } from '../../app/runtime';
+import type { LockChangePorts } from '../../app/profiles';
 import type { RuntimePorts, SessionKeyStore, Timers } from '../../app/runtime-ports';
 import { cryptoRng, systemClock, toHex } from '../../core';
 import { openBrowserDeviceDb } from '../../platform/browser/device-db';
@@ -76,6 +77,8 @@ export interface App {
   };
   /** The runtime's timers, for screens that must refresh on a schedule (the Plan screens' minute clock). */
   timers: Timers;
+  /** What a change of a profile's lock takes, so that two tabs never make one at once (spec 15 §4; profiles.ts `changingLock`). */
+  lockChange: LockChangePorts;
   /** What the first-run screens call: sign in, the answers, Remove (plan Task 14). */
   setup: SetupPorts;
   /**
@@ -329,7 +332,8 @@ export async function createApp(win: Window & typeof globalThis, options: AppOpt
     const current = (): void => { lifecycle.assertOrdinary(epoch); if (signal.aborted) throw Object.assign(new Error('ordinary sign-in was cancelled'), { name: 'AbortError' }); };
     return { ...result,
       ...('retry' in result ? { retry: () => { current(); return lifecycle.admitFor(epoch, async () => bindSignIn(await result.retry(), epoch, signal)); } } : {}),
-      ...('cancel' in result ? { cancel: () => { current(); return lifecycle.admitFor(epoch, () => result.cancel()); } } : {}),
+      // Giving up is what a stopped attempt still has to do (spec 01 §4): the screen ends its signal first, so only the epoch is asked about here.
+      ...('cancel' in result ? { cancel: () => lifecycle.admitFor(epoch, () => result.cancel()) } : {}),
     };
   };
   const setup: SetupPorts = {
@@ -358,6 +362,7 @@ export async function createApp(win: Window & typeof globalThis, options: AppOpt
     runtime,
     db,
     clock: systemClock,
+    monotonic: () => performance.now(),
     timers,
     env,
     // Try again on a keychain refusal (desktop): the refusing store, its bound copies and the cached status are dropped, and the shell is asked again.
@@ -444,6 +449,8 @@ export async function createApp(win: Window & typeof globalThis, options: AppOpt
     pairSigner: args => lifecycle.admitFor(epoch, () => { const { client, onUri, signal } = args; return pairSigner({ client, relays: SIGNER_RELAYS, origin: win.location.origin, onUri: uri => lifecycle.callback(epoch, () => onUri(uri)), signal: mergedSignal(epoch, signal) }, () => ordinarySigners.factory(epoch)); }),
     reconnectSigner: ports.reconnectSigner,
     checkAllowAlways: signer => lifecycle.admitFor(epoch, async () => (await ordinarySigners.factory(epoch)).checkAllowAlways(signer)),
+    // The relays are read before anything is cut (spec 02 §2).
+    timers: ports.timers, env: ports.env, ...(ports.outboxEndpoints ? { outboxEndpoints: ports.outboxEndpoints } : {}), ...(ports.loadOutboxTransport ? { loadOutboxTransport: ports.loadOutboxTransport } : {}), ...(ports.monotonic ? { monotonic: ports.monotonic } : {}),
     ...(ui.askChildPin ? { askChildPin: (...args: Parameters<NonNullable<RekeyPorts['askChildPin']>>) => lifecycle.callback(epoch, () => ui.askChildPin!(...args)) } : {}),
     ...(ui.chooseLock ? { chooseLock: (...args: Parameters<NonNullable<RekeyPorts['chooseLock']>>) => lifecycle.callback(epoch, () => ui.chooseLock!(...args)) } : {}),
     onError: error => console.error(error),
@@ -549,7 +556,7 @@ export async function createApp(win: Window & typeof globalThis, options: AppOpt
         // The ordinary cohort is retired while a target is set up: the install opens the new profile's KeyStore and database natively, as first run does.
         const openStore = async (devicePubkey: string) => { const { openIdbStore } = await import('../../platform/idb/idb-store'); return openIdbStore({ factory: win.indexedDB, devicePubkey }); };
         return privateController('target', createChildDeviceSetupTarget({ ...(helloTransport ? { send: helloTransport.send } : {}), ...(inputTransport ? { collect: inputTransport.collect } : {}),
-          install: { db, rng: cryptoRng, clock: systemClock, locks, keyStoreFor: store, openStore } }));
+          install: { db, rng: cryptoRng, clock: systemClock, locks, keyStoreFor: store, openStore, deleteStore: devicePubkey => deleteIdbStore({ factory: win.indexedDB, devicePubkey }) } }));
       });
     },
     sourceDeliveryAvailable: () => sourceTransport !== undefined,
@@ -591,6 +598,12 @@ export async function createApp(win: Window & typeof globalThis, options: AppOpt
       });
     },
   };
+  // A child's profile that was replaced (spec 01 §7) and that a stop kept from being deleted whole: it isn't in the list any more, and goes now. What fails is tried again at the next start.
+  void (async () => {
+    if (!(await db.profiles()).some((row) => row.replaced?.length)) return;
+    const { clearReplaced } = await import('../../app/child-device-setup');
+    await clearReplaced({ db, locks, keyStoreFor: store, deleteStore: devicePubkey => deleteIdbStore({ factory: win.indexedDB, devicePubkey }) });
+  })().catch(() => {});
   let disposing: Promise<void> | null = null;
   // spec 14 §5: automatic backup runs in the desktop app only, at unlock and on a timer.
   const stopAutoBackup = import.meta.env.VITE_FATHOM_TARGET === 'desktop' ? (await import('../desktop/auto-backup-runner')).startAutoBackup(win as Window & typeof globalThis, { db, subscribe: runtime.subscribe }) : null;
@@ -613,6 +626,6 @@ export async function createApp(win: Window & typeof globalThis, options: AppOpt
       if (failed) throw failure;
     })().then(yes, no); return completion;
   };
-  return { controller, runtime, db, dispose, timers, setup, createChildKeyStore, keyStore: publicKeysFor, keyWrapping: profileId => desktopKeys?.wrapping(profileId) ?? null, familyPorts, restorePorts, rekeyPorts, storagePersisted,
+  return { controller, runtime, db, dispose, timers, lockChange: { locks, timers }, setup, createChildKeyStore, keyStore: publicKeysFor, keyWrapping: profileId => desktopKeys?.wrapping(profileId) ?? null, familyPorts, restorePorts, rekeyPorts, storagePersisted,
     ordinary: run => lifecycle.admit(epoch => run(epoch.signal)), deviceSetup, device: deviceInfo(win.navigator.userAgent) };
 }

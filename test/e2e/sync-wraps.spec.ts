@@ -8,7 +8,7 @@ import { tempDir } from './fixtures/exports';
 import { createRelay, type RelayFixture } from './fixtures/relay';
 import { makeSyncFamilyFixture } from './fixtures/sync-family';
 import { selfSignedTls } from './fixtures/tls';
-import { exportToFile, nav } from './helpers';
+import { exportToFile, nav, pressRestoreIt, restoreOver } from './helpers';
 
 // Spec 05 §5–6, M4 task 5: gift wraps over relays. Two browsers of one family on two fixture relays, mode 2 (set up as in sync-live.spec.ts). The managing guardian (A) changes the
 // family record; its publish lane stages the record's envelopes and sends them, device-addressed ones on the device connection and the one to the person's identity on a separate
@@ -28,7 +28,7 @@ const RELAY_AUTH = { events: (event: { kind: number; tags: string[][] }) => even
 let origin: AppOriginFixture;
 let relays: RelayFixture[] = [];
 const contexts: BrowserContext[] = [];
-let a: Page, b: Page, aDevice: string, bDevice: string, configTier: string;
+let a: Page, b: Page, aDevice: string, bDevice: string, exportingDevice: string, configTier: string;
 const problems: string[] = [];
 
 async function openDevice(browser: Browser, name: string): Promise<Page> {
@@ -63,8 +63,9 @@ async function restoreWith(page: Page, file: string): Promise<void> {
   await chooser.setFiles(file);
   await expect(page.getByText(/\.fathom \(/)).toBeVisible();
   await page.getByRole('button', { name: 'Restore', exact: true }).click();
+  await pressRestoreIt(page); // how old the backup is (05 §9)
   await expect(page.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
-  await expect(page.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0, { timeout: 60_000 });
+  await restoreOver(page);
 }
 async function openMe(page: Page): Promise<void> {
   await nav(page, '/settings');
@@ -79,10 +80,11 @@ const onEveryRelay = (id: string): boolean => relays.every((relay) => relay.even
 /** Every relay connection a wrap arrived on (spec 05 §6 connection roles). */
 const carriers = (id: string) => relays.flatMap((relay) => relay.connections.filter((connection) => connection.events.includes(id)));
 /** Device-addressed wraps travel only on a connection that authenticated as one of the family's devices; identity-addressed ones only on a connection that never authenticated.
- * (Both browsers are the managing guardian's devices, so each also stages the record's envelope to its own device key.) */
+ * (Both browsers are the managing guardian's devices, so each also stages the record's envelope to its own device key.
+ * The file's exporting device stays live, so wraps to its key are held to the same rule; only the two browsers may carry them.) */
 function expectConnectionRoles(): void {
   const wrong: string[] = [];
-  for (const recipient of [aDevice, bDevice]) for (const id of wrapsTo(recipient)) for (const connection of carriers(id)) {
+  for (const recipient of [aDevice, bDevice, exportingDevice]) for (const id of wrapsTo(recipient)) for (const connection of carriers(id)) {
     const keys = [...connection.authenticated];
     if (keys.length !== 1 || ![aDevice, bDevice].includes(keys[0]!)) wrong.push(`device wrap ${id} on connection ${connection.id} authenticated as [${keys}]`);
   }
@@ -111,14 +113,12 @@ test.beforeAll(async ({ browser }) => {
   await openRestore(a); await openRestore(b);
   const dir = tempDir('sync-wraps');
   mkdirSync(dir, { recursive: true });
-  bDevice = await deviceKey(b);
-  const fixture = await makeSyncFamilyFixture(dir, 'seed.fathom', { relays: relays.map((relay) => relay.endpoint), otherDevice: bDevice, facts: 1 });
+  aDevice = await deviceKey(a); bDevice = await deviceKey(b);
+  const fixture = await makeSyncFamilyFixture(dir, 'seed.fathom', { relays: relays.map((relay) => relay.endpoint), listed: [{ device: aDevice, label: 'First browser' }, { device: bDevice, label: 'Second browser' }], facts: 1 });
+  exportingDevice = fixture.exportingDevice;
   const seed = fixture.path; configTier = fixture.configTier;
   await restoreWith(a, seed);
-  aDevice = await deviceKey(a);
-  // A lists B in the family record (the confirmation it offers for a bound, unlisted device); B then restores A's export and is listed and bound on both.
-  await a.getByRole('dialog').getByRole('button', { name: 'List the device' }).click({ timeout: 60_000 });
-  await expect(a.getByRole('dialog')).toHaveCount(0);
+  // The file binds and lists both browsers, so neither restore runs a recovery or asks about a device; B restores A's export.
   await restoreWith(b, await exportToFile(a, dir));
 });
 test.afterAll(async () => {
@@ -132,14 +132,14 @@ test.afterEach(async ({}, info) => {
 
 test('a record change on the managing guardian\'s device reaches the other device as a gift wrap, and it follows the record', async () => {
   test.setTimeout(240_000);
-  // Listing B in the record (beforeAll) was itself a record change: let its wraps land on both relays first, so only the edit's count as new below.
+  // Wraps to B's key are on the relays before any edit: let them land on both relays first, so only the edit's count as new below.
   await expect.poll(() => [...wrapsTo(bDevice)].filter(onEveryRelay).length, SLOW).toBeGreaterThan(0);
   let settled = -1;
   await expect.poll(async () => { const now = wrapsTo(bDevice).size + wrapsTo(PERSON).size, same = now === settled; settled = now; await a.waitForTimeout(1_000); return same; }, SLOW).toBe(true);
   const before = { device: wrapsTo(bDevice), identity: wrapsTo(PERSON) };
   await openMe(a);
   const row = memberRow(a, 'Sync Mum');
-  await row.getByRole('button', { name: 'Your colour', exact: true }).click();
+  await row.getByRole('button', { name: 'Name and colour', exact: true }).click();
   await row.getByRole('textbox', { name: 'Name', exact: true }).fill('Sync Mother');
   await row.getByRole('radio', { name: 'Orange', exact: true }).check();
   await row.getByRole('button', { name: 'Review changes' }).click();
@@ -183,7 +183,7 @@ test('a re-root\'s identity root lock goes to the person\'s identity on the unau
   await expect(a.getByRole('heading', { level: 1, name: 'Devices', exact: true })).toBeVisible();
   const row = a.locator('li').filter({ has: a.getByText('Second browser', { exact: true }) });
   await row.getByRole('button', { name: 'Remove this device' }).click();
-  await a.getByRole('dialog').getByRole('button', { name: 'Remove the device' }).click();
+  await a.getByRole('dialog').getByRole('button', { name: 'Remove it now' }).click(); // the question is there before all is read (02 §4)
   await expect(row.getByText('Removed', { exact: true })).toBeVisible({ timeout: 60_000 });
   const lockKind = 4462;
   await expect.poll(() => [...wrapsTo(PERSON)].filter((id) => !before.has(id) && onEveryRelay(id) && innerKindToPerson(id) === lockKind).length, SLOW).toBeGreaterThan(0);

@@ -82,6 +82,7 @@ export async function stageEpochFanout(deps: EpochFanoutDeps, options: EnsureFam
     if (!deps.open()) return 'closed'; if (callerAborted) return 'cancelled'; if (!deps.writable()) return 'not-writer';
     if (scope.signal.aborted) return 'stale-record';
     if (error instanceof EpochFanoutError || error instanceof EpochFanoutInventoryError || error instanceof EpochFanoutStoreError || error instanceof EpochWrapError) return error.reason;
+    if (error instanceof EpochFanoutMetadataError) return error.reason;
     if (error instanceof RecordFanoutError) return 'invalid-local-state';
     if (error instanceof EpochTrialHold) return 'state-not-ready';
     if (error instanceof EpochFanoutEvidenceError || error instanceof MetaSealError) return 'invalid-local-state';
@@ -122,7 +123,7 @@ export async function stageEpochFanout(deps: EpochFanoutDeps, options: EnsureFam
         // `children`: one child's or audience scope that cannot be staged (its metadata, proof, keys or wraps) holds up only itself (as the publication proof
         // does, 772cedc). Its refusal is reported in `failed`, so the caller does not take the round as complete; a session-wide stop (closed, cancelled, a
         // moved record, a store failure) still ends the whole round.
-        const failed: FamilyEpochFanoutRefusal[] = [];
+        const failed: FamilyEpochFanoutRefusal[] = []; let leftOut = 0, lacking = 0;
         const scoped = <T>(plan: { tierClass: string } | null, run: () => T): T | null => {
           if (shape === 'family') return run();
           try { return run(); } catch (error) {
@@ -139,7 +140,7 @@ export async function stageEpochFanout(deps: EpochFanoutDeps, options: EnsureFam
         // A child with no device yet has nothing to deliver to: its `own` plan reads no keys (its directory devices still count as waiting).
         const chosen = shape === 'family' ? captured : captured.filter(value => value.targets.recipients.length > 0);
         const waitingForBindings = captured.reduce((sum, value) => sum + value.targets.waitingForBindings, 0);
-        const outcome = (value: Extract<FamilyEpochFanoutResult, { kind: 'committed' | 'unchanged' }>): FamilyEpochFanoutResult => failed.length ? { ...value, failed: [...failed] } : value;
+        const outcome = (value: Extract<FamilyEpochFanoutResult, { kind: 'committed' | 'unchanged' }>): FamilyEpochFanoutResult => ({ ...value, ...(failed.length ? { failed: [...failed] } : {}), ...(leftOut > 0 ? { leftOut } : {}), ...(lacking > 0 ? { lacking } : {}) });
         if (!chosen.length) { base(); return outcome({ kind: 'unchanged', recordId: frozen.ledger.record.eventId, created: 0, existing: 0, remaining: 0, waitingForBindings, dispatch: 'blocked' }); }
         targets = chosen.map(value => value.targets);
         const rows = captureEpochFanoutRows(await storeReads.rows(), () => { base(); }), held = inspectEpochHeld(rows, () => { base(); });
@@ -172,6 +173,7 @@ export async function stageEpochFanout(deps: EpochFanoutDeps, options: EnsureFam
             let inventory;
             try { inventory = await buildSourceEpochInventory({ plan, ledger, baseline, reads: protectedReads!, keyPrimitives: deps.keyPrimitives, scope: work, check: () => { base(); } }); }
             catch (error) { if (scoped(plan, () => { throw error; }) === null) return false; throw error; }
+            leftOut += inventory.left; lacking += inventory.lacking;
             try {
               const retry = await inspectEpochFanoutRetries({ rows, barriers: initialBarriers, inventory, targets: planTargets, evidence, reads: storeReads!, check: () => { base(); baseline.check(); } });
               scopeExisting += retry.existing.length; scopeMissing += retry.missing.length; scopeIds.push(...retry.existing.map(row => row.event.id));

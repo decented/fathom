@@ -12,7 +12,7 @@ const s = scenario();
 let snapshot: Snapshot;
 beforeAll(async () => {
   s.standardFamily();
-  snapshot = (await rebuild({ events: s.events, seedRecords: s.fx.recordEvents, anchor: s.fx.people.mum.pubkey, familyId: s.fx.familyId,
+  snapshot = (await rebuild({ removals: [], events: s.events, seedRecords: s.fx.recordEvents, anchor: s.fx.people.mum.pubkey, familyId: s.fx.familyId,
     keys: async () => ({ keyFor: s.fx.keyFor, tierIndex: s.fx.tierIndex }), caches: { verify: new Set(), open: new Map() } }))!;
 });
 async function until(check: () => boolean) {

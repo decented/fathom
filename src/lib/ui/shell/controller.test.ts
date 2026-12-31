@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { DeviceDb } from '../../app/device-db';
 import type { ProfileRow } from '../../app/profiles';
@@ -5,7 +6,7 @@ import type { OpenResult, ProfileSession, Runtime, SessionState } from '../../ap
 import type { SchedulerState } from '../../app/scheduler';
 import { fakeClock } from '../../../../test/fake-signer/clock';
 import { fakeEnv } from '../../../../test/fakes/runtime-fakes';
-import { DEFAULT_LOCK_TIMEOUT_MINUTES, FAMILY_VIEW, keyProbe, LOCK_TIMEOUT_KEY, lockTimeoutMs, setLockTimeoutMinutes, ShellController, type KeyProbe, LOCK_TIMEOUT_MS } from './controller';
+import { DEFAULT_LOCK_TIMEOUT_MINUTES, FAMILY_VIEW, keyProbe, LOCK_TIMEOUT_KEY, lockTimeoutMs, setLockTimeoutMinutes, ShellController, type KeyProbe, LOCK_NOTICE_MS, LOCK_TIMEOUT_MS } from './controller';
 import { syncIndicator } from './indicator';
 import { isActive, isBareRoute, PRIMARY_NAV } from './nav';
 
@@ -45,7 +46,7 @@ function fakeSession(profile: ProfileRow, snap: () => unknown = () => fakeSnapsh
   return session;
 }
 
-function harness(profiles: ProfileRow[], o: { pins?: Record<string, string>; probe?: Partial<KeyProbe>; probeError?: Error; refreshKeychain?: (profileId: string) => Promise<void>; inactivity?: string | null; settings?: Map<string, string>; heal?: boolean; biometricRefused?: boolean } = {}) {
+function harness(profiles: ProfileRow[], o: { pins?: Record<string, string>; probe?: Partial<KeyProbe>; probeError?: Error; refreshKeychain?: (profileId: string) => Promise<void>; inactivity?: string | null; settings?: Map<string, string>; heal?: boolean; unnamedLock?: boolean; biometricRefused?: boolean } = {}) {
   const settings = o.settings ?? new Map<string, string>();
   if (o.inactivity != null) settings.set('inactivity-minutes', o.inactivity);
   const clock = fakeClock();
@@ -69,7 +70,7 @@ function harness(profiles: ProfileRow[], o: { pins?: Record<string, string>; pro
       }
       const session = fakeSession(p, undefined, () => calls.push(`first-run:${p.id}`));
       setCurrent(session);
-      return { ok: true, session };
+      return { ok: true, session, ...(o.unnamedLock === true && opts.pin !== undefined ? { unnamedLock: true as const } : {}) };
     },
     async closeProfile() { calls.push('close'); setCurrent(null); },
     subscribe: (fn) => (listeners.add(fn), () => listeners.delete(fn)),
@@ -86,8 +87,12 @@ function harness(profiles: ProfileRow[], o: { pins?: Record<string, string>; pro
     if (probeOnce !== null) { const next = probeOnce; probeOnce = null; return next; }
     return { keyState: 'protected', biometric: false, ...o.probe };
   };
-  const c = new ShellController({ runtime, db, probe, ...(o.refreshKeychain ? { refreshKeychain: o.refreshKeychain } : {}), clock, timers: clock, env });
-  return { c, clock, env, calls, runtime, setCurrent, profiles, settings, db, probeNext(next: KeyProbe) { probeOnce = next; } };
+  // The device's two clocks, in ms ahead of the fake one: `wall` is what a person can set, `mono` only runs forward and may stand still while the device sleeps.
+  // Moving both without `advance` is a page the system froze: time passes and no timer fires.
+  const off = { wall: 0, mono: 0 };
+  const wall = { nowSeconds: () => Math.floor((clock.nowMs() + off.wall) / 1000) };
+  const c = new ShellController({ runtime, db, probe, ...(o.refreshKeychain ? { refreshKeychain: o.refreshKeychain } : {}), clock: wall, monotonic: () => clock.nowMs() + off.mono, timers: clock, env });
+  return { c, off, clock, env, calls, runtime, setCurrent, profiles, settings, db, probeNext(next: KeyProbe) { probeOnce = next; } };
 }
 
 const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
@@ -449,6 +454,136 @@ describe('lock timeout (spec 15 §4)', () => {
   });
 });
 
+describe('the notice before the lock (spec 07 §7)', () => {
+  const opened = async () => {
+    const h = harness([row('ann', { lock: 'pin' })], { pins: { ann: PIN } });
+    await h.c.start();
+    await h.c.unlock(PIN);
+    const heard: string[] = [];
+    const stop = h.c.onLockSoon(() => heard.push(h.c.state.screen));
+    h.env.set({ visible: false });
+    return { h, heard, stop };
+  };
+
+  it('comes shortly before the lock while the profile is still open, and does not move the lock', async () => {
+    const { h, heard } = await opened();
+    await h.clock.advance(LOCK_TIMEOUT_MS - LOCK_NOTICE_MS - 1000);
+    expect(heard).toEqual([]);
+    await h.clock.advance(1000);
+    expect(heard).toEqual(['open']);
+    await h.clock.advance(LOCK_NOTICE_MS - 1000);
+    expect(h.c.state.screen).toBe('open');
+    await h.clock.advance(1000);
+    await flush();
+    expect(h.c.state.screen).toBe('lock');
+    expect(heard).toEqual(['open']);
+  });
+
+  it('does not come when the person is back in time, or once the listener has gone', async () => {
+    const { h, heard, stop } = await opened();
+    await h.clock.advance(LOCK_TIMEOUT_MS - LOCK_NOTICE_MS - 1000);
+    h.env.set({ visible: true });
+    await h.clock.advance(LOCK_TIMEOUT_MS);
+    expect(heard).toEqual([]);
+    stop();
+    h.env.set({ visible: false });
+    await h.clock.advance(LOCK_TIMEOUT_MS + 1000);
+    await flush();
+    expect(heard).toEqual([]);
+    expect(h.c.state.screen).toBe('lock');
+  });
+
+  it('a listener that throws or never ends does not hold the lock', async () => {
+    const { h } = await opened();
+    h.c.onLockSoon(() => { throw new Error('listener'); });
+    h.c.onLockSoon(() => void new Promise(() => {}));
+    await h.clock.advance(LOCK_TIMEOUT_MS);
+    await flush();
+    expect(h.c.state.screen).toBe('lock');
+  });
+});
+
+describe('time away does not trust the clock a person can set (spec 15 §4)', () => {
+  const HOUR = 60 * MIN;
+  async function opened() {
+    const h = harness([row('ann', { lock: 'pin' })], { pins: { ann: PIN } });
+    await h.c.start();
+    await h.c.unlock(PIN);
+    expect(h.c.state.screen).toBe('open');
+    h.env.set({ visible: false });
+    return h;
+  }
+  const back = async (h: Awaited<ReturnType<typeof opened>>) => { h.env.set({ visible: true }); await flush(); return h.c.state.screen; };
+
+  it('the clock set back while the frozen app was hidden for an hour: the lock is asked for', async () => {
+    const h = await opened();
+    h.off.mono += HOUR;
+    h.off.wall += HOUR - 2 * HOUR; // an hour passed, and the clock was then set back two
+    expect(await back(h)).toBe('lock');
+  });
+  it('set back to just after it was hidden: the clock that only runs forward still says an hour', async () => {
+    const h = await opened();
+    h.off.mono += HOUR;
+    h.off.wall += 1000;
+    expect(await back(h)).toBe('lock');
+  });
+  it('set back while the other clock stood still (the device slept): a clock that went backwards counts as time up', async () => {
+    const h = await opened();
+    h.off.wall -= HOUR;
+    expect(await back(h)).toBe('lock');
+  });
+  it('the device slept with its clock left alone: the wall clock says how long', async () => {
+    const h = await opened();
+    h.off.wall += HOUR;
+    expect(await back(h)).toBe('lock');
+  });
+  it('a short time away on two clocks that agree does not lock', async () => {
+    const h = await opened();
+    h.off.wall += MIN; h.off.mono += MIN;
+    expect(await back(h)).toBe('open');
+  });
+
+  async function idle() {
+    const h = harness([row('ann'), row('ben')]);
+    await h.c.start();
+    await h.c.choose('ann');
+    return h;
+  }
+  it('inactivity: the clock set back an hour does not put the picker off', async () => {
+    const h = await idle();
+    h.off.wall -= HOUR;
+    await h.clock.advance(15 * MIN + 1000);
+    await flush();
+    expect(h.c.state.screen).toBe('picker');
+  });
+  it('inactivity: set back while the other clock stood still counts as time up', async () => {
+    const h = await idle();
+    h.env.set({ visible: false });
+    h.off.wall -= HOUR;
+    h.env.set({ visible: true });
+    await flush();
+    expect(h.c.state.screen).toBe('picker');
+  });
+  it('inactivity: a small step back from the device setting its own clock does not send anyone away while they are using the app', async () => {
+    const h = await idle();
+    await h.clock.advance(MIN);
+    h.c.activity();
+    h.off.wall -= 2000;
+    h.env.set({ visible: false });
+    h.env.set({ visible: true });
+    await flush();
+    expect(h.c.state.screen).toBe('open');
+    await h.clock.advance(14 * MIN);
+    expect(h.c.state.screen).toBe('open');
+    await h.clock.advance(MIN + 1000);
+    await flush();
+    expect(h.c.state.screen).toBe('picker');
+  });
+  it('the app is given the page\'s forward-only clock (code check: root)', () => {
+    expect(readFileSync(new URL('./root.ts', import.meta.url), 'utf8')).toMatch(/new ShellController\(\{[\s\S]*?monotonic: \(\) => performance\.now\(\)/);
+  });
+});
+
 describe('inactivity and the picker (spec 15 §3)', () => {
   it('returns to the picker after 15 minutes without activity when there is more than one profile', async () => {
     const h = harness([row('ann'), row('ben')]);
@@ -632,6 +767,9 @@ describe('sync indicator (spec 15 §1)', () => {
     expect(syncIndicator(null, true)).toEqual({ kind: 'problem' });
     expect(syncIndicator(sched({}), false, 3)).toEqual({ kind: 'unavailable' });
     expect(syncIndicator(sched({}), false, 2)).toEqual({ kind: 'synced' });
+    // Keys that are still to come or to go (04 §5): not up to date, and still offline first.
+    expect(syncIndicator(sched({}), false, 2, true)).toEqual({ kind: 'syncing' });
+    expect(syncIndicator(sched({ offline: true }), false, 2, true)).toMatchObject({ kind: 'offline' });
   });
 
   it('maps the scheduler state', () => {
@@ -859,6 +997,28 @@ describe('timeouts from the device settings (spec 05 §4, 15 §3-§4; plan Task 
     await flush();
     expect(h.calls).toEqual(['close']);
     expect(h.c.state.screen).toBe('lock');
+  });
+
+  it('a PIN that opened a profile whose row could not be put right still locks it in the background', async () => {
+    const pins: Record<string, string> = { ann: PIN };
+    const h = harness([row('ann')], { pins, unnamedLock: true });
+    await h.c.start();
+    await h.c.unlock(PIN);
+    await flush();
+    expect(h.c.state.screen).toBe('open');
+    expect(h.c.state.profile?.lock).toBe('none');
+    const away = async () => { h.env.set({ visible: false }); await h.clock.advance(LOCK_TIMEOUT_MS + 1000); h.env.set({ visible: true }); await flush(); };
+    await away();
+    expect(h.c.state.screen).toBe('lock');
+    expect(h.c.state.session).toBeNull();
+    // Another tab took the PIN off meanwhile: nothing asks for one the store no longer holds, and the profile no longer locks.
+    await h.c.unlock(PIN);
+    delete pins['ann'];
+    await away();
+    expect(h.c.state.screen).toBe('open');
+    h.calls.length = 0;
+    await away();
+    expect(h.calls).toEqual([]);
   });
 
   it('opens the profile again with its new row: at once without a lock, at the lock screen with one', async () => {

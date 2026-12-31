@@ -2,10 +2,12 @@
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import { projectDetail } from '$lib/views';
-  import { untrack } from 'svelte';
+  import { tick as drawn, untrack } from 'svelte';
   import { carryItemQuery } from '../calendar/navigation';
   import { liveSnapshot } from '../log/live.svelte';
   import { FAMILY_VIEW } from '../shell/controller';
+  import { personNames } from '../person-names';
+  import { type Shown, shownItem, tierReaders } from '../share/widening';
   import { shell } from '../shell/shell.svelte';
   import { t } from '../t';
   import { createPlanActions, holdEditingWhile } from './actions.svelte';
@@ -13,6 +15,7 @@
   import { dateMissing, deadlineFrom, type DeadlineKind, fieldsOf } from './forms';
   import { projectOwner } from './locate';
   import './plan.css';
+  import { settleFocus } from './refocus';
   import { NOTES_MAX, PROJECT_TITLE_MAX, type ProjectValues } from './requests';
 
   // Creating and editing a project (spec 08 §2). Sharing (`shared`, which moves the project, its to-dos and its entries to the family tier, 08 §4)
@@ -37,9 +40,12 @@
   let shared = $state(false);
   let wasShared = $state(false);
   // What the form opened with (not reactive): a save writes only what the person changed from it, so an edit made on another device meanwhile stays (R9-01).
-  let opened: ProjectValues & { shared: boolean } | undefined;
+  let opened: ProjectValues & { shared: boolean; shown: Shown } | undefined;
+  // Who a new project was said to be read by: a child's by the child's guardians, an adult's once the box is ticked. The save asks when that has changed (08 §4).
+  let told: readonly string[] = [];
   let saving = $state(false);
   let titleInput = $state<HTMLInputElement>();
+  let saveButton = $state<HTMLButtonElement>();
 
   holdEditingWhile(() => ready);
 
@@ -50,6 +56,7 @@
     untrack(() => {
       if (mode === 'new') {
         owner = viewing;
+        told = tierReaders(snap, owner, 'own');
         ready = true;
         queueMicrotask(() => titleInput?.focus());
         return;
@@ -67,7 +74,7 @@
       ({ kind, date, time, tz } = fieldsOf(p.deadline));
       shared = p.shared;
       wasShared = p.shared;
-      opened = { title, description, deadline: deadlineFrom({ kind, date, time, tz }), shared: p.shared };
+      opened = { title, description, deadline: deadlineFrom({ kind, date, time, tz }), shared: p.shared, shown: shownItem(snap, found!, id, 'project') };
       ready = true;
       queueMicrotask(() => titleInput?.focus());
     });
@@ -80,6 +87,8 @@
   const soloNote = $derived(!childOwner && !canShare);
   const missingDate = $derived(dateMissing({ kind, date, time }));
   const moving = $derived(mode === 'edit' && shared !== wasShared);
+  const familyReaders = $derived(live.value && owner ? tierReaders(live.value, owner, 'family').filter((p) => p !== owner) : []);
+  const readerNames = $derived(personNames(shell.snap.people.filter((m) => familyReaders.includes(m.pubkey)).sort((a, b) => Number(a.role === 'child') - Number(b.role === 'child'))));
   const back = $derived(mode === 'edit' ? `/plan/project/${id}${carryItemQuery(page.url.searchParams)}` : '/plan');
 
   async function save(event: SubmitEvent): Promise<void> {
@@ -89,14 +98,17 @@
     const values = { title, description, deadline: deadlineFrom({ kind, date, time, tz }) };
     const share = canShare && shared;
     if (mode === 'new') {
-      const made = await actions.createProject(owner, values, share);
+      const made = await actions.createProject(owner, values, share, told);
       saving = false;
-      if (made !== null) await finish(`/plan/project/${made}`);
+      if (made !== null) return finish(`/plan/project/${made}`);
     } else {
       const ok = await actions.editProject(owner, id, values, share, opened);
       saving = false;
-      if (ok) await finish(back);
+      if (ok) return finish(back);
     }
+    // Kept private, or refused: the form is as it was, and so is the keyboard's place.
+    await drawn();
+    settleFocus(null, [saveButton]);
   }
 
   // The hold is released first so the navigation is not kept waiting by this form (spec 14 §7).
@@ -133,10 +145,11 @@
     {#if canShare}
       <div class="share">
         <div class="check">
-          <input id="pf-share" type="checkbox" bind:checked={shared} aria-describedby="pf-share-help" />
+          <input id="pf-share" type="checkbox" bind:checked={shared} onchange={() => (told = [...familyReaders])} aria-describedby={mode === 'new' && shared && readerNames ? 'pf-share-help pf-share-readers' : 'pf-share-help'} />
           <label for="pf-share">{t(shell.snap.profile?.role === 'adult' ? 'solo.projectShare' : 'plan.share')}</label>
         </div>
         <p id="pf-share-help" class="help">{t(shell.snap.profile?.role === 'adult' ? 'solo.projectSharingHelp' : 'entry.shareHelp')}</p>
+        {#if mode === 'new' && shared && readerNames}<p id="pf-share-readers" class="help" role="status">{t('share.readers', { names: readerNames })}</p>{/if}
         {#if moving}<p class="plan-note" role="status">{t('plan.moving')}</p>{/if}
       </div>
     {:else if soloNote && shell.snap.profile?.role !== 'adult'}
@@ -147,7 +160,7 @@
     {#if actions.error}<p class="plan-error" role="alert">{actions.error}</p>{/if}
 
     <div class="plan-actions">
-      <button type="submit" class="primary" disabled={saving || title.trim() === '' || missingDate}>
+      <button type="submit" class="primary" bind:this={saveButton} disabled={saving || title.trim() === '' || missingDate}>
         {saving ? t('editor.saving') : mode === 'new' ? t('plan.createProject') : t('plan.saveProject')}
       </button>
       <a class="button plan-link-button" href={back}>{t('common.cancel')}</a>

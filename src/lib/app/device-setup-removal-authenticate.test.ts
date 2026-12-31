@@ -226,7 +226,7 @@ it('retains one bounded history-work meter from root closure through historical 
     charge.call(this, count); charged.set(this, (charged.get(this) ?? 0) + count);
   });
   vi.spyOn(historyModule, 'closeDeviceSetupHistory').mockImplementation(async args => {
-    const result = await close(args), work = args.work!; expect(charged.has(work)).toBe(true); work.charge(16384 - charged.get(work)!); return result;
+    const result = await close(args), work = args.work!; expect(charged.has(work)).toBe(true); work.charge(claimsModule.DEVICE_SETUP_TARGET_HISTORY_WORK - charged.get(work)!); return result;
   });
   await expect(h.run()).rejects.toMatchObject({ reason: 'scope-too-large' });
 });

@@ -36,6 +36,12 @@ export interface RuntimeMediaFetchPorts {
   retiring(): void;
   onError?(cause: unknown): void;
 }
+/** How long a media server that stalled is asked last. */
+export const MEDIA_SERVER_STALL_SEC = 300;
+/** When each media server last stalled (by endpoint id), per open Core and in memory, so it outlives the pass that found out: a server that takes a request and then says
+ * nothing costs its whole limit each time. Unlike a blob's retry wait, coming back to the foreground doesn't clear it, or a device only opened briefly would start with
+ * the stalled server every time. */
+const stalls = new WeakMap<Fathom, Map<string, number>>();
 function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (cause: unknown) => void;
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); void promise.catch(() => {});
@@ -103,21 +109,28 @@ export function createRuntimeMediaFetch(ports: RuntimeMediaFetchPorts) {
       transport = await ports.load(attachment); if (!live()) { refuse('cancelled'); return; }
       const fetchBlob = transport.fetchBlob;
       if (typeof fetchBlob !== 'function') { refuse('storage-error'); return; }
-      // A server that timed out or could not be reached is not asked again in this pass: one that hangs would otherwise cost its whole deadline for every blob.
-      const down = new Set<EndpointTarget>();
+      // A server that could not be reached, or that timed out twice, is not asked again in this pass. One timeout can be about the one file, which would hide the older files only
+      // that server has; so a server that hangs costs a pass its limit twice at most (30 s of silence each time, 840 s if it keeps sending), however many blobs are wanted.
+      const down = new Set<EndpointTarget>(), stalledOnce = new Set<EndpointTarget>();
+      // One that stalled earlier in this pass or in the last five minutes is asked last, so only for a blob no other server gave: it may be the only one that has it. A clock
+      // set back since then ends the wait.
+      const stalled = stalls.get(core) ?? new Map<string, number>(); stalls.set(core, stalled);
+      const now = clock.nowSeconds(), resting = new Set(servers.filter((each) => { const at = stalled.get(each.id); return at !== undefined && now >= at && now - at < MEDIA_SERVER_STALL_SEC; }));
       blobs: for (const blob of wanted) {
-        for (const server of servers) {
+        for (const server of [...servers.filter((each) => !resting.has(each)), ...servers.filter((each) => resting.has(each))]) {
           if (!live()) { refuse('cancelled'); return; }
           if (down.has(server)) continue;
           const outcome = await fetchBlob.call(transport, { endpoint: { id: server.id, url: server.url }, sha256: blob.sha256, declaredSize: blob.size }, cancellation.signal);
           if (!live()) { refuse('cancelled'); return; }
           if (outcome.kind === 'unavailable') { refuse('cancelled'); return; }
-          if (outcome.kind === 'error' && (outcome.code === 'timeout' || outcome.code === 'connection')) down.add(server);
+          if (outcome.kind === 'error' && (outcome.code === 'connection' || outcome.code === 'timeout' && stalledOnce.has(server))) down.add(server);
+          if (outcome.kind === 'error' && outcome.code === 'timeout') { stalledOnce.add(server); resting.add(server); stalled.set(server.id, clock.nowSeconds()); }
+          else if (outcome.kind !== 'error') { stalled.delete(server.id); resting.delete(server); }
           if (outcome.kind !== 'fetched') continue;
           // The Core checks the barrier, then the hash again, and stores the bytes: the Worker's check is not trusted. A storage failure (a full disk) waits out the
           // blob's retry like a missing one, so the same download is not started again at once; the pass ends and the error is reported.
           let stored: Awaited<ReturnType<Fathom['receiveBlobs']>>;
-          try { stored = await core.receiveBlobs([{ sha256: blob.sha256, bytes: new Uint8Array(outcome.body) }]); }
+          try { stored = await core.receiveBlobs([{ sha256: blob.sha256, bytes: new Uint8Array(outcome.body), server: server.id }]); }
           catch (cause) { ports.failed(blob.sha256); throw cause; }
           if (!live()) { refuse('cancelled'); return; }
           if (stored.dropped.some((each) => each.reason === 'not-writer')) { refuse('stale-scope'); return; }

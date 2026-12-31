@@ -85,7 +85,7 @@ test('a guardian sets a habit for a child and sees its days, but cannot tick the
   await page.getByRole('link', { name: 'Habits', exact: true }).click();
   await expect(page.getByRole('heading', { level: 1, name: 'Habits for Sam' })).toBeVisible();
 
-  await page.getByLabel('What do you want to do?').fill('Reading');
+  await page.getByLabel('What does Sam want to do?').fill('Reading');
   await page.getByLabel('How often?').selectOption({ label: '5 days a week' });
   await page.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(page.locator('.habit .title')).toHaveText('Reading');

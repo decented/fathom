@@ -147,9 +147,15 @@ export function checkMetaNameRead(prefix: string, limit: number): void {
 
 export interface CommitOptions { readonly durability?: 'strict' }
 
+/**
+ * Whether a write has to be on disk before its commit reports done, whatever the caller asked for (spec 05 §5): one that holds a fact signed here and puts something in the queue. The fact may be on a relay a
+ * moment later. If a power cut then took it off this device, the device could use its counter again before the fact comes back, and of two facts with one counter every phone refuses one for good.
+ */
+export const mustReachDisk = (w: Write): boolean => (w.outbox?.put?.length ?? 0) > 0 && (w.events?.put?.some((row) => row.authored) ?? false);
+
 export interface Store {
   /** One transaction across every store; all or nothing (spec 05 §4 writes that belong together). */
-  /** `durability: 'strict'` asks that the commit is on disk before it reports done, for what is about to go off the device on the strength of it. Others are left to the platform. */
+  /** `durability: 'strict'` asks that the commit is on disk before it reports done, for what is about to go off the device on the strength of it. Others are left to the platform, except where `mustReachDisk`. */
   commit(w: Write, options?: CommitOptions): Promise<void>;
   events(): Promise<EventRow[]>;
   parked(): Promise<ParkedRow[]>;

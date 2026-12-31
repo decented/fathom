@@ -1,12 +1,18 @@
 <script lang="ts">
   import type { ProjectRow } from '$lib/views';
+  import { untrack } from 'svelte';
+  import { liveSnapshot } from '../log/live.svelte';
+  import { personNames } from '../person-names';
+  import { tierReaders } from '../share/widening';
   import { t } from '../t';
   import { type PlanActions, holdEditingWhile } from './actions.svelte';
   import DeadlineFields from './DeadlineFields.svelte';
   import { deadlineFrom, type DeadlineKind } from './forms';
-  import { TODO_TITLE_MAX } from './requests';
+  import { settleFocus } from './refocus';
+  import { TODO_TITLE_MAX, todoTier } from './requests';
 
-  // Quick-add (spec 08 §3): the title first, then an optional deadline and project. One save per Add, by the person's own click.
+  // Quick-add (spec 08 §3): the title first, then an optional deadline and project. One save per Add, by the person's own click. In a shared project it says who will read it, and asks only when that has changed since
+  // the project was chosen (08 §4 "The question").
   let { owner, actions, projects }: { owner: string; actions: PlanActions; projects: readonly ProjectRow[] } = $props();
 
   let title = $state('');
@@ -19,6 +25,15 @@
 
   holdEditingWhile(() => title !== '' || date !== '' || projectId !== '');
 
+  const live = liveSnapshot();
+  const begun = $derived(title !== '' || date !== '');
+  const readersNow = (): string[] => (live.value ? tierReaders(live.value, owner, todoTier(live.value, owner, projectId)) : []);
+  let told: readonly string[] = [];
+  $effect(() => {
+    void [owner, projectId, begun];
+    told = untrack(readersNow);
+  });
+  const names = $derived(live.value && todoTier(live.value, owner, projectId) === 'family' ? personNames([...live.value.ledger.record.guardians, ...live.value.ledger.record.children].filter((p) => p.pubkey !== owner && readersNow().includes(p.pubkey))) : '');
   const active = $derived(projects.filter((p) => p.status === 'active'));
 
   async function add(event: SubmitEvent): Promise<void> {
@@ -27,7 +42,7 @@
     saving = true;
     const submitted = { owner, title, projectId, kind, date, time };
     try {
-      const ok = await actions.addTodo(owner, { title, notes: '', projectId, deadline: deadlineFrom(submitted) });
+      const ok = await actions.addTodo(owner, { title, notes: '', projectId, deadline: deadlineFrom(submitted) }, told);
       // An offline write may take long enough for the person to have started the next task.
       if (ok && owner === submitted.owner && title === submitted.title && projectId === submitted.projectId
         && kind === submitted.kind && date === submitted.date && time === submitted.time) {
@@ -37,6 +52,7 @@
         projectId = '';
         input?.focus();
       }
+      if (!ok) queueMicrotask(() => settleFocus(null, [input]));
     } finally {
       saving = false;
     }
@@ -57,10 +73,11 @@
     {#if active.length > 0}
       <div class="plan-field">
         <label for="quick-project">{t('plan.project')}</label>
-        <select id="quick-project" bind:value={projectId}>
+        <select id="quick-project" bind:value={projectId} aria-describedby={names ? 'quick-readers' : undefined}>
           <option value="">{t('plan.noProject')}</option>
           {#each active as p (p.id)}<option value={p.id}>{p.title}</option>{/each}
         </select>
+        {#if names}<p id="quick-readers" class="readers" role="status">{t('share.readers', { names })}</p>{/if}
       </div>
     {/if}
   </div>
@@ -75,6 +92,10 @@
     display: flex;
     flex-wrap: wrap;
     gap: 0.5rem;
+  }
+  .readers {
+    margin: 0.25rem 0 0;
+    color: var(--text-muted);
   }
   .line input {
     flex: 1 1 9rem;

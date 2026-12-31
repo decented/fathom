@@ -1,16 +1,42 @@
 <script lang="ts">
+  import { tick as drawn } from 'svelte';
   import { t } from '../t';
-  import type { PlanActions } from './actions.svelte';
+  import { type PlanActions, takeNotice } from './actions.svelte';
+  import { settleFocus } from './refocus';
 
-  // The ten-second undo after a tick (spec 08 §5). The live region is always there so the line is announced when it appears.
+  // The ten-second undo after a tick (spec 08 §5) or after a habit is stopped, and the word that something was deleted. The live region is always there so the line is announced
+  // when it appears.
   let { actions }: { actions: PlanActions } = $props();
+
+  // Shown after the region is on the page, so that it is announced.
+  $effect(() => {
+    const notice = takeNotice();
+    if (notice) setTimeout(() => actions.show(notice));
+  });
+
+  /** Undo goes with the line, so the focus goes to the row put back. */
+  async function undo(pressed: HTMLElement): Promise<void> {
+    const id = actions.toast?.id;
+    if (id === undefined) return;
+    await actions.undo();
+    await drawn();
+    settleFocus(pressed, [
+      document.querySelector<HTMLElement>(`[data-tick="${id}"], [data-row="${id}"] button`),
+      document.querySelector<HTMLElement>('main h1'),
+      document.getElementById('main'),
+    ]);
+  }
 </script>
 
 <div class="toast-region" role="status">
   {#if actions.toast}
     <div class="toast">
-      <span>{t('plan.ticked', { title: actions.toast.title })}</span>
-      <button type="button" onclick={() => void actions.undo()}>{t('plan.undo')}</button>
+      {#if actions.toast.kind === 'deleted'}
+        <span>{t('plan.deleted', { title: actions.toast.title })}</span>
+      {:else}
+        <span>{t(actions.toast.kind === 'stopped' ? 'habits.stoppedToast' : 'plan.ticked', { title: actions.toast.title })}</span>
+        <button type="button" onclick={(e) => void undo(e.currentTarget)}>{t('plan.undo')}</button>
+      {/if}
     </div>
   {/if}
 </div>

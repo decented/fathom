@@ -1245,6 +1245,56 @@ describe('profileKeyStore unlockWithKey (spec 15 §3 escrow; M2 Task 9, Task 7 r
     expect(fresh.isLocked()).toBe(true);
   });
 
+  it('one damaged value does not make a right key wrong: another value that opens is enough, and a wrong key still opens none', async () => {
+    const e = env();
+    const a = await unlocked(e, 'kid');
+    for (const name of ['aa', 'ab', 'device']) await a.store.put(name, bytes(7));
+    const right = await graceKey(e, 'kid');
+    await a.store.setPin(PIN, 'pin'); // no grace key to compare with
+    a.store.lock();
+    const changed = (await rows(e.idb)).get('kid/aa')!.slice();
+    changed[changed.length - 1]! ^= 1;
+    await writeRow(e.idb, 'kid/aa', changed);
+    await writeRow(e.idb, 'kid/ab', bytes(1, 2, 3)); // cut short
+    const b = e.open('kid').store;
+    expect(await b.unlockWithKey(key32(1))).toBe(false);
+    expect(await b.unlockWithKey(right)).toBe(true);
+    expect(await b.get('device')).toEqual(bytes(7));
+    expect(await errorName(b.get('aa'))).toBe('Corrupt');
+  });
+
+  it('values too short to test a key against say nothing about it: the grace key decides, and with none the values are lost, not the key wrong', async () => {
+    const e = env();
+    const a = await unlocked(e, 'kid');
+    await a.store.put('device', bytes(7));
+    const right = await graceKey(e, 'kid');
+    a.store.lock();
+    await writeRow(e.idb, 'kid/device', bytes(1, 2, 3));
+    const b = e.open('kid').store;
+    expect(await b.unlockWithKey(key32(1))).toBe(false);
+    expect(await b.unlockWithKey(right)).toBe(true);
+    await b.setPin(PIN, 'pin');
+    b.lock();
+    expect(await errorName(e.open('kid').store.unlockWithKey(right))).toBe('KeyLost');
+  });
+
+  it('a passing failure of the cipher is an error, never a wrong key or a damaged value', async () => {
+    const e = env();
+    const a = await unlocked(e, 'kid');
+    await a.store.put('device', bytes(7));
+    const right = await graceKey(e, 'kid');
+    a.store.lock();
+    const b = e.open('kid').store;
+    const failing = () => vi.spyOn(crypto.subtle, 'decrypt').mockRejectedValueOnce(new DOMException('try again', 'UnknownError'));
+    failing();
+    expect(await errorName(b.unlockWithKey(right))).toBe('UnknownError');
+    expect(b.isLocked()).toBe(true);
+    expect(await b.unlockWithKey(right)).toBe(true);
+    failing();
+    expect(await errorName(b.get('device'))).toBe('UnknownError');
+    expect(await b.get('device')).toEqual(bytes(7));
+  });
+
   it('copies the bytes: zeroing or changing the caller\'s array afterwards changes nothing, and the caller\'s array is not zeroed', async () => {
     const e = env();
     const a = await unlocked(e, 'kid');

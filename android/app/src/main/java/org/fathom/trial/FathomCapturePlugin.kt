@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
@@ -16,7 +17,7 @@ import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
-import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.util.UUID
 
 /** A share stays in memory until a person chooses Review, closes the profile, or it expires. */
@@ -74,6 +75,10 @@ class CalendarShareActivity : Activity() {
 
 @CapacitorPlugin(name = "FathomCapture")
 class FathomCapturePlugin : Plugin() {
+    // Capacitor runs every plugin's methods on one thread; the app that shares a file may be slow to send it, or never send it.
+    internal var reader = SharedReader(20_000)
+    internal var openShared: (Uri, CancellationSignal) -> InputStream? = { uri, stop -> context.contentResolver.openAssetFileDescriptor(uri, "r", stop)?.createInputStream() }
+
     override fun load() { CalendarShareInbox.onChange = { notifyListeners("changed", JSObject()) } }
 
     @PluginMethod
@@ -106,27 +111,17 @@ class FathomCapturePlugin : Plugin() {
     fun take(call: PluginCall) {
         val share = CalendarShareInbox.slot.take(call.getString("session"), call.getString("id")) ?: return call.reject("Share expired")
         val result = JSObject().put("mime", share.mime)
-        try {
-            if (share.text != null) result.put("text", share.text)
-            else {
-                val limit = if (share.mime.startsWith("image/")) 8 * 1024 * 1024 else 512 * 1024
-                val bytes = ByteArrayOutputStream()
-                context.contentResolver.openInputStream(share.uri!!)?.use { input ->
-                    val buffer = ByteArray(32768)
-                    while (true) {
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        if (count == 0 || bytes.size() + count > limit) throw IllegalArgumentException()
-                        bytes.write(buffer, 0, count)
-                    }
-                } ?: throw IllegalArgumentException()
-                result.put("bytes", Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP))
-            }
-            call.resolve(result)
-        } catch (_: Exception) { call.reject("Share unavailable") }
+        if (share.text != null) { call.resolve(result.put("text", share.text)); return }
+        val uri = share.uri ?: return call.reject("Share unavailable")
+        val limit = if (share.mime.startsWith("image/")) 8 * 1024 * 1024 else 512 * 1024
+        reader.read(limit, { stop -> openShared(uri, stop) }) { bytes ->
+            if (bytes == null) call.reject("Share unavailable")
+            else call.resolve(result.put("bytes", Base64.encodeToString(bytes, Base64.NO_WRAP)))
+        }
     }
 
     override fun handleOnDestroy() {
+        reader.close()
         CalendarShareInbox.onChange = null
         CalendarShareInbox.slot.clear()
     }

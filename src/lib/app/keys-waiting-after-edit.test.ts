@@ -14,8 +14,7 @@ import { newDeviceKey } from '../core/events/fact-event';
 import { deviceItemId } from '../core/facts/fields';
 import { epochId, rootFingerprint } from '../core/keys/vault';
 import { insecureSeededRng } from '../core/ports';
-import { epochIndexName } from '../core/keys/keyring';
-import { utf8 } from '../core/bytes';
+import { rootKeyName } from '../core/keys/keyring';
 import type { SessionOutbox } from '../core/sync/outbox-session';
 import { hasRemovedDevice, keysWaitingFor, type KeysWaiting } from './keys-waiting';
 import { familyFact } from './records';
@@ -35,7 +34,8 @@ type Tuple = Record<string, unknown> & { head: string; recipientDevice: string; 
  * removed it (batched, so the removal is in effect), and Mum's vault config already answers that removal (e2 `removed: [tablet]`), so no rotation is owed.
  */
 async function family(options: { cut: boolean }) {
-  const h = await prepareWrapOriginFixture({ count: 2 }); fixtures.push(h);
+  // One clock for the Core, which writes the receipts' retry times, and the publisher, which waits for them.
+  const clock = fakeClock(NOW * 1000), h = await prepareWrapOriginFixture({ count: 2, clock }); fixtures.push(h);
   const s = h.s, mum = s.fx.vaults.mum, port = h.core.outbox() as SessionOutbox;
   const endpoint = (await port.read()).configuration.relays[0]!.id;
   const oldWrap = h.epochRow.id, headN = h.head;
@@ -72,7 +72,6 @@ async function family(options: { cut: boolean }) {
   const tuples = async (): Promise<Tuple[]> => (await h.opened('epoch-fanout:p1:')).map(value => value.value.tuple as Tuple);
   const lane = (expectedRecord: string, wrapId = oldWrap) => port.inspectEpochPublication({ expectedRecord, wrapId, endpoint });
   const queue = async (wrapId = oldWrap) => (await h.store.outbox()).find(row => row.ref === wrapId);
-  const clock = fakeClock(NOW * 1000);
   /** One publisher as the publish lane's lifecycle makes one (a new one per record and per return), with a transport answering `answer`. */
   // No outbox driver runs here. Facts this device saved (the record carriers) would otherwise hold every wrap back ("facts first"), so they are reported
   // through the publisher's own `deferred` port as held by the driver, as the lifecycle does for facts that are not due.
@@ -134,12 +133,14 @@ describe('keys line after a signed family-record edit (trial 19 diagnosis, secti
     expect(offline.sent).toContain(f.oldWrap);
     // An `unavailable` attempt writes no receipt: the row is as staged (`relays: {}`), the same as a wrap never tried.
     expect((await f.queue())!.relays).toEqual({});
-    const recordWrap = f.h.recordRows[0]!.id;
+    // The record's copies are for two devices and two identities. This transport sends nothing to an identity (that takes a connection of its own, 05 §5), so those stay unsent.
+    const devices = new Set(Object.values(f.s.fx.devices).map(device => device.pubkey)), forDevice = (row: { wire: string }) => devices.has((JSON.parse(row.wire) as { tags: string[][] }).tags[0]![1]!);
+    const recordWrap = f.h.recordRows.find(forDevice)!.id, unsent = f.h.recordRows.filter(row => !forDevice(row)).map(row => row.id); expect(unsent).toHaveLength(2);
 
     const next = await f.editName('Mummy');
-    // The epoch lane and the record lane both call this device's old-head wrap `superseded`.
+    // The epoch lane calls this device's old-head wrap `superseded`. The older record version's own copy still goes out: the newest is taken in only after it (05 §5).
     expect(await f.lane(next.id)).toEqual({ kind: 'refused', reason: 'superseded' });
-    expect(await f.port.inspectRecordPublication({ expectedRecord: next.id, wrapId: recordWrap, endpoint: f.endpoint })).toEqual({ kind: 'refused', reason: 'superseded' });
+    expect(await f.port.inspectRecordPublication({ expectedRecord: next.id, wrapId: recordWrap, endpoint: f.endpoint })).toMatchObject({ kind: 'current-record-evidence', wrapId: recordWrap });
     expect(pendingRotations(f.h.core.snapshot()!, f.mum.owner, () => true)).toEqual([]);
 
     const online = f.publisher({ kind: 'accepted' }); await online.run();
@@ -170,23 +171,25 @@ describe('keys line after a signed family-record edit (trial 19 diagnosis, secti
     expect(await f.queue()).toBeDefined();
     expect((await f.queue())!.relays[f.endpoint]?.state).not.toBe('ok');
     expect(again.sent).not.toContain(f.oldWrap);
-    // The record lane's old-head wrap was retired as superseded; the epoch lane's was not.
-    expect(await f.queue(recordWrap)).toBeUndefined();
+    // The record lane's old-head wrap was sent and is retired, one not sent yet stays (05 §5); the epoch lane's was not retired.
+    expect(online.sent.concat(offline.sent)).toContain(recordWrap); expect(await f.queue(recordWrap)).toBeUndefined(); for (const id of unsent) expect(await f.queue(id)).toBeDefined();
     expect(again.errors).toEqual([]);
   });
 
   it('variant: a head-N wrap with a retrying receipt (relay error) stays clear after the edit, also once its retry time comes due', async () => {
     const f = await family({ cut: true });
-    const failing = f.publisher({ kind: 'error', code: 'connection' }); await failing.run(); failing.p.stop();
-    expect(failing.sent).toContain(f.oldWrap);
+    const failing = f.publisher({ kind: 'error', code: 'connection' }); await failing.run();
+    // The relay is passed over for the rest of a run once a wrap found it down (spec 05 §5), and the next run starts with the wrap after that one: this wrap's turn comes.
+    for (let i = 0; i < 4 && !failing.sent.includes(f.oldWrap); i++) { await f.clock.advance(6_000); await failing.run(); }
+    failing.p.stop(); expect(failing.sent).toContain(f.oldWrap);
     const receipt = (await f.queue())!.relays[f.endpoint]!;
     expect(receipt.state).not.toBe('ok');
-    expect(receipt.nextAt).toBeGreaterThan(NOW);
+    expect(receipt.nextAt).toBeGreaterThan(f.clock.nowSeconds());
     await f.editName('Mummy');
     const online = f.publisher({ kind: 'accepted' }); await online.run();
     expect(online.sent).not.toContain(f.oldWrap);
     expect(online.waiting.at(-1)).toBeNull();
-    await f.clock.advance((receipt.nextAt! - NOW + 1) * 1000); await online.run(); online.p.stop();
+    await f.clock.advance((receipt.nextAt! - f.clock.nowSeconds() + 1) * 1000); await online.run(); online.p.stop();
     expect(online.sent).not.toContain(f.oldWrap);
     expect(online.waiting.at(-1)).toBeNull();
     expect(online.errors).toEqual([]);
@@ -266,8 +269,8 @@ describe('keys line after a signed family-record edit (trial 19 diagnosis, secti
     expect(await f.h.core.ensureFamilyEpochFanout({ expectedRecord: next.id, maxWraps: 8 })).toMatchObject({ kind: 'committed' });
     const freshWrap = (await f.h.opened('epoch-fanout:p1:')).find(value => (value.value.tuple as Tuple).head === next.id)!.value.wrapId as string;
     expect(await f.lane(next.id, freshWrap)).toMatchObject({ kind: 'current-epoch-evidence' });
-    // Its key history can no longer be proved (as the existing lane tests break it): the current-head wrap is refused, the old-head wrap is still superseded.
-    await f.h.keys.put(epochIndexName(v.tiers.family!), utf8(JSON.stringify([epochId(2, 'ee'.repeat(32))])));
+    // Its keys can no longer be proved (this device's root is gone from the store): the current-head wrap is refused, the old-head wrap is still superseded.
+    await f.h.keys.delete(rootKeyName(v.vaultId, rootFingerprint(v.root)));
     expect(await f.lane(next.id, freshWrap)).toEqual({ kind: 'refused', reason: 'invalid-local-state' });
     expect(await f.lane(next.id)).toEqual({ kind: 'refused', reason: 'superseded' });
     f.epochPrepares.length = 0; f.stagings.length = 0;
@@ -276,7 +279,7 @@ describe('keys line after a signed family-record edit (trial 19 diagnosis, secti
     expect(online.waiting.at(-1)).toBe(KEYS_UNPROVABLE_CURRENT_HEAD);
     expect(online.sent).not.toContain(freshWrap);
     expect(online.sent).not.toContain(f.oldWrap);
-    // Which source raises it: the lane. Staging's own answers never say `cannot-send` here (`unchanged`, or `missing-keys` which reads `catching-up`), while the
+    // Which source raises it: the lane. Staging's own answers never say `cannot-send` here (`unchanged`, or `no-root`, which says nothing), while the
     // lane refuses the current-head wrap `invalid-local-state` (`cannot-send`) and the old-head wrap `superseded` (nothing). So `cannot-send` is the lane's.
     expect(f.stagings.length).toBeGreaterThan(0);
     expect(f.stagings.some(value => value.startsWith('child:'))).toBe(true);

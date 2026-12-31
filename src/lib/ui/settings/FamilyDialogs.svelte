@@ -4,14 +4,14 @@
   import { shell } from '../shell/shell.svelte';
   import { familyHost, type PendingConfirm } from './family-host.svelte';
   import { t } from '../t';
+  import { pairingShown } from './add-child-view';
 
   // Mounted once in the signed-in frame (behind the app lock, spec 01 §2 / plan Task 9): the family flows ask the person through it wherever they are in the
   // app, and it picks the flows up again whenever a profile is opened (`resume`).
   const session = $derived(shell.snap.session);
   const head = $derived(familyHost.queue[0]);
   // Adding a child (its persona's session), or adding a guardian to a family with children (each child's persona in turn, 01 §6 step 2).
-  const linkingFor = $derived(familyHost.adding === null ? familyHost.guardianAdding?.linking ?? null : null);
-  const showCode = $derived(familyHost.childUri !== null && (familyHost.adding?.state === 'keyed' || linkingFor !== null) && !familyHost.codeHidden);
+  const code = $derived(pairingShown({ childUri: familyHost.childUri, hidden: familyHost.codeHidden, codeFor: familyHost.codeFor, adding: familyHost.adding?.name ?? null, linking: familyHost.guardianAdding?.linking ?? null }));
 
   $effect(() => {
     const s = session;
@@ -30,8 +30,8 @@
   // A confirmation is declined, so the flow ends as cancelled and changes nothing; the person starts it again after the reload. The pairing code that cannot be shown
   // is given up the way the dialog's own Cancel gives it up.
   function confirmFailed(item: PendingConfirm): void { item.settle(false); }
-  function pairFailed(): void {
-    void (linkingFor !== null ? familyHost.cancelAddGuardian() : familyHost.cancelAddChild()).catch(() => undefined);
+  function giveUpPairing(): void {
+    void (familyHost.codeFor === 'guardian' ? familyHost.cancelAddGuardian() : familyHost.cancelAddChild()).catch(() => undefined);
   }
 </script>
 
@@ -43,14 +43,14 @@
   {/if}
 {/key}
 
-{#if showCode && familyHost.childUri !== null}
-  {#await part(import('./PairChild.svelte'), pairFailed) then pair}
+{#if code !== null && familyHost.childUri !== null}
+  {#await part(import('./PairChild.svelte'), giveUpPairing) then pair}
     {#if pair}<pair.default
       uri={familyHost.childUri}
-      name={familyHost.adding?.name ?? linkingFor ?? ''}
-      cancelLabel={linkingFor !== null ? t('family.guardian.cancelAdding', { name: familyHost.guardianAdding?.name ?? '' }) : undefined}
+      name={code.child}
+      cancelLabel={code.codeFor === 'guardian' ? t('family.guardian.cancelAdding', { name: familyHost.guardianAdding?.name ?? '' }) : undefined}
       onhide={() => (familyHost.codeHidden = true)}
-      oncancel={() => void (linkingFor !== null ? familyHost.cancelAddGuardian() : familyHost.cancelAddChild()).catch(() => undefined)}
+      oncancel={giveUpPairing}
     />{/if}
   {/await}
 {/if}

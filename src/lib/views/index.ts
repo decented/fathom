@@ -9,6 +9,7 @@ export { type HabitDay, habitGrid, type HabitList, habitRecent, type HabitRow, t
 export { type ProjectEvent, type ProjectMoment, projectMoments, STATUS_AT_MAX } from './project-moments';
 export { type EarlierVersion, timeline, type TimelineFilters, type TimelineItem, type TimelineKind, type TimelineMonth } from './timeline';
 export { type DeviceRow, devices, type Member, members, npubShort, signetName } from './people';
+export { roomForDevice } from '../core/family/device-room';
 export { PARKED_GROUPS, type ParkedGroup, type SyncPanel, syncPanel } from './sync';
 export { storageView, type StorageEndpointView, type StorageView } from './storage';
 export { localQueueView, type LocalQueueBlocker, type LocalQueueView, type QueueLaneView, type ServerReceiptView } from './sync-queue';

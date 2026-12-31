@@ -13,7 +13,7 @@
  */
 import { afterEach, expect, it, vi } from 'vitest';
 import { setImmediate } from 'node:timers/promises';
-import { scenario } from '../../../test/fixtures/scenario';
+import { listDevices, scenario } from '../../../test/fixtures/scenario';
 import { sealedMeta } from '../../../test/sealed-meta';
 import { fakeClock } from '../../../test/fake-signer';
 import { channelHub, fakeEnv, sessionKeys } from '../../../test/fakes/runtime-fakes';
@@ -45,6 +45,7 @@ it('a scheduler round rotates `family` again, naming L, when this device staged 
   const tablet = newDeviceKey(rng), gone = newDeviceKey(rng), late = newDeviceKey(rng), bump = newDeviceKey(rng);
   const s = scenario({ mumTablet: { key: tablet, owner: 'mum' }, samGone: { key: gone, owner: 'sam' }, samLate: { key: late, owner: 'sam' } });
   s.standardFamily();
+  listDevices(s, 'mum', tablet); listDevices(s, 'sam', gone, late);
   s.bindChild('mumPhone', tablet);
   s.bindChild('mumPhone', gone);
   s.bindChild('mumPhone', late);

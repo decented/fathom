@@ -8,6 +8,7 @@ import { newDeviceKey } from '../events/fact-event';
 import { verifySignedEvent } from '../events/event';
 import { OpeningScope } from '../opening';
 import { insecureSeededRng } from '../ports';
+import { EVENT_PUBLISH_MAX_BYTES } from './publish-limit';
 import { buildRecordWrap } from './record-wrap';
 import { DeviceRecordEnvelopeError, openDeviceRecordEnvelope } from './device-record-envelope';
 
@@ -40,6 +41,23 @@ describe('device-addressed signed record opening', () => {
     expect(opened.record.pubkey).not.toBe(h.sender.pubkey); expect(opened.outer).toEqual(h.built.event);
     expect(opened.wire).toBe(h.built.wire); expect(opened.parsed?.eventId).toBe(h.record.id); expect(opened.newer).toBe(false);
     expect(opened.familyId).toBe(h.s.fx.familyId); expect(Object.isFrozen(opened.record)).toBe(true); expect(h.recipient.secretKey).toEqual(before);
+  });
+  it('carries a record with every list at its limit, 64 devices for each of 32 people included, within what a relay is asked to take', () => {
+    const h = fixture(), rng = insecureSeededRng('record at its limits'), hex = (bytes: number): string => Buffer.from(rng.bytes(bytes)).toString('hex'), address = (scheme: string): string => scheme + hex(120) + '.example';
+    const last = JSON.parse(h.record.content) as Record<string, unknown> & { guardians: { pubkey: string }[] }, name = 'N'.repeat(40);
+    const guardians = [...last.guardians, ...Array.from({ length: 16 - last.guardians.length }, () => ({ pubkey: hex(32), name, colour: 'blue' }))];
+    // A child's link from each guardian, as long as a real one.
+    const link = (child: string) => ({ id: hex(32), pubkey: child, created_at: NOW, kind: 4465, tags: [['p', hex(32)], ['app', 'fathom'], ['family', h.s.fx.familyId]], content: '', sig: hex(64) });
+    const children = Array.from({ length: 16 }, () => { const pubkey = hex(32); return { pubkey, name, birth: '2016-04', colour: 'teal', links: guardians.map(() => link(pubkey)) }; });
+    const people = [...guardians, ...children].map((x) => x.pubkey);
+    const record = h.s.fx.signAs('mum', { kind: 4464, created_at: NOW, tags: [], content: JSON.stringify({ ...last, version: 9, guardians, children,
+      storage: { mode: 2, relays: Array.from({ length: 16 }, () => address('wss://')), media: Array.from({ length: 16 }, () => address('https://')) },
+      vaults: people.map((pubkey) => ({ pubkey, vault_id: hex(16), root_fp: hex(32), root_n: 1, tiers: { private: hex(16), family: hex(16), own: hex(16), keepers: hex(16) } })),
+      devices: Object.fromEntries(people.map((p) => [p, Array.from({ length: 64 }, () => hex(32))])) }) });
+    const built = buildRecordWrap({ record, device: h.sender, recipient: h.recipient.pubkey, clock: { nowSeconds: () => NOW }, rng, scope: h.scope });
+    expect(Buffer.byteLength(built.wire)).toBeLessThanOrEqual(EVENT_PUBLISH_MAX_BYTES);
+    const opened = openDeviceRecordEnvelope(built.wire, h.recipient, new OpeningScope());
+    expect(Object.values(opened.parsed!.devices).map((list) => list.length)).toEqual(Array(32).fill(64));
   });
   it.each(['identity', 'child-identity', 'sibling', 'multiple-p', 'missing-p'] as const)('refuses %s recipient before any identity fallback exists', which => {
     const h = fixture();

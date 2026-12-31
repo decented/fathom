@@ -1,7 +1,7 @@
 import type { Page } from '@playwright/test';
 import { expect, test } from './base';
 import { makeFixture, tempDir } from './fixtures/exports';
-import { addChildWithProfile, firstRun, nav, restoreFile, writeEntry } from './helpers';
+import { addChildWithProfile, firstRun, nav, restoreFile, restoreOver, writeEntry } from './helpers';
 
 const sensitive = /anxious|ask coach quietly|birthday present/i;
 const childWords = /only you|private|secret|just for you/i;
@@ -39,6 +39,7 @@ async function familyDay(page: Page): Promise<void> {
     facts: 0, guardians: { manager: 'Alex', other: 'Jordan' },
   });
   await restoreFile(page, file.path);
+  await restoreOver(page);
   await addChildWithProfile(page, { name: 'Sam', birth: '2016-04' });
 }
 
@@ -52,7 +53,7 @@ test('guardian writing and to-dos leave the DOM at handover and never appear in 
   await page.getByRole('button', { name: 'Add', exact: true }).click();
   await expect(page.getByRole('checkbox', { name: /birthday present/ })).toBeVisible();
   await nav(page, '/');
-  await expect(page.locator('.latest')).toContainText(words);
+  await expect(page.locator('.latest')).toContainText('Swimming');
   await page.getByRole('button', { name: 'Hand over', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Hand over this device?' });
   await expect(dialog).toContainText('Your Fathom locks first.');
@@ -171,7 +172,7 @@ for (const layout of [{ width: 360, height: 740, text: 200 }, { width: 1280, hei
     await page.locator('#event-summary').fill('Swim');
     await seeSaveTogether(page);
     await page.getByRole('button', { name: 'Save event' }).click();
-    await page.getByRole('dialog').getByRole('button', { name: 'Create audience' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Continue', exact: true }).click();
     await expect(page.getByText('Saved on this device.', { exact: true })).toBeVisible();
     await screen(page, soloWords);
     await page.getByRole('link', { name: 'Edit event', exact: true }).click();
@@ -237,7 +238,7 @@ test('a child without a profile has a Family door for their plans while the guar
   await participants.getByRole('checkbox', { name: 'Alex', exact: true }).uncheck();
   await participants.getByRole('checkbox', { name: 'Ada', exact: true }).check();
   await page.getByRole('button', { name: 'Save event', exact: true }).click();
-  await page.getByRole('dialog').getByRole('button', { name: 'Create audience', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Continue', exact: true }).click();
   await expect(page.getByText('Saved on this device.', { exact: true })).toBeVisible();
   await nav(page, '/');
   const door = page.getByRole('button', { name: /^Ada's things/ });

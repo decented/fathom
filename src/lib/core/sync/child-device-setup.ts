@@ -9,7 +9,7 @@ import { isPlainObject } from '../facts/content';
 import type { ChildMember, FamilyRecord, VaultEntry } from '../family/record';
 import { firstEpoch, parseVaultConfig, tierNameOf } from '../keys/ring-metadata';
 import { parseEpochId } from '../keys/vault';
-import { buildLedger } from '../model/ledger';
+import { buildLedger, type Ledger } from '../model/ledger';
 import { buildModel } from '../model/model';
 import type { OpeningScope } from '../opening';
 import type { Snapshot } from '../pipeline/rebuild';
@@ -21,6 +21,7 @@ import { openDeviceEpochEnvelope } from './device-epoch-envelope';
 import { EPOCH_DELIVERY_MAX_KEYS } from './device-epoch-envelope';
 import type { DeviceSetupQr } from './device-setup-qr';
 import type { SourceEpochInventory } from './epoch-fanout-inventory';
+import { chooseEpochs, neverLeftOut } from './epoch-choice';
 import { buildEpochTrialLedger, liveEpochBinding } from './epoch-trial';
 import { buildEpochWrap } from './epoch-wrap';
 import { buildRecordWrap, wireDigest } from './record-wrap';
@@ -79,31 +80,37 @@ export function childSetupSource(snapshot: Snapshot, person: string, device: str
   return { record, child: member, vault: vaults[0]!, own, guardianVault: guardianVaults[0]!, family, binding: binding.bindingFactId };
 }
 
-/** Every epoch id this device knows for a tier (spec 04 §5 "all past epochs"): each root's first epoch, the vault config's list, and every accepted fact's. */
-export function childSetupEpochs(snapshot: Snapshot, configs: ReadonlyMap<string, unknown>, entry: VaultEntry, tierId: string): string[] {
+/** Every epoch id this device knows for a tier (spec 04 §5 "all past epochs"): each root's first epoch, the vault config's list, and every accepted fact's. `first`: the current one and the first of
+ * each root, which are never left out where there are too many. */
+export function childSetupEpochs(snapshot: Snapshot, configs: ReadonlyMap<string, unknown>, entry: VaultEntry, tierId: string): { epochs: string[]; first: string[] } {
   const epochs = new Set<string>([firstEpoch(entry.rootFp)]);
   const config = parseVaultConfig(configs.get(entry.vaultId), entry.vaultId, new Set(Object.values(entry.tiers)), { HEX64, isPlainObject, parseEpochId });
   for (const fp of config?.roots ?? []) epochs.add(firstEpoch(fp));
   for (const value of config?.epochs.get(tierId) ?? []) epochs.add(value.id);
   for (const fact of snapshot.ledger.facts.values()) if (fact.tierId === tierId && parseEpochId(fact.epochId)) epochs.add(fact.epochId);
-  return [...epochs].sort(epochOrder);
+  return { epochs: [...epochs].sort(epochOrder), first: neverLeftOut(entry, config, tierId) };
 }
 const epochOrder = (a: string, b: string): number => parseEpochId(a)!.n - parseEpochId(b)!.n || (a < b ? -1 : a > b ? 1 : 0);
 
 /** One tier's keys as epoch deliveries to the new device: chunks of at most 64 keys, each led by `proof` (the epoch the receiver opens a binding with). `epochs`
  * in the result are the ids actually put into the wraps, in epoch order: an epoch this device has no key for is left out. */
 function epochWraps(args: {
-  vault: string; tier: string; epochs: readonly string[]; proof: string; keyFor: KeyLookup; device: DeviceKey; recipient: string; binding: string;
+  ledger: Ledger; vault: string; tier: string; epochs: readonly string[]; first: readonly string[]; proof: string; keyFor: KeyLookup; device: DeviceKey; recipient: string; binding: string;
   rng: Rng; clock: Clock; scope: OpeningScope; check(): void;
 }): { wires: string[]; epochs: string[] } {
   const keys = new Map<string, Uint8Array>();
   try {
+    // Those there is a key for, and of them no more than a device takes: the others are left out in a set order (04 §5).
+    const known: string[] = [];
     for (const epoch of new Set([args.proof, ...args.epochs])) {
-      const key = args.keyFor(args.tier, epoch);
-      if (key === null) { if (epoch === args.proof) fail('missing-keys'); continue; }
+      const key = args.keyFor(args.tier, epoch); key?.fill(0);
+      if (key !== null) known.push(epoch); else if (epoch === args.proof) fail('missing-keys');
+    }
+    const has = new Set(known);
+    for (const epoch of chooseEpochs(args.ledger, args.tier, known, [args.proof, ...args.first.filter((id) => has.has(id))]).epochs.sort((a, b) => Number(b === args.proof) - Number(a === args.proof) || epochOrder(a, b))) {
+      const key = args.keyFor(args.tier, epoch); if (key === null) fail('missing-keys');
       keys.set(epoch, key);
     }
-    if (keys.size > 256) fail('scope-too-large');
     const rest = [...keys.keys()].filter((epoch) => epoch !== args.proof), chunks: string[][] = [];
     for (let offset = 0; offset < rest.length || chunks.length === 0; offset += EPOCH_DELIVERY_MAX_KEYS - 1) chunks.push([args.proof, ...rest.slice(offset, offset + EPOCH_DELIVERY_MAX_KEYS - 1)]);
     // The wire builder reads only the vault, tier, sending device and proof epoch of its plan; the rest of an owner-family inventory has no meaning here.
@@ -133,11 +140,11 @@ export function buildChildSetupPacket(args: {
   if (!bound || bound.bindingFactId !== binding || !fact || fact.author !== device.pubkey || fact.tierId !== source.own || !proof) fail('recipient-not-bound');
   // 04 §6: nothing goes to a device a pending or in-effect removal names, nor to a signer-only one (02 §3), as in fan-out and re-root.
   if (removalNamedDevices(snapshot.ledger).has(target) || signerOnlyDevices(snapshot.ledger).has(target)) fail('recipient-not-bound');
-  const ports = { device, recipient: target, rng: args.rng, clock: args.clock, scope: args.scope, check: args.check };
+  const ports = { ledger: snapshot.ledger, device, recipient: target, rng: args.rng, clock: args.clock, scope: args.scope, check: args.check };
   const own = epochWraps({ ...ports, binding, vault: source.vault.vaultId, tier: source.own, proof: fact.epochId, keyFor: args.keyFor,
-    epochs: childSetupEpochs(snapshot, args.configs, source.vault, source.own) });
+    ...childSetupEpochs(snapshot, args.configs, source.vault, source.own) });
   const family = epochWraps({ ...ports, binding, vault: source.guardianVault.vaultId, tier: source.family, proof: proof.epochId, keyFor: args.keyFor,
-    epochs: childSetupEpochs(snapshot, args.configs, source.guardianVault, source.family) });
+    ...childSetupEpochs(snapshot, args.configs, source.guardianVault, source.family) });
   const wraps = [
     ...own.wires,
     ...family.wires,
@@ -232,7 +239,7 @@ export function proveChildDeviceSetup(args: { qr: DeviceSetupQr; device: DeviceK
   if (cited === null) fail('missing-keys');
   const keyFor: KeyLookup = (tier, epoch) => keys.get(tier)?.get(epoch)?.slice() ?? null;
   const tierIndex = (id: string): { vaultOwner: string; tierName: TierName } | null => tiers.get(id) ?? null;
-  const ledger0 = buildLedger({ events: [], records: chain.records, keyFor: () => null, tierIndex });
+  const ledger0 = buildLedger({ events: [], removals: [], records: chain.records, keyFor: () => null, tierIndex });
   const snapshot: Snapshot = { records: chain.records, ledger: ledger0, model: buildModel(ledger0), highWater: '0' };
   const caches = { verify: new Set<string>(), open: new Map<string, OpenResult>() };
   let ledger;

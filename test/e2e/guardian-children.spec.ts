@@ -242,10 +242,11 @@ test('Bea, not managing, sets up a second device of Sam\'s by camera: it reads S
   test.setTimeout(600_000);
   const set = await childDeviceByCamera(browser, b!, 'C2');
   c2 = set.page;
+  // Bea does not sign record versions: Rowan's device sees the new device bound to Sam (its `device` fact in Sam's vault) and asks to list it.
+  // Keys and reading go to listed devices only, so Sam's earlier entry comes after that yes.
+  await confirmWhenAsked(a, /new device\?$/, 'List the device');
   await nav(c2, '/log');
   await expect(c2.getByRole('link', { name: /Sam wrote this/ })).toBeVisible({ timeout: 180_000 });
-  // Bea does not sign record versions: Rowan's device sees the new device bound to Sam (its `device` fact in Sam's vault) and asks to list it.
-  await confirmWhenAsked(a, /new device\?$/, 'List the device');
   expect(harness.unexpectedProblems()).toEqual([]);
 });
 

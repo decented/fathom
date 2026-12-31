@@ -61,9 +61,9 @@ it('offers the Android app the adult and child routes, and the desktop app the a
     expect(text).not.toContain('TrialNotice');
     expect(text).toMatch(/VITE_FATHOM_TARGET === 'desktop'\}\{#await import\('\$lib\/ui\/desktop\/DesktopNote\.svelte'\) then \{ default: DesktopNote \}\}<DesktopNote which="childDeviceSetup"/);
   }
-  // The existing-device route starts on every target; the new-device route starts wherever a camera can read the code (not the desktop app on Windows or macOS, which says so).
+  // The existing-device route starts on every target, once the family syncs (mode 2) and while its record has room for another device (01 §3); the new-device route starts wherever a camera can read the code (not the desktop app on Windows or macOS, which says so).
   const source = read('../../../routes/settings/device-setup/+page.svelte');
-  expect(source).toMatch(/\$effect\(\(\) => \{ if \(shell\.ready && !begun\)/); expect(source).not.toMatch(/DesktopNote|desktop/);
+  expect(source).toMatch(/\$effect\(\(\) => \{ if \(shell\.ready && mode === 2 && !full && !begun\)/); expect(source).not.toMatch(/DesktopNote|desktop/);
   const target = read('../../../routes/setup/device/+page.svelte');
   expect(target).toMatch(/\$effect\(\(\) => \{ if \(canScan && shell\.ready && !begun\)/); expect(target).toMatch(/VITE_FATHOM_TARGET === 'desktop' && !canScan\}[^]*DesktopNote which="noCamera"/);
   expect(read('../../../lib/ui/settings/SettingsIndex.svelte')).not.toMatch(/VITE_FATHOM_TARGET !== 'desktop'/);

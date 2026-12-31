@@ -1,6 +1,6 @@
-import type { CalendarEvent, CalendarExportOptions, CalendarTime, CalendarTimeZoneDefinition, EventFields, FilteredCalendarView } from './types';
+import type { CalendarEvent, CalendarExportOptions, CalendarTime, CalendarTimeZoneDefinition, EventFields, FilteredCalendarView, WallTime } from './types';
 import { expandEvent, formatRRule, parseRRule, RecurrenceTooLong, validateCalendarEvent } from './recurrence';
-import { addDays, assertDate, assertTime, instantToWall, isWallTime, wallToInstant } from './wall-time';
+import { addDays, assertDate, assertTime, daysBetween, instantToWall, isWallTime, wallToInstant } from './wall-time';
 
 function compare(a: string, b: string): number { return a < b ? -1 : a > b ? 1 : 0; }
 
@@ -55,28 +55,53 @@ function stableUid(kind: string, id: string): string {
   return `${kind}-${encodeURIComponent(id)}@fathom`;
 }
 
-function endFor(fields: EventFields): CalendarTime {
-  if (!isWallTime(fields.start)) return { date: addDays(fields.end?.date ?? fields.start.date, 1) };
-  if (fields.end) return fields.end;
-  const instant = wallToInstant(fields.start);
-  if (instant === null) throw new RangeError('Nonexistent calendar start');
-  return instantToWall(instant + 3_600_000, fields.start.tz);
+/** The last date a calendar can name, and its last second: no exclusive end can be written after either. */
+const LAST_DATE = '9999-12-31', LAST_SECOND = 253_402_300_799_000;
+
+/** The end of an all-day item, whose `last` day is included: the following DATE. On the last supported date there is none, so a one-day item has no end (a DATE start alone
+ * lasts that day, RFC 5545 §3.6.1) and a longer one says how many days it lasts. */
+function allDayEnd(start: string, last: string): string[] {
+  if (last !== LAST_DATE) return [timeProperty('DTEND', { date: addDays(last, 1) })];
+  return start === last ? [] : [`DURATION:P${daysBetween(start, last) + 1}D`];
+}
+
+/** The end of a timed event: the wall time given, or an hour after the start. A length instead where a wall time cannot say it. */
+function timedEnd(fields: EventFields, start: WallTime): string {
+  const from = wallToInstant(start), given = fields.end && isWallTime(fields.end) ? fields.end : null;
+  if (from === null) throw new RangeError('Nonexistent calendar start');
+  const exactEnd = 'endInstant' in fields && typeof fields.endInstant === 'number' ? fields.endInstant : given ? wallToInstant(given)! : from + 3_600_000;
+  const duration = `DURATION:PT${(exactEnd - from) / 1000}S`;
+  let end = given;
+  // The hour can run past the last supported date.
+  if (end === null) try { end = instantToWall(exactEnd, start.tz); } catch { return duration; }
+  // A wall-only DTEND cannot express the second occurrence of a folded clock time.
+  return wallToInstant(end) === exactEnd ? timeProperty('DTEND', end) : duration;
+}
+
+/** The last second of `date` in a zone, an inclusive UNTIL that keeps every start on that date. */
+function lastSecondOf(date: string, tz: string): number {
+  if (date !== LAST_DATE) {
+    const midnight = wallToInstant({ date: addDays(date, 1), time: '00:00', tz });
+    if (midnight === null) throw new UntilNotConvertible();
+    return midnight - 1000;
+  }
+  // West of Greenwich that day ends after the last instant there is, so the series runs to that instant.
+  let minute: number | null;
+  try { minute = wallToInstant({ date, time: '23:59', tz }); } catch { return LAST_SECOND; }
+  if (minute === null) throw new UntilNotConvertible();
+  return minute + 59_000;
+}
+
+/** A timed series whose last day ends at a local midnight that does not exist (a clock change at 00:00): its UNTIL has no UTC form here, and no offset is invented. */
+export class UntilNotConvertible extends RangeError {
+  constructor() { super('UNTIL ends at a nonexistent local midnight; supply an earlier supported boundary'); this.name = 'UntilNotConvertible'; }
 }
 
 function eventLines(event: CalendarEvent, fields: EventFields, dtstamp: string, recurrenceId?: string): string[] {
   const lines = ['BEGIN:VEVENT', `UID:${stableUid('event', event.eventId)}`, `DTSTAMP:${dtstamp}`];
   if (recurrenceId) lines.push(timeProperty('RECURRENCE-ID', { ...event.start, date: recurrenceId }));
   lines.push(timeProperty('DTSTART', fields.start));
-  const end = endFor(fields);
-  let endLine = timeProperty('DTEND', end);
-  if (isWallTime(fields.start) && isWallTime(end)) {
-    const startInstant = wallToInstant(fields.start)!;
-    const exactEnd = 'endInstant' in fields && typeof fields.endInstant === 'number' ? fields.endInstant
-      : fields.end ? wallToInstant(end)! : startInstant + 3_600_000;
-    // A wall-only DTEND cannot express the second occurrence of a folded clock time.
-    if (wallToInstant(end) !== exactEnd) endLine = `DURATION:PT${(exactEnd - startInstant) / 1000}S`;
-  }
-  lines.push(endLine, `SUMMARY:${escapeIcsText(fields.summary)}`);
+  lines.push(...isWallTime(fields.start) ? [timedEnd(fields, fields.start)] : allDayEnd(fields.start.date, fields.end?.date ?? fields.start.date), `SUMMARY:${escapeIcsText(fields.summary)}`);
   if (fields.description !== undefined) lines.push(`DESCRIPTION:${escapeIcsText(fields.description)}`);
   if (fields.location !== undefined) lines.push(`LOCATION:${escapeIcsText(fields.location)}`);
   lines.push(`STATUS:${(fields.status ?? 'confirmed').toUpperCase()}`);
@@ -85,9 +110,7 @@ function eventLines(event: CalendarEvent, fields: EventFields, dtstamp: string, 
     let value = formatRRule(rule);
     if (rule.until && isWallTime(event.start)) {
       // Inclusive local date -> inclusive UTC boundary, preserving all starts on that date.
-      const midnight = wallToInstant({ date: addDays(rule.until, 1), time: '00:00', tz: event.start.tz });
-      if (midnight === null) throw new RangeError('UNTIL ends at a nonexistent local midnight; supply an earlier supported boundary');
-      value = value.replace(/UNTIL=\d{8}$/, `UNTIL=${utcTime(midnight - 1000)}`);
+      value = value.replace(/UNTIL=\d{8}$/, `UNTIL=${utcTime(lastSecondOf(rule.until, event.start.tz))}`);
     }
     lines.push(`RRULE:${value}`);
   }
@@ -132,19 +155,20 @@ function zoneLines(definition: CalendarTimeZoneDefinition): string[] {
   return lines;
 }
 
-/** An export and the series left out of it: those whose overrides' places cannot be told (`RecurrenceTooLong`, core recurrence's `EXPAND_REACH`). */
+/** An export and the series left out of it: those whose overrides' places cannot be told (`RecurrenceTooLong`, core recurrence's `EXPAND_REACH`), and those whose UNTIL
+ * cannot be written (`UntilNotConvertible`). */
 export interface CalendarExport {
   readonly ics: string;
   readonly skipped: readonly { readonly eventId: string; readonly summary: string }[];
 }
 
 /** Deterministic export of an already-authorized, already-filtered view. No clock, model lookup,
- * membership inference, network request, or marker serialization is performed here. A series too long to tell in full throws. */
+ * membership inference, network request, or marker serialization is performed here. A series that cannot be written (see `CalendarExport`) throws. */
 export function exportCalendar(view: FilteredCalendarView, options: CalendarExportOptions): string {
   return build(view, options, false).ics;
 }
 
-/** As `exportCalendar`, for a screen: a series too long to tell in full is left out as a whole (its master and every override) and named in `skipped`, so one such
+/** As `exportCalendar`, for a screen: a series that cannot be written (see `CalendarExport`) is left out as a whole (its master and every override) and named in `skipped`, so one such
  * series never stops the rest of the calendar being exported. */
 export function exportCalendarFile(view: FilteredCalendarView, options: CalendarExportOptions): CalendarExport {
   return build(view, options, true);
@@ -163,20 +187,23 @@ function build(view: FilteredCalendarView, options: CalendarExportOptions, skip:
   const skipped: { eventId: string; summary: string }[] = [];
   const kept: { event: CalendarEvent; lines: string[] }[] = [];
   for (const event of [...view.events].sort((a, b) => compare(a.eventId, b.eventId))) {
-    const own = eventLines(event, event, options.dtstamp);
+    let own: string[];
     try {
       // A copy the draw cut short is left out whole, even when its edited dates need no walk (its rule alone would export, but the family's own view could not tell it either).
       if (view.cut?.has(event.eventId)) throw new RecurrenceTooLong();
+      own = eventLines(event, event, options.dtstamp);
       for (const override of [...(event.overrides ?? [])].sort((a, b) => compare(a.recurrenceId, b.recurrenceId))) {
         // Bounded membership validation plus common materialization keeps export and views consistent.
         const date = override.start?.date ?? override.recurrenceId;
+        // No window can hold an occurrence moved to the last supported date (a window's end is exclusive), so its series is left out, named.
+        if (date === '9999-12-31') throw new RecurrenceTooLong();
         const allowance = view.walkAllowances?.get(event.eventId);
         const occurrence = expandEvent(event, { from: date, to: addDays(date, 1) }, { includeCancelled: true, ...(allowance ? { walkAllowance: allowance } : {}) }).find((value) => value.recurrenceId === override.recurrenceId);
         if (!occurrence) throw new RangeError('Override has no exportable occurrence');
         own.push(...eventLines(event, occurrence, options.dtstamp, override.recurrenceId));
       }
     } catch (error) {
-      if (!skip || !(error instanceof RecurrenceTooLong)) throw error;
+      if (!skip || !(error instanceof RecurrenceTooLong || error instanceof UntilNotConvertible)) throw error;
       skipped.push({ eventId: event.eventId, summary: event.summary });
       continue;
     }
@@ -209,7 +236,7 @@ function build(view: FilteredCalendarView, options: CalendarExportOptions, skip:
     deadlineIds.add(uid);
     assertDate(deadline.date);
     if (!deadline.summary) throw new RangeError('Deadline needs a summary');
-    lines.push('BEGIN:VEVENT', `UID:${uid}`, `DTSTAMP:${options.dtstamp}`, timeProperty('DTSTART', { date: deadline.date }), timeProperty('DTEND', { date: addDays(deadline.date, 1) }), `SUMMARY:${escapeIcsText(deadline.summary)}`);
+    lines.push('BEGIN:VEVENT', `UID:${uid}`, `DTSTAMP:${options.dtstamp}`, timeProperty('DTSTART', { date: deadline.date }), ...allDayEnd(deadline.date, deadline.date), `SUMMARY:${escapeIcsText(deadline.summary)}`);
     if (deadline.description !== undefined) lines.push(`DESCRIPTION:${escapeIcsText(deadline.description)}`);
     lines.push('CATEGORIES:deadline', 'END:VEVENT');
   }

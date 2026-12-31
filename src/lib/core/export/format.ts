@@ -181,6 +181,23 @@ export function buildContainer(header: ExportHeader, body: Uint8Array): Uint8Arr
 /** The most a file's start can take up before its body: magic, header length, header (spec 05 §9 file layout). `parseContainer` needs no more than this. */
 export const MAX_PREFIX_BYTES = 12 + MAX_HEADER_BYTES;
 
+/** Whether a header says it is of a format number higher than this version knows. Never throws. */
+export function newerContainer(file: Uint8Array): boolean {
+  try {
+    if (MAGIC.some((b, i) => file[i] !== b)) return false;
+    const len = new DataView(file.buffer, file.byteOffset, file.byteLength).getUint32(MAGIC.length);
+    const start = MAGIC.length + 4;
+    if (len > MAX_HEADER_BYTES || start + len > file.length) return false;
+    const h = JSON.parse(new TextDecoder().decode(file.subarray(start, start + len))) as { v?: unknown } | null;
+    return isNewerFormat(h?.v);
+  } catch {
+    return false;
+  }
+}
+
+/** A format number above this version's: a whole number, so that anything else stays a file that cannot be read. */
+export const isNewerFormat = (v: unknown): boolean => typeof v === 'number' && Number.isSafeInteger(v) && v > EXPORT_FORMAT;
+
 /** The header and where the body starts; null for anything that isn't a well-formed container. Never throws. */
 export function parseContainer(file: Uint8Array): { header: ExportHeader; bodyStart: number; headerHash: Uint8Array } | null {
   try {

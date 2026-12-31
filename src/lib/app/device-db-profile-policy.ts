@@ -5,7 +5,7 @@ import { dbName } from '../core/store/store';
 // Runtime identity/marker admission belongs to the transaction owner. The browser loads
 // this policy with its profile-write module, after capturing inputs and before starting IDB.
 export function assertProfilePatch(patch: ProfilePatch, setup: boolean): void {
-  for (const key of Object.keys(patch)) if (!['role', 'name', 'colour', 'lock', 'lockRequired', 'familyId', 'anchor'].includes(key) && !(setup && key === 'setup')) {
+  for (const key of Object.keys(patch)) if (!['role', 'name', 'colour', 'lock', 'lockRequired', 'unlisted', 'inFamily', 'vault', 'vaultVersion', 'familyId', 'anchor', 'replaced'].includes(key) && !(setup && key === 'setup')) {
     throw new DeviceSetupProfileConflict('invalid-patch');
   }
 }
@@ -31,6 +31,14 @@ export function assertDeviceSetupProfileAdmission(existing: readonly ProfileRow[
       if (databaseOf(profile.device) === database) throw new DeviceSetupProfileConflict(target ? 'device-present' : 'target-device-reserved');
     }
   }
+}
+
+/** The rows that leave the list in the write that adds `row` (`ProfileRow.replaced`), and those that stay. A set-up in progress is never one of them. */
+export function replacedRows(existing: readonly ProfileRow[], row: ProfileInsert): { gone: ProfileRow[]; rest: ProfileRow[] } {
+  const named = (p: ProfileRow): boolean => (row.replaced ?? []).some((r) => r.id === p.id && r.device === p.device);
+  const gone = existing.filter(named);
+  if (gone.some(hasDeviceSetupReservation)) throw new DeviceSetupProfileConflict('target-reserved');
+  return { gone, rest: existing.filter((p) => !named(p)) };
 }
 
 /** A durable removal intent is owned by the separate authenticated removal flow. */

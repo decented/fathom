@@ -1,17 +1,26 @@
 import { HEX64 } from '../bytes';
-import type { OpenFiniteFactReceiveOptions } from './finite-receive-types';
+import { FINITE_RECEIVE_MAX_COUNTERS, type OpenFiniteFactReceiveOptions } from './finite-receive-types';
 
 /** Capture each allowed own field once, owning a nested IDs vector before the next getter. */
 export function captureFiniteFactOptions(input: unknown): OpenFiniteFactReceiveOptions {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('invalid finite options');
   const keys = Object.keys(input);
-  if (keys.length > 7 || keys.some(key => !['relayIndex', 'limit', 'since', 'until', 'ids', 'signal', 'repair'].includes(key))) throw Error('invalid finite options');
+  if (keys.length > 9 || keys.some(key => !['relayIndex', 'limit', 'since', 'until', 'ids', 'authors', 'counters', 'signal', 'repair'].includes(key))) throw Error('invalid finite options');
   const owned: Record<string, unknown> = {};
   for (const key of keys) {
     const value = (input as Record<string, unknown>)[key];
     if (key === 'ids') {
       const ids = captureRequestedFactIds(value);
       if (ids !== undefined) owned.ids = ids;
+    } else if (key === 'authors') {
+      const authors = captureRequestedFactIds(value);
+      if (authors !== undefined) owned.authors = authors;
+    } else if (key === 'counters') {
+      if (value === undefined) continue;
+      if (!Array.isArray(value) || value.length < 1 || value.length > FINITE_RECEIVE_MAX_COUNTERS) throw Error('invalid finite options');
+      const counters = [...value];
+      if (new Set(counters).size !== counters.length || counters.some(c => !Number.isSafeInteger(c) || c < 1)) throw Error('invalid finite options');
+      owned.counters = Object.freeze(counters);
     } else owned[key] = value;
   }
   return owned as OpenFiniteFactReceiveOptions;

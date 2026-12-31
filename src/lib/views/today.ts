@@ -1,7 +1,7 @@
 import type { Snapshot } from '../core';
 import type { Occurrence } from '../core/calendar';
-import { liveOf, perSnapshotArgs } from './shared';
-import { entryForm, entryTitle, logStream } from './entries';
+import { perSnapshotArgs } from './shared';
+import { logStream } from './entries';
 import { type ProjectRow, projects } from './projects';
 import { localParts, type Clock } from './time';
 import { type TodoRow, todos } from './todos';
@@ -20,6 +20,7 @@ export interface TodayView {
   loggedToday: number;
   /** Marks on the day ruler use the instant of writing, independent of the chosen entry date. */
   writtenToday: number[];
+  /** `line` is what the person calls it: the title, else the first line written (spec 07 §8). */
   latestEntry: { id: string; line: string; createdAt: number } | null;
   /** The signed time of the person's earliest entry (display hint, spec 03 §6), or null with none: the export reminder counts its first week from it (spec 15 §2, 05 §9). */
   firstEntryAt: number | null;
@@ -33,13 +34,10 @@ const build = perSnapshotArgs(function today(snap: Snapshot, person: string, now
   const entries = groups.find((g) => g.date === date)?.entries.length ?? 0;
   const created = groups.flatMap((g) => g.entries.map((e) => e.createdAt));
   const latest = groups[0]?.entries[0];
-  const fields = latest && liveOf(snap, person, latest.id, 'entry')?.fields;
-  const form = fields && entryForm(key => fields[key]);
-  const line = form ? entryTitle({ ...form, title: null }) || latest?.title || '' : '';
   return {
     date,
     writtenToday: created.filter((time) => Math.abs(nowSec - time) < 2 * 86400 && localParts(time, tz).date === date),
-    latestEntry: latest ? { id: latest.id, line, createdAt: latest.createdAt } : null,
+    latestEntry: latest ? { id: latest.id, line: latest.title, createdAt: latest.createdAt } : null,
     overdue: list.overdue,
     dueToday: list.today,
     activeProjects: projects(snap, person, viewer, tz).filter((p) => p.status === 'active'),

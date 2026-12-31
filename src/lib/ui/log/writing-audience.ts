@@ -19,14 +19,14 @@ export function aiDisclosure(snap: Snapshot, owner: string): 'writing.aiLeaves' 
 }
 /** An old family copy can survive an unlink on another device. Keep that history in the wording. */
 const sharedWriting = perSnapshot((snap: Snapshot) => {
-  const entries = new Set<string>();
+  const items = new Set<string>();
   for (const fact of snap.ledger.facts.values()) {
-    if (fact.content.type === 'entry' && fact.tierName === 'family') entries.add(fact.vaultOwner + '/' + fact.content.item);
+    if ((fact.content.type === 'entry' || fact.content.type === 'todo') && fact.tierName === 'family') items.add(fact.vaultOwner + '/' + fact.content.item);
     // A private reissue keeps its purge after the earlier ciphertext is physically erased.
     const target = fact.content.set?.item;
-    if (fact.content.type === 'purge' && fact.tierName === 'private' && typeof target === 'string') entries.add(fact.vaultOwner + '/' + target);
+    if (fact.content.type === 'purge' && fact.tierName === 'private' && typeof target === 'string') items.add(fact.vaultOwner + '/' + target);
   }
-  return entries;
+  return items;
 });
 
 export function wasShared(snap: Snapshot, owner: string, id: string): boolean {

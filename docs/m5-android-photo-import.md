@@ -6,10 +6,28 @@ noncapture `image/*` selections. `FathomWebChromeClient` supplies
 selection mode, title and filename hint. Capacitor still launches the request,
 sets multiple-selection support from that mode, parses result URIs, and completes
 the original WebView callback. Fathom adds no media permission, broad gallery
-access, URI rewriting, byte-copy bridge or persisted URI grant. Existing camera
-capture and audio/video selection retain Capacitor handling. Backup restoration
+access, URI rewriting, byte-copy bridge or persisted URI grant. Video capture
+and audio/video selection retain Capacitor handling; a photo taken with the
+camera does not (next section). Backup restoration
 continues using the same document route with `*/*`, because providers may report
 an encrypted `.fathom` file as an octet stream.
+
+## Photos taken with the camera
+
+The camera app writes the original in the clear, so it must not outlive its use.
+`FathomWebChromeClient` therefore handles a still-photo request itself
+(`PhotoCapture.kt`): the same camera permission, then `ACTION_IMAGE_CAPTURE`
+into a new file in `cache/camera`, the only folder `file_paths.xml` lets another
+app be handed. With no camera app the person chooses an image instead.
+
+The original is deleted when the capture is cancelled or fails, and when the page
+says it has read the photo or could not (`FathomCamera.clear`, which takes no
+path; `platform/camera-photos.ts`). WebView reads the file only when the page
+asks for its bytes: the log editor has read it once the photo is prepared, and
+calendar capture, which may keep the photo until the event is saved, copies it
+into memory first. Whatever is left is deleted when the app starts and when a
+page starts, along with any originals earlier versions left behind. A file the camera is still writing is left alone. `PhotoCaptureTest`
+(JVM) covers these rules; no phone has run them yet.
 
 ## Evidence and limits
 

@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
+import { openMumPhone } from '../../../../test/fixtures/open-real';
 import { scenario } from '../../../../test/fixtures/scenario';
 import { itemId, snapshotOf } from '../../../../test/fixtures/views';
-import { MAX_CONTENT_CHARS, type SaveRequest } from '../../core';
+import { itemKey, MAX_CONTENT_CHARS, type SaveRequest } from '../../core';
 import { insecureSeededRng } from '../../core/ports';
 import { entryDetail, logStream, projects } from '../../views';
-import { currentTier, deleteEntryRequest, editEntryRequests, entryTier, estimateSealedSize, nearCap, newEntryRequests } from './requests';
+import { currentTier, deleteEntryRequest, editEntryRequests, entryTier, estimateSealedSize, nearCap, newEntryRequests, rawFields } from './requests';
 
 // Spec 07 §3-§4, §6, 08 §4, 06 §4: the facts the editor saves, applied to the fixture family and read back through the views.
 
@@ -159,10 +160,11 @@ describe('edit and delete', () => {
     const snap1 = snapshotOf(s);
     const key = `${mum}|${itemId(1)}|entry`;
     const entry = snap1.model.items.get(key)!;
-    // 1196 invented ids before the entry's real ones (which keep the tier lookup working): 1200 in all.
-    const real = [...entry.result.state!.factIds];
-    const many = [...Array.from({ length: 1200 - real.length }, (_, i) => i.toString(16).padStart(64, '0')), ...real];
-    const long = { ...snap1, model: { ...snap1.model, items: new Map(snap1.model.items).set(key, { ...entry, result: { ...entry.result, state: { ...entry.result.state!, factIds: many } } }) } } as typeof snap1;
+    // Invented edits after the entry's real facts: 1200 in all.
+    const real = [...entry.result.state!.factIds], last = snap1.ledger.facts.get(real[real.length - 1]!)!;
+    const more = Array.from({ length: 1200 - real.length }, (_, i) => ({ ...last, id: i.toString(16).padStart(64, '0'), content: { ...last.content, op: 'edit' as const } }));
+    const many = [...real, ...more.map((f) => f.id)];
+    const long = { ...snap1, ledger: { ...snap1.ledger, facts: new Map([...snap1.ledger.facts, ...more.map((f) => [f.id, f] as const)]) }, model: { ...snap1.model, items: new Map(snap1.model.items).set(key, { ...entry, result: { ...entry.result, state: { ...entry.result.state!, factIds: many } } }) } } as typeof snap1;
     const reqs = editEntryRequests({ snap: long, owner: mum, id: itemId(1), values: { date: '2026-10-14', title: 'Bridge', text: 'first', media: [], projectIds: [itemId(5)] }, blobs: [], newProjects: [], isShared: (id: string) => id === itemId(5), rng: insecureSeededRng('t') });
     const purges = reqs.filter((r) => r.content.type === 'purge');
     expect(reqs[0]!.content.type).toBe('entry');
@@ -170,6 +172,28 @@ describe('edit and delete', () => {
     expect(purges.flatMap((r) => (r.content.set as { ids: string[] }).ids)).toEqual(many);
     expect(new Set(purges.map((r) => r.content.item)).size).toBe(3); // each purge is its own fact
     for (const r of purges) expect(JSON.stringify(r.content.set).length).toBeLessThan(MAX_CONTENT_CHARS);
+  });
+
+  // Within the seven days before the first move's old facts are erased, moving back leaves that move's purge in the tier the entry has just left (05 §7).
+  it('an entry linked to a shared project can be unlinked again within the week through the real save, and linked again, and every fact a move replaced stays dropped', async () => {
+    const { s, mum } = world();
+    s.fact('mumPhone', 'mum', 'family', { type: 'project', item: itemId(2), op: 'create', set: { title: 'Bridge', owner: mum, status: 'active', shared: true, deadline: { kind: 'none' } } });
+    s.fact('mumPhone', 'mum', 'private', { type: 'entry', item: itemId(1), op: 'create', set: { date: '2026-10-14', mode: 'write', text: 'mine' } });
+    s.fact('mumPhone', 'mum', 'private', { type: 'entry', item: itemId(1), op: 'edit', set: { title: 'Day' } });
+    const f = await openMumPhone(s, 1_700_000_100), replaced = new Set<string>();
+    const facts = () => f.snapshot()!.model.items.get(itemKey(mum, itemId(1), 'entry'))?.result.state?.factIds ?? [];
+    for (const [turn, linked] of [true, false, true, false].entries()) {
+      const before = facts();
+      const r = await f.saveMany(editEntryRequests({ snap: f.snapshot()!, owner: mum, id: itemId(1), values: { ...values, title: 'Day', text: 'mine', projectIds: linked ? [itemId(2)] : [] }, blobs: [], newProjects: [], isShared: (id) => id === itemId(2), rng: insecureSeededRng(`turn-${turn}`) }));
+      expect(r.ok, `turn ${turn}: ${JSON.stringify(r)}`).toBe(true);
+      for (const id of before) replaced.add(id);
+      const snap = f.snapshot()!, tier = linked ? 'family' : 'private';
+      expect(currentTier(snap, mum, itemId(1))).toBe(tier);
+      expect([...replaced].filter((id) => !snap.model.deleted.has(id))).toEqual([]);
+      expect(facts().every((id) => snap.ledger.facts.get(id)!.tierName === tier)).toBe(true);
+      expect(rawFields(snap, mum, itemId(1))).toMatchObject({ title: 'Day', text: 'mine' });
+    }
+    await f.close();
   });
 
   it('deletes with a tombstone in the entry’s own tier, and the entry is gone from the stream', () => {

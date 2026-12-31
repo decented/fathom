@@ -9,12 +9,14 @@
   import { createPlanActions } from '../plan/actions.svelte';
   import { deletePortfolioRequest } from './portfolio-requests';
   import '../plan/plan.css';
+  import { waitsHere } from '../shell/waits-here';
 
   // The portfolios of the person being viewed (spec 10 §3), under the timeline's filters: each opens its readable document; whoever may change it can edit
   // or delete it. A portfolio is a selection only, so deleting one never removes what it points at. Loaded only when the Timeline screen is.
   let { owner, viewer, canMake }: { owner: string; viewer: string; canMake: boolean } = $props();
 
   const live = liveSnapshot();
+  const waits = $derived(waitsHere(live.value));
   const actions = createPlanActions();
   const rows = $derived(live.value ? portfolios(live.value, owner, viewer) : []);
   const readOnly = $derived(shell.editsHeld);
@@ -40,7 +42,7 @@
 
 <section class="portfolios" aria-labelledby="pf-list-h">
   <h2 id="pf-list-h" tabindex="-1" bind:this={heading}>{t('timeline.portfolio')}</h2>
-  {#if live.value !== null && rows.length === 0}<p class="empty">{t('timeline.portfolioNone')}</p>{/if}
+  {#if live.value !== null && rows.length === 0}<p class="empty">{waits ? t('waits.nothingHere') : t('timeline.portfolioNone')}</p>{/if}
   <ul>
     {#each rows as p (p.id)}
       <li class="card">

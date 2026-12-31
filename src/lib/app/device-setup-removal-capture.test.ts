@@ -12,7 +12,7 @@ import { captureDeviceSetupChain } from '../core/sync/device-setup-chain';
 import { createDeviceSetupMetadata } from '../core/sync/device-setup-metadata';
 import * as metadataModule from '../core/sync/device-setup-metadata';
 import { DeviceSetupProtectedRead } from '../core/sync/device-setup-protected-read';
-import { DeviceSetupReads, loadDeviceSetupMetadata, type DeviceSetupStoredMetadata } from '../core/sync/device-setup-store';
+import { DeviceSetupReads, loadDeviceSetupMetadata, type DeviceSetupStoredMetadata, DEVICE_SETUP_IMAGE_LIMITS } from '../core/sync/device-setup-store';
 import { prepareDeviceSetupTargetInstalling } from '../core/sync/device-setup-target-installing';
 import { prepareDeviceSetupTargetCompleted } from '../core/sync/device-setup-target-completed';
 import { wireBytes, wireDigest } from '../core/sync/record-wrap';
@@ -126,10 +126,13 @@ for (const count of [8181, 8182]) it('shares the original8192 read counter acros
   else { await expect(h.run(work)).rejects.toMatchObject({ reason: 'scope-too-large' }); expect(work).not.toHaveBeenCalled(); }
   expect(h.get).toHaveBeenCalledTimes(count);
 });
-it('keeps further captured-cell visits on the same already exhausted read counter', async () => {
-  const h = await harness();
-  for (let index = h.values.size; index < 8181; index++) h.values.set('roots:' + index.toString(16).padStart(32, '0'), utf8('[]'));
-  await expect(h.run(async value => { await expect(value.visit()).rejects.toMatchObject({ reason: 'scope-too-large' }); })).rejects.toMatchObject({ reason: 'scope-too-large' });
+it('counts the visits of captured cells in a bound of their own, terminal once it is met', async () => {
+  const h = await harness(); let admitted = 0;
+  await expect(h.run(async value => {
+    for (; admitted < DEVICE_SETUP_IMAGE_LIMITS.reads; admitted++) await value.visit();
+    await expect(value.visit()).rejects.toMatchObject({ reason: 'scope-too-large' });
+  })).rejects.toMatchObject({ reason: 'scope-too-large' });
+  expect(admitted).toBe(DEVICE_SETUP_IMAGE_LIMITS.reads);
 });
 it('shares the original8MiB byte counter across protected source values and actual metadata opens', async () => {
   const h = await harness(), work = vi.fn(async () => {}), maximum = 8 * 1024 * 1024;
@@ -139,7 +142,7 @@ it('shares the original8MiB byte counter across protected source values and actu
   for (const bytes of h.handed) expect(bytes.every(byte => byte === 0)).toBe(true);
 });
 it('keeps a caught later audit byte-budget failure terminal for the whole invocation', async () => {
-  const h = await harness(); await expect(h.run(async value => { expect(() => value.charge(8 * 1024 * 1024)).toThrow(); })).rejects.toMatchObject({ reason: 'scope-too-large' });
+  const h = await harness(); await expect(h.run(async value => { value.charge(DEVICE_SETUP_IMAGE_LIMITS.bytes); expect(() => value.charge(1)).toThrow(); })).rejects.toMatchObject({ reason: 'scope-too-large' });
 });
 for (const bytes of [-1, 0.5, NaN, Infinity]) it('keeps a caught invalid audit charge terminal: ' + String(bytes), async () => {
   const h = await harness(); await expect(h.run(async value => { expect(() => value.charge(bytes)).toThrow(); expect(value.check).toThrow(); })).rejects.toMatchObject({ reason: 'invalid-local-state' });
@@ -154,11 +157,10 @@ it('charges completed raw floors to the exact shared byte boundary before later 
   const nameBytes = image.stores.meta!.filter(cell => (cell.key as string).startsWith(DEVICE_SETUP_META_PREFIX)).reduce((sum, cell) => sum + wireBytes(cell.key as string), 0);
   const floorBytes = image.stores.meta!.filter(cell => cell.key !== META.schema && !(cell.key as string).startsWith(DEVICE_SETUP_META_PREFIX)).reduce((sum, cell) => sum + wireBytes(cell.key as string) + wireBytes(cell.value as string), 0);
   expect(floorBytes).toBeGreaterThan(0);
-  await expect(h.run(async value => {
-    expect(value.phase.phase).toBe('completed'); expect(opened).toBeGreaterThan(0);
-    value.charge(8 * 1024 * 1024 - sourceBytes - nameBytes - opened - floorBytes);
-    expect(() => value.charge(1)).toThrow();
-  }, { image })).rejects.toMatchObject({ reason: 'scope-too-large' });
+  await expect(h.run(async value => { expect(value.phase.phase).toBe('completed'); expect(opened).toBeGreaterThan(0); }, { image })).resolves.toBeUndefined();
+  const room = 8 * 1024 * 1024 - sourceBytes - nameBytes - opened - floorBytes, signer = h.values.get('signer')!, padded = (extra: number) => utf8('bunker://' + 'a'.repeat(signer.byteLength + extra - 9));
+  h.values.set('signer', padded(room)); await expect(h.run(async () => {}, { image })).resolves.toBeUndefined();
+  h.values.set('signer', padded(room + 1)); const work = vi.fn(async () => {}); await expect(h.run(work, { image })).rejects.toMatchObject({ reason: 'scope-too-large' }); expect(work).not.toHaveBeenCalled();
 });
 for (const failure of [false, 0, '', undefined]) it('retains first falsy callback failure through a later actual reader cleanup failure ' + String(failure), async () => {
   const h = await harness(), close = DeviceSetupProtectedRead.prototype.close; vi.spyOn(DeviceSetupProtectedRead.prototype, 'close').mockImplementation(async function (this: DeviceSetupProtectedRead) { await close.call(this); throw Error('late reader cleanup'); });

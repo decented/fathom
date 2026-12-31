@@ -6,7 +6,9 @@
   import { t } from '../t';
   import { signerWords } from '../signer-words';
   import { focusOnMount } from './focus';
+  import { createCodeClock } from './code-clock';
   import { watchHidden } from './hidden-pause';
+  import { screenAwake } from './screen-awake.svelte';
   import { holdSecureScreen } from './secure-screen';
   import { helloFailureMessage, latchedMessage, pendingHeldMessage, pendingHold, setupHeldMessage } from './device-setup-held';
   import { moreToComeShown, removalPane, removeFailedShown } from './device-setup-pending-pane';
@@ -30,7 +32,7 @@
   $effect(() => { if (!(initial?.uri || initial?.dialogue)) return; return holdSecureScreen(); });
   let busy = $state(false), failed = $state(false), confirming = $state(false), erasing = $state(false);
   // Spec 02 §3: while the page is hidden no words or code are drawn and the set-up goes on, since finishing may be waiting on a signer on this same phone; past the limit it ends.
-  let paused = $state(false), timedOut = $state(false), hiddenWatch: ReturnType<typeof watchHidden> | null = null;
+  let paused = $state(false), timedOut = $state(false), ranOut = $state(false), hiddenWatch: ReturnType<typeof watchHidden> | null = null;
   const ENDS_WHEN_TOO_LONG = ['checking', 'preparing', 'installing', 'completing', 'finishing', 'receiving', 'incoming'];
   // The sign-in step is not limited (02 §3): the 2 minutes start when the words, the input or a limited phase first exist while hidden.
   $effect(() => { if (initial?.dialogue || view.input || ENDS_WHEN_TOO_LONG.includes(view.phase)) hiddenWatch?.arm(); });
@@ -84,8 +86,8 @@
   const committed = $derived(pane.committed);
   const removeFailed = $derived(removeFailedShown({ gone, removalFailed: !!view.removalFailed, failed, erasing, committed }));
   const removeKeychain = $derived(removeFailed && keychainAway);
-  // These two say that pressing again won't help, so Continue isn't drawn beside them.
-  const noAgain = $derived(heldReason === 'namespace-collision' || heldReason === 'invalid-local-state');
+  // These say that pressing again won't help, so Continue isn't drawn beside them.
+  const noAgain = $derived(heldReason === 'namespace-collision' || heldReason === 'invalid-local-state' || heldReason === 'scope-too-large');
   // A controller that latched (a cleanup it could not finish) refuses every command and its close rejects, so Continue, Receive, Remove and Back all fail until the page is loaded again. The screen then says
   // Reload (the frame draws it in place of Back) and draws nothing that cannot work. `view` is read so a change of state re-reads it.
   const stuck = $derived.by(() => { void view; return controller.stuck; });
@@ -96,6 +98,9 @@
   // Whether the screen is holding, or a removal is at hand, or it is going: the places a person is told setup data is saved and to Continue add nothing about what is still to come then (02 §3).
   const holding = $derived(!gone && (failed || view.phase === 'held' || initial?.phase === 'held' || !!initial?.pending?.held));
   const moreToCome = $derived(moreToComeShown({ holding, removeFailed, unsent, confirmation: pane.confirmation, phase: view.phase, busy }));
+  // Spec 02 §3: while a step runs the display stays on, so a wait longer than the phone's screen time-out does not hide the page and end it. Where it can't be kept on, the person is asked to.
+  const awake = screenAwake(), running = $derived((busy || !!initial?.dialogue) && !gone && view.phase !== 'closed');
+  $effect(() => { if (!running) return; return awake.hold(); });
   const finishing = $derived(busy && view.phase !== 'receiving' && !initial?.dialogue);
   $effect(() => {
     if (!finishing) { slow = false; return; }
@@ -109,12 +114,12 @@
   }
   onMount(() => {
     confirming = remove;
-    const owned = controller; let alive = true, cancel = (): void => {}, highWater: number | null = null;
+    const owned = controller; let alive = true, cancel = (): void => {}; const codeClock = createCodeClock(clock);
     const unwait = onSetupNetworkWaiting(value => { if (alive) waiting = value; });
     const close = (): void => { void owned.close().catch(() => { if (alive) failed = true; }); };
     const poll = (): void => {
       if (!alive) return; const dialogue = owned.initialState?.dialogue;
-      if (dialogue) { try { const now = clock.nowSeconds(); if (!Number.isSafeInteger(now) || highWater !== null && now < highWater || now >= dialogue.expiresAt) close(); else highWater = now; } catch { close(); } }
+      if (dialogue) { const time = codeClock.read(dialogue.expiresAt); if (time !== 'live') { ranOut = time === 'ran-out'; close(); } }
       cancel = timers.schedule(1000, poll);
     };
     const limited = (): boolean => !!(owned.initialState?.dialogue || owned.state.input || ENDS_WHEN_TOO_LONG.includes(owned.state.phase));
@@ -127,11 +132,12 @@
 
 <section aria-labelledby="pending-target-title">
   <h1 id="pending-target-title" tabindex="-1" use:focusOnMount>{t('setup.device.pending.title')}</h1>
+  {#if running && awake.unavailable}<p role="status">{t('setup.device.keepScreenOn')}</p>{/if}
   {#if gone}
     <p role="status">{t('setup.device.pending.removed')}</p>
     <p>{t('setup.device.pending.disconnect')}</p>
   {:else if stuck}
-    <p role="alert">{t(latchedMessage(view.error))}</p>
+    <p role="alert">{t(latchedMessage(view.error, 'target'))}</p>
   {:else if pane.confirmation}
     <h2>{t('setup.remove.title')}</h2><p>{t('setup.remove.body')}</p>
     <div class="actions"><button type="button" disabled={busy} onclick={() => void erase()}>{t('setup.remove.confirm')}</button>{#if pane.offersKeep}<button type="button" disabled={busy} onclick={() => (confirming = false)}>{t('setup.remove.keep')}</button>{/if}</div>
@@ -146,7 +152,7 @@
     {:else if view.phase === 'incoming' && view.input?.result?.kind !== 'stored'}<p id="device-setup-pending-incoming" role="status">{t('setup.device.pending.incoming')}</p>{#if moreToCome}<p id="device-setup-more-on-the-way">{t('setup.device.moreOnTheWay')}</p>{/if}
     {:else if busy}<p role="status">{t(view.phase === 'receiving' ? 'setup.device.input.receiving' : 'setup.device.pending.finishing')}</p>
     {/if}
-    {#if timedOut}<p id="device-setup-hidden-ended" role="alert">{t('setup.device.hiddenEnded')}</p>{:else if view.phase === 'closed'}<p role="status">{t('setup.device.target.closed')}</p>{/if}
+    {#if timedOut}<p id="device-setup-hidden-ended" role="alert">{t('setup.device.hiddenEnded')}</p>{:else if view.phase === 'closed'}<p role="status">{t(ranOut ? 'setup.device.target.ranOut' : 'setup.device.target.closed')}</p>{/if}
     {#if slow}<p id="device-setup-pending-slow" role="status">{t(signerWords('setup.wait.asleep', onPhone))}</p>{/if}
     {#if view.input?.result?.kind === 'stored'}<p id="device-setup-target-input" role="status">{t('setup.device.input.saved')}</p>{#if moreToCome}<p id="device-setup-more-on-the-way">{t('setup.device.moreOnTheWay')}</p>{/if}
     {:else if view.input?.result?.kind === 'waiting'}<p id="device-setup-target-input" role="status">{t(view.lapsed ? 'setup.device.pending.lapsedWaiting' : 'setup.device.input.waiting')}</p>{/if}

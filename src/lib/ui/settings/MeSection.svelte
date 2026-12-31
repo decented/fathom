@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PartFailed from '../shell/PartFailed.svelte';
   import { members } from '../../views';
   import { isManaging } from './managing';
   import PersonCounter from '../PersonCounter.svelte';
@@ -6,7 +7,7 @@
   import { STYLE_IDS } from '../../app/first-run';
   import { type SaveProblem, saveProblem } from '../log/errors';
   import { liveSnapshot } from '../log/live.svelte';
-  import { focusOnMount } from '../setup/focus';
+  import { focusHeading, landOnTodayParts } from '../shell/today-parts-link';
   import { shell } from '../shell/shell.svelte';
   import { activeStyle } from '../style';
   import type { MessageId } from '../t';
@@ -61,7 +62,7 @@
   <title>{t('settings.me')}</title>
 </svelte:head>
 
-<h1 tabindex="-1" use:focusOnMount>{t('settings.me')}</h1>
+<h1 tabindex="-1" use:focusHeading>{t('settings.me')}</h1>
 {#if profile}
   <div class="me-person">
   <p class="row-main" data-colour={profile.colour}>
@@ -69,7 +70,7 @@
     <span class="row-name">{profile.name}</span>
   </p>
   {#if manages && member}
-    {#await import('./EditMember.svelte') then editor}<editor.default {member} label={t('colours.yours')} />{/await}
+    {#await import('./EditMember.svelte') then editor}<editor.default {member} label={t('colours.nameAndColour')} />{:catch}<PartFailed />{/await}
   {:else if member && people.some(person => person.managing)}
     <p>{t('colours.custodian', { name: people.find(person => person.managing)!.name })}</p>
   {/if}
@@ -95,11 +96,11 @@
   <p role="status" class="ok">{saved ? t(saved) : ''}</p>
 </form>
 
-{#await import('./TodayParts.svelte') then parts}<parts.default />{/await}
+{#await import('./TodayParts.svelte') then parts}<div use:landOnTodayParts><parts.default /></div>{:catch}<PartFailed />{/await}
 
 <!-- M7 finish D1: an adult's opt-in to timestamping, loaded with this page only; a child's profile has none. -->
 {#if profile && profile.role !== 'child'}
-  {#await import('../stamp/TimestampSetting.svelte') then setting}<setting.default />{/await}
+  {#await import('../stamp/TimestampSetting.svelte') then setting}<setting.default />{:catch}<PartFailed />{/await}
 {/if}
 
 {#if readOnly}<p class="help">{shell.finishingRestore ? t('restore.finishing.editor') : t('sync.readOnly')}</p>{/if}

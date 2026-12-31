@@ -2,7 +2,9 @@ import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import { afterEach, expect, it, vi } from 'vitest';
 import { addChild, familyWorld, SAM } from '../../../../test/fakes/family-world';
 import { inProcessLocks } from '../../core/ports';
+import { dbName } from '../../core/store/store';
 import { familyFact, latestRecordEvent, nextRecord, signRecord } from '../../app/records';
+import { removeChildDevice } from '../../app/child-devices';
 import { readDeviceKey } from '../../app/key-names';
 import { browserEndpointCodec } from '../../platform/browser/sync-endpoint';
 import { parseChildDeviceSetupQr, type DeviceSetupQr } from '../../core/sync/device-setup-qr';
@@ -21,6 +23,8 @@ const native = vi.hoisted(() => ({
   vault: null as AndroidVault | null,
   calls: [] as string[], unexpected: [] as string[], kept: [] as string[][],
   qr: null as unknown,
+  /** The profiles whose reminders were cancelled, where that may happen; null where it may not. */
+  cleared: null as string[] | null,
 }));
 vi.mock('@capacitor/core', () => {
   const unexpected = (name: string): never => { native.unexpected.push(name); throw new Error('Unexpected native call: ' + name); };
@@ -29,7 +33,7 @@ vi.mock('@capacitor/core', () => {
     async keepProfiles({ profiles }: { profiles: string[] }) { native.calls.push('reminders.keepProfiles'); native.kept.push([...profiles]); },
     async requestNotifications() { return unexpected('reminders.requestNotifications'); },
     async replaceAll() { return unexpected('reminders.replaceAll'); },
-    async clear() { return unexpected('reminders.clear'); },
+    async clear({ profile }: { profile: string }) { if (!native.cleared) return unexpected('reminders.clear'); native.cleared.push(profile); },
     async openSettings() { return unexpected('reminders.openSettings'); },
     async takeOpenPath() { return unexpected('reminders.takeOpenPath'); },
   };
@@ -64,7 +68,7 @@ const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
 function fakeNativeVault() {
   const images = new Map<string, AndroidVaultImage>();
-  const hooks: { commit?: () => Promise<void>; loadCode?: string; uncertain?: boolean } = {};
+  const hooks: { commit?: () => Promise<void>; loadCode?: string; uncertain?: boolean; /** The namespaces whose keys may be deleted. */ gone?: string[] } = {};
   let revision = 0, commits = 0;
   // The combined phone lineage has biometric methods on the same native plugin.
   // This fixture has no biometric copy/hardware; prompting must remain impossible.
@@ -101,7 +105,7 @@ function fakeNativeVault() {
       if (hooks.uncertain) throw Object.assign(new Error('test persisted commit with lost acknowledgement'), { code: 'StorageUncertain' });
       return { revision: image.revision };
     },
-    async destroy() { native.unexpected.push('vault.destroy'); throw new Error('child install must not destroy native data'); },
+    async destroy({ namespace }) { if (hooks.gone) { hooks.gone.push(namespace); images.delete(namespace); return; } native.unexpected.push('vault.destroy'); throw new Error('child install must not destroy native data'); },
   };
   return { vault, hooks, images, commits: () => commits };
 }
@@ -131,7 +135,7 @@ function lockManager(): LockManager {
 async function fixture() {
   vi.stubEnv('VITE_FATHOM_TARGET', 'android');
   vi.stubEnv('VITE_FATHOM_TEST_SIGNER', ''); vi.resetModules();
-  native.calls = []; native.unexpected = []; native.kept = [];
+  native.calls = []; native.unexpected = []; native.kept = []; native.cleared = null;
   const storage = fakeNativeVault(); native.vault = storage.vault;
   const factory = new IDBFactory();
   vi.stubGlobal('indexedDB', factory); vi.stubGlobal('IDBKeyRange', IDBKeyRange); vi.stubGlobal('BroadcastChannel', Channel);
@@ -154,14 +158,19 @@ async function fixture() {
   });
   await guardian.settled();
   const core = guardian.fathom(), child = core.snapshot()!.ledger.record.children[0]!.pubkey;
-  const issued = await core.issueChildDeviceSetup({ child });
-  if (!issued.ok) throw new Error('guardian issue refused: ' + issued.reason);
-  cleanup.push(() => core.closeChildDeviceSetup(issued.ceremony));
-  const qr = parseChildDeviceSetupQr(issued.qr);
-  if (!qr) throw new Error('guardian did not issue a valid child QR');
-  native.qr = qr as DeviceSetupQr;
-  let wires: readonly string[] = [];
+  let issued!: Extract<Awaited<ReturnType<typeof core.issueChildDeviceSetup>>, { ok: true }>, wires: readonly string[] = [];
   const hellos: string[] = [];
+  /** The guardian shows a new code. */
+  const showCode = async (): Promise<void> => {
+    const made = await core.issueChildDeviceSetup({ child });
+    if (!made.ok) throw new Error('guardian issue refused: ' + made.reason);
+    issued = made; wires = []; hellos.length = 0;
+    cleanup.push(() => core.closeChildDeviceSetup(made.ceremony));
+    const qr = parseChildDeviceSetupQr(made.qr);
+    if (!qr) throw new Error('guardian did not issue a valid child QR');
+    native.qr = qr as DeviceSetupQr;
+  };
+  await showCode();
   const { createApp } = await import('./root');
   const { settledNativeReminderWork } = await import('../../app/native-reminder-queue');
   const apps = new Set<App>();
@@ -193,7 +202,7 @@ async function fixture() {
     if (packet.kind !== 'packet') throw new Error('guardian packet refused: ' + packet.reason);
     wires = packet.wires;
   };
-  return { app, openRoot, apps, storage, factory, core, child, guardianPerson: guardian.profile.person, confirm };
+  return { app, openRoot, apps, storage, factory, core, child, guardianPerson: guardian.profile.person, confirm, guardian, world, showCode };
 }
 
 async function absent(keys: SessionKeyStore, name: string) {
@@ -301,6 +310,39 @@ it('installs and reopens a guardian-issued child through the Android root', asyn
   }
 }, 30_000);
 
+it('sets the phone up again after its device was removed, on the actual databases and keys, and finishes at the next start what a stop left of the old profile', async () => {
+  const h = await fixture(), databases = async () => (await h.factory.databases()).map((d) => d.name);
+  const target = async (app: App) => {
+    const entry = app.deviceSetup.childCamera(), controller = await entry.ready;
+    await controller.start({ video: {} as HTMLVideoElement }); await h.confirm(); await controller.receive();
+    return { entry, controller };
+  };
+  const first = await target(h.app); expect(first.controller.state.phase).toBe('done'); await first.entry.close();
+  const old = (await h.app.db.profiles())[0]!;
+  expect(await h.guardian.withHost((host) => removeChildDevice(host, { db: h.world.db, confirm: async () => true }, { device: old.device }, new AbortController().signal))).toEqual({ status: 'done' });
+  await h.guardian.settled(); await h.showCode();
+  const again = await target(h.app), namespace = [...h.storage.images.keys()];
+  expect(again.controller.state).toMatchObject({ phase: 'removed-here', child: 'Sam' });
+  expect(await h.app.db.profiles()).toEqual([old]); expect(await databases()).toContain(dbName(old.device)); expect(namespace).toHaveLength(1);
+  // The app is stopped as it goes to delete the old profile: the new one is in its place already, and the old one is only what is left over.
+  const real = h.factory.deleteDatabase.bind(h.factory), stopped = vi.spyOn(h.factory, 'deleteDatabase').mockImplementation(() => { throw new Error('stopped'); });
+  h.storage.hooks.gone = []; native.cleared = [];
+  await again.controller.setUpAgain(); expect(again.controller.state.phase).toBe('done'); await again.entry.close();
+  expect(stopped).toHaveBeenCalledTimes(1);
+  const [row, ...more] = await h.app.db.profiles(); expect(more).toEqual([]);
+  expect(row).toMatchObject({ person: h.child, replaced: [{ id: old.id, device: old.device }] }); expect(row!.device).not.toBe(old.device);
+  expect(await databases()).toEqual(expect.arrayContaining([dbName(old.device), dbName(row!.device)])); expect(h.storage.hooks.gone).toEqual([]); expect(native.cleared).toEqual([old.id]);
+  await h.app.dispose(); h.apps.delete(h.app); stopped.mockImplementation(real);
+  const reopened = await h.openRoot();
+  await vi.waitFor(async () => expect((await reopened.db.profiles())[0]!.replaced).toEqual([]), { timeout: 10_000 });
+  expect(await databases()).not.toContain(dbName(old.device)); expect(h.storage.hooks.gone).toEqual(namespace); expect(h.storage.images.size).toBe(1);
+  await assertScope(h, reopened, row!.id);
+  const opened = await reopened.runtime.openProfile((await reopened.db.profiles())[0]!);
+  if (!opened.ok) throw new Error('the new profile was refused: ' + opened.reason);
+  await opened.session.ready(); expect(opened.session.profile.person).toBe(h.child); expect(opened.session.fathom().writable).toBe(true);
+  expect(native.unexpected).toEqual([]);
+}, 60_000);
+
 for (const failure of ['uncertain-commit', 'key-lost'] as const) {
   it(`actual Android root leaves no child registry row after ${failure}`, async () => {
     const h = await fixture();
@@ -332,7 +374,7 @@ it('actual Android root without a guardian session cannot issue a usable child c
 async function guardianRootFixture() {
   vi.stubEnv('VITE_FATHOM_TARGET', 'android');
   vi.stubEnv('VITE_FATHOM_TEST_SIGNER', ''); vi.resetModules();
-  native.calls = []; native.unexpected = []; native.kept = [];
+  native.calls = []; native.unexpected = []; native.kept = []; native.cleared = null;
   const storage = fakeNativeVault(); native.vault = storage.vault;
   const factory = new IDBFactory();
   vi.stubGlobal('indexedDB', factory); vi.stubGlobal('IDBKeyRange', IDBKeyRange); vi.stubGlobal('BroadcastChannel', Channel);

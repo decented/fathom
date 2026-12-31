@@ -104,6 +104,6 @@
   .what { flex: 1; min-width: 0; display: grid; overflow-wrap: anywhere; }
   .title { font-weight: 600; }
   .meta { font-size: .875rem; color: var(--text-muted); }
-  summary { min-height: var(--target); display: flex; align-items: center; cursor: pointer; font-weight: 700; }
+  summary { min-height: var(--target); align-content: center; cursor: pointer; font-weight: 700; }
   .grip { flex: none; width: 1.75rem; height: 2.25rem; cursor: grab; touch-action: none; background: radial-gradient(circle, currentColor 1.5px, transparent 2px) center / .5rem .5rem; opacity: .65; }
 </style>

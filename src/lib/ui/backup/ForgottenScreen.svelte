@@ -10,6 +10,9 @@
   import { focusOnMount } from '../setup/focus';
   import QrCode from '../setup/QrCode.svelte';
   import LockForm from '../settings/LockForm.svelte';
+  import StaysRemoved from '../settings/StaysRemoved.svelte';
+  import ChildDeviceAsk from './ChildDeviceAsk.svelte';
+  import OwnDeviceAsk from './OwnDeviceAsk.svelte';
   import { shell } from '../shell/shell.svelte';
   import { signerWords } from '../signer-words';
   import { rekeyProblem } from './outcomes';
@@ -25,6 +28,7 @@
   let childPin = $state('');
   let newPin = $state('');
   let confirmingAnyway = $state(false);
+  let confirmingUnread = $state(false);
 
   onMount(() => {
     return () => flow.destroy();
@@ -123,6 +127,7 @@
       <div class="actions"><a class="button" href="/">{t('common.back')}</a></div>
     {:else if phase.kind === 'ready'}
       <p class="lede">{t('lock.rekey.intro')}</p>
+      {#if shell.snap.profiles.find((p) => p.id === id)?.role === 'guardian'}<p class="warn">{t('lock.rekey.childPhones')}</p>{/if}
       <p class="warn">{t('lock.rekey.drafts')}</p>
       {#if phase.step !== null}
         <p class="notice">{t('lock.rekey.underWay')}</p>
@@ -148,6 +153,8 @@
           {/each}
         </ol>
       {/if}
+      <!-- Every step is saved: leaving stops the wait (`destroy`), and the list of people has Continue. -->
+      <div class="actions"><a class="button" href="/">{t('setup.later')}</a></div>
     {:else if phase.kind === 'new-pin'}
       <h2>{t('lock.rekey.newPinTitle')}</h2>
       <p>{t('lock.rekey.needsPin')}</p>
@@ -155,7 +162,7 @@
       <form onsubmit={useNewPin}>
         <div class="field">
           <label for="new-pin">{t('lock.pin')}</label>
-          <input id="new-pin" type="password" bind:value={newPin} autocomplete="current-password" />
+          <input id="new-pin" type="password" bind:value={newPin} autocomplete="off" />
         </div>
         <div class="actions"><button type="submit" class="primary">{t('common.continue')}</button></div>
       </form>
@@ -164,6 +171,25 @@
       {#if phase.failure.reason === 'different-identity'}
         <p class="problem" role="alert">{t(signerWords(view.id, nip55))}</p>
         <p>{phase.failure.disconnect.shortNpub}</p>
+      {:else if phase.failure.reason === 'stay-removed'}
+        <p role="status">{t('lock.rekey.stay')}</p>
+        <StaysRemoved stay={phase.failure.stay} hidden={phase.failure.hidden} added={phase.failure.added} more={phase.failure.more?.length} kids={phase.failure.kids} kidsUnread lost={phase.failure.lost} />
+        {#if phase.failure.removedHere}
+          {@const only = phase.failure.added?.length === 1 && !phase.failure.more?.length ? phase.failure.added[0]!.name : ''}
+          <p class="warn">{only === '' ? t('lock.rekey.removedUseAny') : t('lock.rekey.removedUse', { device: only })}</p>
+        {/if}
+      {:else if phase.failure.reason === 'child-device'}
+        {@const { device, label, name, here, hidden, unread } = phase.failure}
+        <p role="status">{t('lock.rekey.stay')}</p>
+        {#key device}<ChildDeviceAsk {label} {name} {here} {hidden} {unread} busy={flow.busy} answer={(remove) => void flow.answerChild(device, remove, hidden)} />{/key}
+      {:else if phase.failure.reason === 'own-device'}
+        {@const { device, label, children, hidden, unread } = phase.failure}
+        <p role="status">{t('lock.rekey.stay')}</p>
+        {#key device}<OwnDeviceAsk {label} {children} {hidden} {unread} busy={flow.busy} gone={() => void flow.goneDevice(device, hidden)} />{/key}
+      {:else if phase.failure.reason === 'relays'}
+        {@const { relays, part } = phase.failure}
+        <p role="status">{t(relays.every((r) => r === 'inbox') ? 'lock.rekey.relaysInbox' : part ? 'lock.rekey.relaysPart' : 'lock.rekey.relays', { relays: relays.join(', ') })}</p>
+        {#if confirmingUnread}<p class="warn">{t('lock.rekey.relaysWarning')}</p>{/if}
       {:else if phase.failure.reason === 'many-damaged'}
         <p class="problem" role="alert">{t('lock.rekey.manyDamaged', { count: phase.failure.count })}</p>
       {:else if phase.failure.reason === 'too-many-damaged'}
@@ -182,6 +208,21 @@
         <div class="actions">
           {#if view.anyway}
             <button type="button" class="primary" onclick={() => (confirmingAnyway = true)}>{t('lock.rekey.finishAnyway')}</button>
+          {:else if phase.failure.reason === 'stay-removed'}
+            {@const { stay, hidden, added = [], more = [], kids, lost, removedHere } = phase.failure}
+            {#if removedHere}
+              <!-- What removes nothing comes first. Once My Signet was asked for something, the attempt can't be given up any more, but it can be left. -->
+              {#if flow.canCancel}<button type="button" class="primary" aria-disabled={flow.busy} onclick={() => void flow.cancel()}>{t('lock.rekey.cancel')}</button>{:else}<a class="button primary" href="/">{t('common.back')}</a>{/if}
+            {/if}
+            <button type="button" class={removedHere ? undefined : 'primary'} aria-disabled={flow.busy} onclick={() => void flow.goOnRemoved([...stay, ...added, ...(kids?.named ?? []), ...[...more, ...(kids?.more ?? [])].map((device) => ({ device }))], hidden, lost, removedHere)}>{t(removedHere ? 'lock.rekey.removedYes' : 'lock.rekey.stayGoOn')}</button>
+          {:else if phase.failure.reason === 'relays'}
+            {@const { relays } = phase.failure}
+            <button type="button" class="primary" aria-disabled={flow.busy} onclick={() => { confirmingUnread = false; void flow.begin(); }}>{t('common.retry')}</button>
+            {#if confirmingUnread}
+              <button type="button" aria-disabled={flow.busy} onclick={() => { confirmingUnread = false; void flow.goOnUnread(relays); }}>{t('restore.finishing.goOnConfirm')}</button>
+            {:else}
+              <button type="button" onclick={() => (confirmingUnread = true)}>{t('restore.finishing.goOn')}</button>
+            {/if}
           {:else if phase.failure.reason === 'many-damaged'}
             {@const count = phase.failure.count}
             <button type="button" aria-disabled={flow.busy} onclick={() => void flow.carryOnWithout(count)}>{t('lock.rekey.manyDamagedGoOn')}</button>
@@ -191,13 +232,13 @@
             <button type="button" aria-disabled={flow.busy} onclick={() => void flow.carryOnWithout(count)}>{t('lock.rekey.manyDamagedGoOn')}</button>
           {:else if phase.failure.reason === 'family-unreadable'}
             <button type="button" class="primary" aria-disabled={flow.busy} onclick={() => void flow.beginSettingAside()}>{t('lock.rekey.familyGoOn')}</button>
-          {:else if phase.failure.reason !== 'different-identity' && phase.failure.reason !== 'child-profile' && phase.failure.reason !== 'no-profile' && phase.failure.reason !== 'no-family' && phase.failure.reason !== 'setup-unfinished' && phase.failure.reason !== 'no-rekey'}
+          {:else if phase.failure.reason !== 'child-device' && phase.failure.reason !== 'own-device' && !(phase.failure.reason === 'refused' && phase.failure.detail === 'removed-here') && phase.failure.reason !== 'different-identity' && phase.failure.reason !== 'child-profile' && phase.failure.reason !== 'no-profile' && phase.failure.reason !== 'no-family' && phase.failure.reason !== 'setup-unfinished' && phase.failure.reason !== 'no-rekey'}
             <button type="button" class="primary" aria-disabled={flow.busy} onclick={() => void flow.begin()}>{t('common.retry')}</button>
           {/if}
-          {#if flow.canCancel}
+          {#if flow.canCancel && !(phase.failure.reason === 'stay-removed' && phase.failure.removedHere)}
             <button type="button" aria-disabled={flow.busy} onclick={() => void flow.cancel()}>{t('lock.rekey.cancel')}</button>
           {/if}
-          <a class="button" href="/">{t('common.back')}</a>
+          {#if flow.canCancel || !(phase.failure.reason === 'stay-removed' && phase.failure.removedHere)}<a class="button" href="/">{t('common.back')}</a>{/if}
         </div>
       {/if}
     {:else if phase.kind === 'done'}
@@ -210,7 +251,9 @@
       {/if}
       {#if phase.family.resumed > 0}<p class="notice" role="status">{t('lock.rekey.familyResumed')}</p>{/if}
       {#if phase.family.undone > 0}<p class="warn" role="status">{t('lock.rekey.familyUndone')}</p>{/if}
-      {#if phase.cuts.length > 0 || phase.willCut.length > 0}
+      {#if (phase.family.kept ?? 0) > 0}<p class="warn" role="status">{t('lock.rekey.familyKept')}</p>{/if}
+      {#each phase.tell as d (d.device)}<p class="warn" role="alert">{d.name === '' ? t('devices.tellChildUnnamed', { name: d.child ?? '' }) : t('devices.tellChild', { name: d.child ?? '', device: d.name })}</p>{/each}
+      {#if phase.cuts.length > 0 || phase.willCut.some((w) => w.why === 'chain-hole')}
         <section aria-labelledby="cuts-title">
           <h2 id="cuts-title">{t('lock.rekey.cutsTitle')}</h2>
           <ul class="plain">
@@ -240,3 +283,13 @@
     {/if}
   </main>
 {/if}
+
+<style>
+  /* Where the work is up to, for the eye as `aria-current` says it to a screen reader: weight and a mark, not colour alone. */
+  li[aria-current='step'] {
+    font-weight: 700;
+  }
+  li[aria-current='step']::marker {
+    content: '→ ';
+  }
+</style>

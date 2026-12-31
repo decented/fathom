@@ -6,7 +6,7 @@ import type { SchedulerState } from '../../app/scheduler';
 
 export type SyncIndicator = { kind: 'unknown' } | { kind: 'unavailable' } | { kind: 'synced' } | { kind: 'syncing' } | { kind: 'offline'; count: number } | { kind: 'problem' };
 
-export function syncIndicator(s: SchedulerState | null, signerNeedsTap = false, mode?: 1 | 2 | 3): SyncIndicator {
+export function syncIndicator(s: SchedulerState | null, signerNeedsTap = false, mode?: 1 | 2 | 3, keysPending = false): SyncIndicator {
   // Work waits for a tap (01 §2): only the person can move it on, so it opens the sync panel too, under the frame's button.
   if (signerNeedsTap) return { kind: 'problem' };
   if (mode === 3) return { kind: 'unavailable' };
@@ -15,6 +15,7 @@ export function syncIndicator(s: SchedulerState | null, signerNeedsTap = false, 
   if (s.waiting.some((w) => w.reason === 'signer-refused' || w.reason === 'cant-reach-signer' || w.reason === 'needs-signer' || w.reason === 'no-guardian-link')) return { kind: 'problem' };
   if (s.offline) return { kind: 'offline', count: s.waiting.length };
   // A sleeping signer answers on its own time (spec 03 §3): work is in flight, not a fault.
-  if (s.busy || s.waiting.length > 0) return { kind: 'syncing' };
+  // Nor are keys that are still to come or to go (04 §5): the sync panel says whose.
+  if (s.busy || s.waiting.length > 0 || keysPending) return { kind: 'syncing' };
   return { kind: 'synced' };
 }

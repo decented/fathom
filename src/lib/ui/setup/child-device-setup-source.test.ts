@@ -15,7 +15,7 @@ describe('a child\'s set-up source whose code cannot be drawn', () => {
     const collect = vi.fn(async () => {});
     const source = createChildDeviceSetupSource(core as never, 'a'.repeat(64), { collect: collect as never });
     await expect(source.start()).resolves.toBeUndefined();
-    expect(source.state).toMatchObject({ phase: 'refused', qr: null });
+    expect(source.state).toMatchObject({ phase: 'refused', why: 'code-too-large', qr: null });
     expect(core.closeChildDeviceSetup).toHaveBeenCalledTimes(1); expect(core.closeChildDeviceSetup).toHaveBeenCalledWith('c');
     expect(collect).not.toHaveBeenCalled();
     await source.close(); expect(core.closeChildDeviceSetup).toHaveBeenCalledTimes(1);
@@ -219,5 +219,76 @@ describe('the guardian screen while a child setup code is waiting', () => {
       await source.confirm();
       expect(core.confirmChildDeviceSetup).not.toHaveBeenCalled();
     } finally { await source.close(); }
+  });
+});
+
+describe('a child\'s set-up source tells each failure apart, and each can be tried again', () => {
+  const qr = encodeDeviceSetupQr({ v: 1, type: 'fathom-child-device-setup', familyId: '01'.repeat(16), person: 'a'.repeat(64), manager: '03'.repeat(32), device: 'd'.repeat(64),
+    code: '05'.repeat(16), issuedAt: 1000, expiresAt: 1600, anchor: '06'.repeat(32), floorVersion: 1, head: '07'.repeat(32), headVersion: 1, chainDigest: '08'.repeat(32), relays: ['wss://one.example'] }, () => {});
+  /** Each call answers with the next of its list, the last one again and again; an `Error` is thrown. */
+  const inTurn = (...answers: unknown[]) => { let at = 0; return vi.fn(async () => { const answer = answers[Math.min(at++, answers.length - 1)]; if (answer instanceof Error) throw answer; return answer; }); };
+  const issued = { ok: true, ceremony: 'c', qr, expiresAt: 1600 }, bound = { kind: 'bound' };
+  const make = (over: { issue?: unknown[]; confirm?: unknown[]; packet?: unknown[]; send?: unknown[] }) => {
+    const core = { issueChildDeviceSetup: inTurn(...(over.issue ?? [issued])), acceptChildDeviceSetupHello: async () => ({ kind: 'candidate', words: ['one', 'two', 'three', 'four'] }),
+      confirmChildDeviceSetup: inTurn(...(over.confirm ?? [bound])), childDeviceSetupPacket: inTurn(...(over.packet ?? [childRetirementPacket()])), closeChildDeviceSetup: vi.fn(), authenticateRelay: vi.fn() };
+    const send = inTurn(...(over.send ?? [undefined]));
+    const source = createChildDeviceSetupSource(core as never, 'a'.repeat(64), { collect: (async ({ accept }: { accept(wire: string): Promise<void> }) => { await accept('test hello'); }) as never, send: send as never });
+    return { source, send, core, toWords: async () => { await source.start(); await vi.waitFor(() => expect(source.state.phase).toBe('words')); } };
+  };
+
+  it.each([
+    ['another tab writes', { ok: false, reason: 'not-writer' }, 'other-tab'], ['too many codes are open', { ok: false, reason: 'busy' }, 'busy'], ['the family is not at hand yet', { ok: false, reason: 'no-family' }, 'not-ready'],
+  ])('no code because %s: says that, not that this device never can, and Try again makes one', async (_what, refusal, why) => {
+    const { source } = make({ issue: [refusal, issued] });
+    await source.start();
+    expect(source.state).toMatchObject({ phase: 'not-started', why, qr: null });
+    await source.start();
+    await vi.waitFor(() => expect(source.state).toMatchObject({ phase: 'words', why: null }));
+    await source.close();
+  });
+  it('no code because the device failed: it does not stay on Loading', async () => {
+    const failure = new Error('the store failed'), { source } = make({ issue: [failure, issued] });
+    await expect(source.start()).rejects.toBe(failure);
+    expect(source.state).toMatchObject({ phase: 'not-started', why: 'not-ready' });
+    await source.start(); expect(source.state.phase).not.toBe('not-started');
+    await source.close();
+  });
+  it('a device that can never set one up is still told so', async () => {
+    const { source } = make({ issue: [{ ok: false, reason: 'no-root' }] });
+    await source.start(); expect(source.state).toMatchObject({ phase: 'refused', why: null });
+    await source.close();
+  });
+  it.each([
+    ['is refused for now', { kind: 'refused', reason: 'state-not-ready' }, 'not-ready'], ['is refused for another tab', { kind: 'refused', reason: 'not-writer' }, 'other-tab'], ['throws', new Error('the store failed'), 'not-ready'],
+  ])('a confirmation that %s can be made again, and then the data goes', async (_what, first, why) => {
+    const { source, send } = make({ confirm: [first, bound] });
+    try {
+      const h = source; await h.start(); await vi.waitFor(() => expect(h.state.phase).toBe('words'));
+      await h.confirm();
+      expect(h.state).toMatchObject({ phase: 'not-confirmed', why }); expect(send).not.toHaveBeenCalled();
+      await h.confirm();
+      expect(h.state).toMatchObject({ phase: 'sent', why: null }); expect(send).toHaveBeenCalledTimes(1);
+    } finally { await source.close(); }
+  });
+  it.each([
+    ['cannot be made yet', { kind: 'refused', reason: 'state-not-ready' }, 'not-prepared'], ['fails to be made', new Error('the store failed'), 'not-prepared'], ['is refused for another tab', { kind: 'refused', reason: 'not-writer' }, 'other-tab'],
+  ])('setup data that %s is not told as servers out of reach, and can be sent again', async (_what, first, why) => {
+    const { source, send, toWords } = make({ packet: [first, childRetirementPacket()] });
+    try {
+      await toWords(); await source.confirm();
+      expect(source.state).toMatchObject({ phase: 'send-failed', why }); expect(send).not.toHaveBeenCalled();
+      await source.send(); expect(source.state).toMatchObject({ phase: 'sent', why: null });
+    } finally { await source.close(); }
+  });
+  it('only a transport that failed is the servers', async () => {
+    const { source, toWords } = make({ send: [new Error('no quorum'), undefined] });
+    try {
+      await toWords(); await source.confirm(); expect(source.state).toMatchObject({ phase: 'send-failed', why: 'network' });
+      await source.send(); expect(source.state.phase).toBe('sent');
+    } finally { await source.close(); }
+  });
+  it.each([['recipient-not-bound', 'removed'], ['scope-too-large', 'too-large'], ['no-root', null]])('setup data refused for good (%s) ends the step in its own words', async (reason, why) => {
+    const { source, toWords } = make({ packet: [{ kind: 'refused', reason }] });
+    try { await toWords(); await source.confirm(); expect(source.state).toMatchObject({ phase: 'refused', why }); } finally { await source.close(); }
   });
 });

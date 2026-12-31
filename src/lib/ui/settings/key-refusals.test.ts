@@ -14,7 +14,7 @@ vi.mock('../shell/shell.svelte', () => ({
   shell: { editsHeld: false, db: null, storagePersisted: async () => true, snap: { profile: { id: 'p', person: 'person', device: 'device', role: 'guardian' }, session: null, sessionState: null, profiles: [] } },
 }));
 vi.mock('./local-state.svelte', () => ({
-  localSettingsState: () => ({ get snapshot() { return { ledger: { record: { storage: { mode: 2 } } }, records: [] }; }, get status() { return mocks.status; }, refresh: () => undefined }),
+  localSettingsState: () => ({ get snapshot() { return { ledger: { ownApart: new Set(), devices: new Map(), record: { storage: { mode: 2 }, guardians: [], devices: {} } }, records: [] }; }, get status() { return mocks.status; }, refresh: () => undefined }),
 }));
 vi.mock('./family-host.svelte', () => ({ familyHost: { waitingFor: () => null } }));
 vi.mock('../plan/clock.svelte', () => ({ liveClock: () => ({ value: { nowSec: 0, tz: 'UTC' } }) }));

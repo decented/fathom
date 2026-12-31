@@ -1,13 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fakeClock, fakeSigner } from '../../../test/fake-signer';
-import { scenario } from '../../../test/fixtures/scenario';
-import { sealedMeta } from '../../../test/sealed-meta';
-import { browserEndpointCodec } from '../platform/browser/sync-endpoint';
+import { fakeClock, fakeSigner, SignerRejected } from '../../../test/fake-signer';
+import { closeSessions, ENTRY, epochOf, RELABELLED, type RemovalWorld, removalWorld, wires } from '../../../test/fixtures/removal-world';
 import {
   deviceItemId,
   epochId,
-  epochIndexName,
-  epochKeyName,
   fromHex,
   itemKey,
   newDeviceKey,
@@ -19,8 +15,6 @@ import {
   rootKeyName,
   rootsIndexName,
   storeRoot,
-  tierKey,
-  utf8,
   verifySignedEvent,
   wireJson,
   type DeviceKey,
@@ -31,135 +25,32 @@ import { toHex } from '../core/bytes';
 import { readFactHeader } from '../core/crypto/fact-cipher';
 import { OpeningScope } from '../core/opening';
 import { buildDeviceSetupRoot, openDeviceSetupMessage } from '../core/sync/device-setup-message';
-import { readFactTags } from '../core/events/fact-event';
-import { inProcessLocks, insecureSeededRng, memoryKeyStore } from '../core/ports';
-import { openFathom } from '../core/session';
-import { memoryStore } from '../core/store/memory';
-import { META, outboxKeyOf, type Store } from '../core/store/store';
+import { insecureSeededRng } from '../core/ports';
+import { outboxKeyOf, type Store } from '../core/store/store';
 import { rerootNamingKey, rerootProofName } from '../core/sync/reroot-publication-evidence';
 import { decodeRerootLocksMarker, rerootLocksMarkerName } from '../core/sync/reroot-locks-marker';
 import { planOutbox } from '../core/sync/outbox';
 import type { SessionOutbox } from '../core/sync/outbox-session';
 import { localQueueView } from '../views';
 import type { Confirmation } from './confirm';
-import { beginRemoveDevice, currentCut, readDeviceRemoval, removableDevices, runRemoveDevice } from './device-removal';
+import { batchOwnRemoval, beginRemoveDevice, cancelRemoveDevice, currentCut, readDeviceRemoval, removableDevices, rootNamed, runRemoveDevice, stayingAgain, successorConfig, unbindsMe, unsignedForGood, waitsUnnamed, type DeviceRemovalProgress, type RerootStep } from './device-removal';
+import { lostRoots } from './settle-removal';
+import { removalNamedDevices, removedHere } from '../core/bindings/signer-only';
 import { routeDeviceWrap, routeIdentityWrap } from './wrap-router';
-import { rotateForRemovals } from './tier-rotation';
+import { currentRootOf, rotateForRemovals } from './tier-rotation';
+import { runListDevices } from './list-device';
 import { listHelloRoot } from './root-hello';
 import { DEVICE_REMOVAL_NAME, writeSealedJson } from './key-names';
-import type { ProfileRow } from './profiles';
+import { familyFact, latestRecordEvent, nextRecord, signRecord } from './records';
 import type { SessionHost } from './runtime-ports';
 
 // Removing one of this person's own devices (spec 02 §4, 04 §6; M4 plan Task 9), over real core sessions: Mum's phone removes Mum's laptop while Mum's tablet
 // remains. Test PINs are 123456 (none is needed here: the profiles are not locked).
 
-const sessions: Fathom[] = [];
-afterEach(async () => {
-  for (const f of sessions.splice(0)) await f.close();
-});
+afterEach(closeSessions);
 const signal = () => new AbortController().signal;
-const ENTRY = (n: number) => ({ type: 'entry' as const, item: n.toString(16).padStart(32, '0'), op: 'create' as const, set: { date: '2026-10-30', mode: 'write', text: `entry ${n}` } });
-
-/** U10: Dad's `private` tier id moved to a fresh id, and his old `private` id relabelled `Swimming club` (an audience name), by a record version Mum signs. */
-const RELABELLED = 'c5'.repeat(16);
-
-async function world(o: { who?: 'mum' | 'dad'; relabel?: boolean } = {}) {
-  const who = o.who ?? 'mum';
-  const phoneName = who === 'mum' ? 'mumPhone' : 'dadPhone';
-  const rng = insecureSeededRng('device-removal');
-  const laptop = newDeviceKey(rng), tablet = newDeviceKey(rng);
-  const s = scenario({ mumLaptop: { key: laptop, owner: who }, mumTablet: { key: tablet, owner: who } });
-  s.standardFamily();
-  // The phone binds the laptop and the tablet (02 §2: another of that adult's bound devices); the person's identity batches the phone's facts.
-  s.bindChild(phoneName, laptop);
-  s.bindChild(phoneName, tablet);
-  s.batch(phoneName);
-  // The laptop and the tablet each wrote something before the removal, batched by the person.
-  const laptopOld = s.fact(laptop, who, 'private', ENTRY(1));
-  s.batch(laptop);
-  s.fact(tablet, who, 'private', ENTRY(2));
-  s.batch(tablet);
-  const mum = s.fx.people[who].pubkey;
-  // A record version that lists the laptop and the tablet (the directory, 01 §3), so record fan-out has listed devices to choose between. Mum manages the family
-  // and her phone carries the version as the `family` fact (06 §4).
-  const v2 = JSON.parse(s.fx.recordEvents[1]!.content) as Record<string, unknown>;
-  const devices = { ...(v2['devices'] as Record<string, string[]>) };
-  devices[mum] = [s.fx.devices[phoneName].pubkey, laptop.pubkey, tablet.pubkey];
-  const v3 = s.fx.signAs('mum', { kind: 4464, created_at: 1_700_000_100, tags: [], content: JSON.stringify({ ...v2, version: 3, devices }) });
-  s.fact('mumPhone', 'mum', 'family', { type: 'family', item: s.fx.familyId, op: 'create', set: { record: JSON.parse(wireJson(v3)) as unknown } });
-  s.batch('mumPhone');
-  const records = [...s.fx.recordEvents, v3];
-  if (o.relabel) {
-    const dad = s.fx.vaults.dad;
-    const vaults = (v2['vaults'] as { pubkey: string; tiers: Record<string, string> }[]).map((v) => v.pubkey === dad.owner
-      ? { ...v, tiers: { private: RELABELLED, family: dad.tiers.family!, 'Swimming club': dad.tiers.private! } } : v);
-    const v4 = s.fx.signAs('mum', { kind: 4464, created_at: 1_700_000_200, tags: [], content: JSON.stringify({ ...v2, version: 4, devices, vaults }) });
-    s.fact('mumPhone', 'mum', 'family', { type: 'family', item: s.fx.familyId, op: 'edit', set: { record: JSON.parse(wireJson(v4)) as unknown } });
-    s.batch('mumPhone');
-    records.push(v4);
-  }
-  const clock = fakeClock(1_800_000_000_000);
-  const locks = inProcessLocks();
-
-  async function device(key: DeviceKey, name: string, as: 'mum' | 'dad' = who) {
-    const keyStore = memoryKeyStore(), store: Store = memoryStore(), person = s.fx.people[as].pubkey;
-    // Mum's devices hold her vault's root and, as a guardian's, every child's (04 §4); never Dad's.
-    for (const v of [s.fx.vaults[as], s.fx.vaults.sam, s.fx.vaults.ada]) {
-      const fp = rootFingerprint(v.root);
-      await keyStore.put(rootKeyName(v.vaultId, fp), fromHex(v.root, 32));
-      await keyStore.put(rootsIndexName(v.vaultId), utf8(JSON.stringify([fp])));
-    }
-    // Dad's devices delivered his family tier's epoch to Mum's (04 §5), so her devices read his device facts.
-    const other = s.fx.vaults[as === 'mum' ? 'dad' : 'mum'], otherEpoch = epochId(1, other.root), otherKey = tierKey(other.root, otherEpoch, other.tiers.family!);
-    await keyStore.put(epochKeyName(other.tiers.family!, otherEpoch), otherKey);
-    await keyStore.put(epochIndexName(other.tiers.family!), utf8(JSON.stringify([otherEpoch])));
-    const mine = s.events.filter((e) => e.pubkey === key.pubkey).map((e) => readFactTags(e)!.counter);
-    await store.commit({
-      events: { put: s.events.map((e) => ({ id: e.id, wire: wireJson(e), kind: e.kind, author: e.pubkey, v: readFactTags(e)?.tierId ?? null, c: readFactTags(e)?.counter ?? null, authored: e.pubkey === key.pubkey, storedAt: 1_800_000_000 })) },
-      meta: await sealedMeta(keyStore, { [META.anchor]: s.fx.people.mum.pubkey, [META.familyId]: s.fx.familyId, [META.records]: JSON.stringify(records.map(wireJson)), [META.counter]: String(Math.max(0, ...mine)) }),
-    });
-    const signer = fakeSigner({ key: s.fx.people[as].key, clock });
-    const deps = { store, keyStore, locks, device: key, person, signer, rng: insecureSeededRng(`session-${name}`), clock, outboxEndpoints: browserEndpointCodec, pause: async () => {}, closeWaitMs: 0, batchSaveHeld: () => control.batchHeld };
-    const f = await openFathom(deps);
-    sessions.push(f);
-    /** Close this session and open the profile again over the same database and KeyStore (a reload). */
-    const reopen = async (): Promise<Fathom> => {
-      await f.close();
-      const again = await openFathom(deps);
-      sessions.push(again);
-      return again;
-    };
-    const profile = { id: name, person, device: key.pubkey, role: 'guardian', name: as, colour: 'blue', lock: 'none', lockRequired: false, setup: null, cursor: 0 } as unknown as ProfileRow;
-    const host = { profile, fathom: () => f, store, keyStore, device: key, signer } as unknown as SessionHost;
-    return { f, store, keyStore, signer, host, key, reopen };
-  }
-
-  const phone = await device(s.fx.devices[phoneName], 'phone');
-  const lap = await device(laptop, 'laptop');
-  const tab = await device(tablet, 'tablet');
-  const confirms: Confirmation[] = [];
-  const control = { confirm: true, crashAt: null as string | null, batchHeld: false };
-  const ports = {
-    clock,
-    rng: insecureSeededRng('removal-flow'),
-    confirm: async (req: Confirmation) => {
-      confirms.push(req);
-      return control.confirm;
-    },
-    checkpoint: (point: string) => {
-      if (point === control.crashAt) {
-        control.crashAt = null;
-        throw new Error(`crash at ${point}`);
-      }
-    },
-    onError: () => undefined,
-  };
-  /** Every event the phone holds, as wire objects, for another device to receive (what the relays would carry). */
-  const phoneEvents = async () => (await phone.store.events()).map((r) => JSON.parse(r.wire) as unknown);
-  return { s, laptop, tablet, laptopOld, phone, lap, tab, ports, confirms, control, mum, phoneEvents, phoneKey: s.fx.devices[phoneName], device };
-}
-
-type World = Awaited<ReturnType<typeof world>>;
+const world = removalWorld;
+type World = RemovalWorld;
 
 async function removeLaptop(w: World) {
   expect(await beginRemoveDevice(w.phone.host, w.laptop.pubkey)).toEqual({ ok: true });
@@ -197,7 +88,6 @@ async function identityLocks(store: Store, signer: ReturnType<typeof fakeSigner>
 }
 
 /** The epoch a stored fact was sealed under (spec 04 §2 header). */
-const epochOf = (ev: VerifiedEvent): string => readFactHeader(ev.content).epochId;
 
 describe('removing one of this person\'s devices (spec 02 §4, 04 §6)', () => {
   it('removes the laptop at its last batch, re-roots Mum\'s and the children\'s vaults, and signs the record with the new fingerprints', async () => {
@@ -206,9 +96,9 @@ describe('removing one of this person\'s devices (spec 02 §4, 04 §6)', () => {
     const laptopChain = before.ledger.chainFor(w.laptop.pubkey, w.mum);
     expect(removableDevices(before, w.mum, w.s.fx.devices.mumPhone.pubkey)).toEqual([w.laptop.pubkey, w.tablet.pubkey].sort());
     expect(await removeLaptop(w)).toEqual({ status: 'done' });
-    expect(w.confirms).toEqual([{ kind: 'remove-device', name: 'Device', device: w.laptop.pubkey, npub: null }]); // The laptop has not said which session key is its own, so nothing is named (views/people.test.ts: `signetName`).
+    expect(w.confirms).toEqual([{ kind: 'remove-device', name: 'Device', device: w.laptop.pubkey, npub: null, unread: 'short', count: 0, since: expect.any(Number) }]); // Nothing here can read a relay, so the question says so. The laptop has not said which session key is its own, so nothing is named (views/people.test.ts: `signetName`).
     const snap = w.phone.f.snapshot()!;
-    expect(snap.ledger.devices.get(w.laptop.pubkey)).toMatchObject({ cut: `1:${laptopChain[0]!.eventId}`, by: 'device' });
+    expect(snap.ledger.devices.get(w.laptop.pubkey)).toMatchObject({ cut: `1:${laptopChain[0]!.eventId}`, by: 'identity' });
     expect(snap.ledger.devices.get(w.tablet.pubkey)?.cut).toBeNull();
     // The second batch at the end confirms the successor notes written after the removal's batch (03 §4: a batch covers them).
     const configs = [...snap.ledger.facts.values()].filter((f) => f.content.type === 'vault.config' && f.author === w.phoneKey.pubkey);
@@ -278,7 +168,7 @@ describe('removing one of this person\'s devices (spec 02 §4, 04 §6)', () => {
     expect(await removeLaptop(w)).toEqual({ status: 'done' });
     const snap = w.phone.f.snapshot()!, chain = snap.ledger.chainFor(w.laptop.pubkey, w.mum);
     expect(chain).toHaveLength(before.length + 1);
-    expect(snap.ledger.devices.get(w.laptop.pubkey)).toMatchObject({ cut: `${chain.length}:${chain.at(-1)!.eventId}`, by: 'device' });
+    expect(snap.ledger.devices.get(w.laptop.pubkey)).toMatchObject({ cut: `${chain.length}:${chain.at(-1)!.eventId}`, by: 'identity' });
   });
 
   // Goes round the facade: this is a raw session with `batchSaveHeld` set by hand, so it proves the `held` branch of the removal and nothing about whether a person can reach it. In the app a removal
@@ -550,6 +440,432 @@ describe('removing one of this person\'s devices (spec 02 §4, 04 §6)', () => {
     },
   );
 
+  describe('a batch made before the removal is saved first (02 §4, 03 §3)', () => {
+    /** An entry of the phone's, and a batch over it that is signed but not saved yet: the next request saves that one, whatever was written since. */
+    const olderBatch = async (w: World, n: number) => {
+      expect((await w.phone.host.fathom().save({ vaultOwner: w.mum, tierName: 'private', content: ENTRY(n) })).ok).toBe(true);
+      w.control.batchHeld = true;
+      expect((await w.phone.host.fathom().requestBatch())?.state).toBe('held');
+      w.control.batchHeld = false;
+    };
+    const reopened = async (w: World) => { const f = await w.phone.reopen(); w.phone.host.fathom = () => f; };
+    const roots = (w: World) => w.phone.host.fathom().snapshot()!.records.at(-1)!.vaults.find((e) => e.pubkey === w.mum)!.rootN;
+    /** In effect by this phone's own fact, which a batch covers, and not only by the identity's removal. */
+    const covered = (w: World, device: string) => [...w.phone.host.fathom().snapshot()!.ledger.facts.values()].some((f) => f.author === w.phone.key.pubkey && f.content.item === deviceItemId(device)
+      && (f.content.set?.['removal'] as { by?: string } | undefined)?.by === 'device' && f.batchN !== null);
+
+    it('with nothing missing: the removal asks for the next one, and is not called void', async () => {
+      const w = await world();
+      await olderBatch(w, 20);
+      expect(await removeLaptop(w)).toEqual({ status: 'done' });
+      expect([covered(w, w.laptop.pubkey), roots(w), w.confirms.length]).toEqual([true, 2, 1]);
+      expect(await readDeviceRemoval(w.phone.keyStore)).toBeNull();
+    });
+    it('with the app shut between the removal and its batch', async () => {
+      const w = await world();
+      await olderBatch(w, 20);
+      w.control.crashAt = 'remove-device:removal-saved';
+      expect(await removeLaptop(w)).toEqual({ status: 'refused', detail: 'setup-problem' });
+      await reopened(w);
+      expect((await readDeviceRemoval(w.phone.keyStore))?.confirmed).toBe(true);
+      expect(await runRemoveDevice(w.phone.host, w.ports, signal())).toEqual({ status: 'done' });
+      expect([covered(w, w.laptop.pubkey), roots(w), w.confirms.length]).toEqual([true, 2, 1]);
+    });
+    it('two removals one after the other: what the first left unconfirmed doesn\'t undo the second', async () => {
+      const w = await world(), hold = { ...w.ports, checkpoint: (point: string) => { if (point === 'remove-device:signed') w.control.batchHeld = true; } };
+      expect(await beginRemoveDevice(w.phone.host, w.laptop.pubkey)).toEqual({ ok: true });
+      expect(await runRemoveDevice(w.phone.host, hold, signal())).toEqual({ status: 'done' });
+      w.control.batchHeld = false;
+      expect(await beginRemoveDevice(w.phone.host, w.tablet.pubkey)).toEqual({ ok: true });
+      expect(await runRemoveDevice(w.phone.host, w.ports, signal())).toEqual({ status: 'done' });
+      expect([covered(w, w.laptop.pubkey), covered(w, w.tablet.pubkey), roots(w)]).toEqual([true, true, 3]);
+    });
+    it('a signed batch that could not be saved says nothing about the removal: it is kept and asked for again', async () => {
+      const w = await world(), f = w.phone.f, real = f.requestBatch.bind(f);
+      const answered = { ...f, requestBatch: async () => { w.control.batchHeld = true; const item = await real(); w.control.batchHeld = false; return item && { ...item, state: 'signed' as const }; } };
+      w.phone.host.fathom = () => answered;
+      expect(await removeLaptop(w)).toEqual({ status: 'waiting', cause: 'working' });
+      expect((await readDeviceRemoval(w.phone.keyStore))?.confirmed).toBe(true); expect(roots(w)).toBe(1);
+      w.phone.host.fathom = () => f;
+      expect(await runRemoveDevice(w.phone.host, w.ports, signal())).toEqual({ status: 'done' });
+    });
+  });
+
+  it('a vault\'s config that changes while its new root is being named is no refusal: the next run names it on what is there then', async () => {
+    const w = await world(), f = w.phone.f, real = f.saveMany.bind(f); let once = true;
+    w.phone.host.fathom = () => ({ ...f, saveMany: async (reqs, o) => { if (!o?.expectedItems || !once) return real(reqs, o); once = false; return { ok: false, reason: 'refused', detail: 'stale-item' }; } });
+    expect(await removeLaptop(w)).toEqual({ status: 'waiting', cause: 'working' });
+    expect(await runRemoveDevice(w.phone.host, w.ports, signal())).toEqual({ status: 'done' });
+    expect(f.snapshot()!.records.at(-1)!.vaults.find((e) => e.pubkey === w.mum)!.rootN).toBe(2); expect(w.confirms).toHaveLength(1);
+  });
+
+  it('batch after batch that leaves the removal out ends in a wait, and not in asking for ever', async () => {
+    let asked = 0;
+    const me = '1'.repeat(64), gone = '2'.repeat(64), person = '3'.repeat(64), removal = { id: 'r', author: me, batchN: null, content: { type: 'device', set: { removal: { cut: '0', by: 'device' } } } };
+    const snap = () => ({ model: { items: new Map([[itemKey(person, deviceItemId(gone), 'device'), { result: { state: { factIds: ['r'] } } }]]) }, ledger: { facts: new Map([['r', removal]]), chainFor: () => Array.from({ length: asked }) } });
+    const host = { profile: { person }, device: { pubkey: me }, fathom: () => ({ writable: true, snapshot: snap, requestBatch: async () => { asked++; return { state: 'signed' }; } }) } as unknown as SessionHost;
+    expect(await batchOwnRemoval(host, person, gone, signal())).toEqual({ status: 'waiting', cause: 'working' });
+    expect(asked).toBe(20);
+  });
+
+  describe('the removal by the person\'s identity (02 §4, 04 §6)', () => {
+    /** The epochs under which `store` holds the identity's removal of `device`, beside those the facts binding it lie under. */
+    const lies = async (w: World, device: string) => {
+      const opened = w.phone.f.snapshot()!.ledger.openedContent, signed: string[] = [], bound: string[] = [];
+      for (const r of await w.phone.store.events()) {
+        const c = opened.get(r.id);
+        if (c?.type !== 'device' || c.item !== deviceItemId(device)) continue;
+        const epoch = readFactHeader((JSON.parse(r.wire) as { content: string }).content).epochId;
+        if (c.op === 'create') bound.push(epoch); else if ((c.set?.['removal'] as { by?: string } | undefined)?.by === 'identity') signed.push(epoch);
+      }
+      return { signed: signed.sort(), bound: [...new Set(bound)].sort() };
+    };
+    const by = (w: World, device: string) => w.phone.f.snapshot()!.ledger.devices.get(device)?.by;
+    const signs4469 = (w: World, answer: { yes: boolean }) => { const signer = w.phone.signer as { signEvent(t: { kind: number }): Promise<unknown> }, real = signer.signEvent.bind(signer);
+      signer.signEvent = async (t) => { if (t.kind === 4469 && !answer.yes) throw new SignerRejected('no'); return real(t); }; };
+    /** The laptop removes the tablet, and the phone reads it. */
+    const laptopRemovesTablet = async (w: World, batch = true) => {
+      const r = await w.lap.f.save({ vaultOwner: w.mum, tierName: 'family', content: { type: 'device', item: deviceItemId(w.tablet.pubkey), op: 'edit', set: { removal: { cut: currentCut(w.lap.f.snapshot()!, w.tablet.pubkey, w.mum), by: 'device' } } } });
+      expect(r.ok).toBe(true); if (batch) expect((await w.lap.f.requestBatch())?.state).toBe('signed');
+      await w.phone.f.receive((await w.lap.store.events()).map((x) => JSON.parse(x.wire) as unknown));
+    };
+
+    it('lies under the epoch the device was bound under, also when that is an old root\'s by then', async () => {
+      const w = await world();
+      expect(await removeLaptop(w)).toEqual({ status: 'done' });
+      const first = await lies(w, w.laptop.pubkey);
+      expect(first.signed).toEqual(first.bound); expect(by(w, w.laptop.pubkey)).toBe('identity');
+      expect(await beginRemoveDevice(w.phone.host, w.tablet.pubkey)).toEqual({ ok: true });
+      expect(await runRemoveDevice(w.phone.host, w.ports, signal())).toEqual({ status: 'done' });
+      expect(await lies(w, w.tablet.pubkey)).toEqual(first);
+      expect(await w.phone.f.removalReadable(w.tablet.pubkey, w.mum)).toBe(true);
+    });
+    it('without it the new keys are made all the same, and the removal is not finished until it is there', async () => {
+      const w = await world(), answer = { yes: false }; signs4469(w, answer);
+      expect(await removeLaptop(w)).toEqual({ status: 'refused', detail: 'removal-not-signed' });
+      expect(w.phone.f.snapshot()!.records.at(-1)!.vaults.find((e) => e.pubkey === w.mum)!.rootN).toBe(2);
+      expect(await w.phone.f.removalReadable(w.laptop.pubkey, w.mum)).toBe(false);
+      expect(await readDeviceRemoval(w.phone.keyStore)).not.toBeNull();
+      answer.yes = true;
+      expect(await runRemoveDevice(w.phone.host, w.ports, signal())).toEqual({ status: 'done' });
+      expect(await readDeviceRemoval(w.phone.keyStore)).toBeNull(); expect(by(w, w.laptop.pubkey)).toBe('identity');
+      expect(w.confirms).toHaveLength(1);
+    });
+    /** The laptop, or the tablet, names a newer root of a vault, which the phone hasn't got. */
+    const movesTo = async (w: World, owner: string, fp: string, by: { f: Fathom } = w.lap) => { const snap = by.f.snapshot()!; return by.f.saveMany([successorConfig(snap, snap.records.at(-1)!.vaults.find((v) => v.pubkey === owner)!, fp, 2, '2026-01-01T00:00:00.000Z').req]); };
+    it.each([['the app was closed and opened again', true], ['the app stays open', false]] as const)('is asked for, and kept, also when nothing can be saved in the vault: the page says so and the rest, the record too, follows by itself once the root is here (%s)', async (_name, closed) => {
+      const w = await world(), asked: number[] = [], waits: unknown[] = [], signer = w.phone.signer as { signEvent(t: { kind: number }): Promise<unknown> }, real = signer.signEvent.bind(signer);
+      signer.signEvent = async (t) => { asked.push(t.kind); return real(t); };
+      // The tablet moved the vault to a root the phone hasn't got yet.
+      const vault = w.s.fx.vaults.mum, root = 'e7'.repeat(32), fp = rootFingerprint(root);
+      expect((await movesTo(w, w.mum, fp, w.tab)).ok).toBe(true);
+      await w.phone.f.receive((await w.tab.store.events()).map((x) => JSON.parse(x.wire) as unknown));
+      const ports = { ...w.ports, waits: (_device: string, wait: unknown) => void waits.push(wait) };
+      expect(await beginRemoveDevice(w.phone.host, w.laptop.pubkey)).toEqual({ ok: true }); const before = asked.length;
+      for (let run = 0; run < 3; run++) expect(await runRemoveDevice(w.phone.host, ports, signal())).toEqual({ status: 'waiting', cause: 'working' });
+      expect(asked.slice(before).filter((kind) => kind === 4469)).toHaveLength(1); expect(waits.at(-1)).toEqual({ kind: 'keys', names: [''] });
+      const { cut, vaults } = (await readDeviceRemoval(w.phone.keyStore))!, recorded = (f: Fathom) => f.snapshot()!.records.at(-1)!.vaults, sam = w.s.fx.people.sam.pubkey, made = vaults.find((v) => v.owner === sam)!.fp;
+      // The children's vaults have their new roots, and the record names them once it can be saved, in Mum's own vault.
+      expect(vaults.map((v) => v.configured).sort()).toEqual([false, true, true]); expect(recorded(w.phone.f).filter((v) => v.pubkey !== w.s.fx.people.dad.pubkey).map((v) => v.rootN)).toEqual([1, 1, 1]);
+      // The root comes in: by itself, and at the same cut.
+      await storeRoot(w.phone.keyStore, vault.vaultId, root);
+      const f = closed ? await w.phone.reopen() : w.phone.f; (w.phone.host as { fathom: () => Fathom }).fathom = () => f;
+      expect(await runRemoveDevice(w.phone.host, ports, signal())).toEqual({ status: 'done' });
+      expect(f.snapshot()!.ledger.identityCuts(w.laptop.pubkey, w.mum)).toEqual([cut]);
+      expect(asked.filter((kind) => kind === 4469)).toHaveLength(1); expect(w.confirms).toHaveLength(1);
+      expect(recorded(f).find((e) => e.pubkey === w.mum)!.rootN).toBe(3); expect(recorded(f).find((e) => e.pubkey === sam)).toMatchObject({ rootFp: made, rootN: 2 });
+    });
+    it('where the removed device itself named the missing root after the cut, and that root never comes, the identity\'s own removal holds as soon as it is signed: the root from before is followed by the next', async () => {
+      const w = await world(), fp = rootFingerprint('e7'.repeat(32)), asked: number[] = [], waits: unknown[] = [];
+      const signer = w.phone.signer as { signEvent(t: { kind: number }): Promise<unknown> }, real = signer.signEvent.bind(signer); signer.signEvent = async (t) => { asked.push(t.kind); return real(t); };
+      expect((await movesTo(w, w.mum, fp)).ok).toBe(true);
+      await w.phone.f.receive((await w.lap.store.events()).map((x) => JSON.parse(x.wire) as unknown));
+      // Under that root nothing can be saved here, a removal neither: what the identity signs can only be kept by itself (02 §4 "Kept removals").
+      expect(await w.phone.f.save({ vaultOwner: w.mum, tierName: 'private', content: ENTRY(9) })).toMatchObject({ ok: false, reason: 'no-key' });
+      const cut = currentCut(w.phone.f.snapshot()!, w.laptop.pubkey, w.mum), ports = { ...w.ports, waits: (_device: string, wait: unknown) => void waits.push(wait) };
+      expect(await beginRemoveDevice(w.phone.host, w.laptop.pubkey)).toEqual({ ok: true });
+      expect(await runRemoveDevice(w.phone.host, ports, signal())).toEqual({ status: 'done' }); expect(waits.filter((wait) => wait !== null)).toEqual([]);
+      const snap = w.phone.f.snapshot()!, own = snap.records.at(-1)!.vaults.find((e) => e.pubkey === w.mum)!;
+      expect(w.phone.f.keptRemovals()).toHaveLength(1); expect(by(w, w.laptop.pubkey)).toBe('identity'); expect(snap.ledger.identityCuts(w.laptop.pubkey, w.mum)).toEqual([cut]);
+      expect(asked.filter((kind) => kind === 4469)).toHaveLength(1); expect(w.confirms).toHaveLength(1);
+      expect(own.rootN).toBe(2); expect(own.rootFp).not.toBe(fp);
+      expect(await w.phone.f.removalReadable(w.laptop.pubkey, w.mum)).toBe(true);
+      expect((await w.phone.f.save({ vaultOwner: w.mum, tierName: 'private', content: ENTRY(9) })).ok).toBe(true);
+    });
+    it.each(['an entry', 'an entry, and a batch over it'])('where this device itself wrote %s under a root that the removed one named after the cut, the removal goes on all the same, and what was written stays stored', async (what) => {
+      const w = await world(), root = 'e7'.repeat(32), fp = rootFingerprint(root), waits: unknown[] = [];
+      expect((await movesTo(w, w.mum, fp)).ok).toBe(true);
+      await w.phone.f.receive((await w.lap.store.events()).map((x) => JSON.parse(x.wire) as unknown));
+      await storeRoot(w.phone.keyStore, w.s.fx.vaults.mum.vaultId, root);
+      const f = await w.phone.reopen(); w.phone.host.fathom = () => f; w.phone.f = f;
+      const own = await f.save({ vaultOwner: w.mum, tierName: 'private', content: ENTRY(9) });
+      expect(own.ok).toBe(true); const id = own.ok ? own.event.id : '', wire = async () => (await w.phone.store.events()).find((r) => r.id === id)?.wire;
+      expect(readFactHeader((JSON.parse((await wire())!) as { content: string }).content).epochId).toContain(fp.slice(0, 8));
+      if (what.includes('batch')) expect((await f.requestBatch())?.state).toBe('signed');
+      const ports = { ...w.ports, waits: (_device: string, wait: unknown) => void waits.push(wait) }, was = await wire();
+      expect(await beginRemoveDevice(w.phone.host, w.laptop.pubkey)).toEqual({ ok: true });
+      expect(await runRemoveDevice(w.phone.host, ports, signal())).toEqual({ status: 'done' }); expect(waits.filter((wait) => wait !== null)).toEqual([]);
+      const vault = f.snapshot()!.records.at(-1)!.vaults.find((e) => e.pubkey === w.mum)!;
+      expect(by(w, w.laptop.pubkey)).toBe('identity'); expect(f.keptRemovals()).toHaveLength(1); expect(w.confirms).toHaveLength(1);
+      expect(vault.rootN).toBe(2); expect(vault.rootFp).not.toBe(fp);
+      expect(await wire()).toBe(was);
+      expect((await f.save({ vaultOwner: w.mum, tierName: 'private', content: ENTRY(10) })).ok).toBe(true);
+      expect((await f.requestBatch())?.state).toBe('signed');
+    });
+    it('isn\'t asked for ahead of this device\'s own removal where that would leave this device bound to nobody (02 §4 rule 5)', () => {
+      const [me, gone, between] = ['1', '2', '3'].map((c) => c.repeat(64)) as [string, string, string];
+      const at = (binds: Record<string, { by: string; n: number | null }>) => ({ ledger: { devices: new Map(Object.keys(binds).map((d) => [d, { bindingFactId: `f${d}` }])),
+        facts: new Map(Object.entries(binds).map(([d, b]) => [`f${d}`, { author: b.by, batchN: b.n }])) } }) as unknown as Parameters<typeof unbindsMe>[0];
+      const says = (binds: Record<string, { by: string; n: number | null }>) => unbindsMe(at(binds), me, gone, `4:${'a'.repeat(64)}`), self = { by: gone, n: 1 };
+      expect([says({ [me]: { by: me, n: 1 }, [gone]: self }), says({ [me]: { by: gone, n: 4 }, [gone]: self })]).toEqual([false, false]);
+      expect([says({ [me]: { by: gone, n: null }, [gone]: self }), says({ [me]: { by: gone, n: 5 }, [gone]: self })]).toEqual([true, true]);
+      expect(says({ [me]: { by: between, n: 2 }, [between]: { by: gone, n: 5 }, [gone]: self })).toBe(true);
+    });
+    it('a vault whose newest root isn\'t here waits alone, also after a no in My Signet: the others get theirs, nobody is asked again, and it goes on by itself', async () => {
+      const w = await world(), answer = { yes: false }, asked: number[] = [], waits: unknown[] = []; signs4469(w, answer);
+      const signer = w.phone.signer as { signEvent(t: { kind: number }): Promise<unknown> }, real = signer.signEvent.bind(signer); signer.signEvent = async (t) => { asked.push(t.kind); return real(t); };
+      const vault = w.s.fx.vaults.sam, root = 'e7'.repeat(32), fp = rootFingerprint(root), sam = w.s.fx.people.sam.pubkey;
+      expect((await movesTo(w, sam, fp, w.tab)).ok).toBe(true);
+      expect((await w.tab.f.requestBatch())?.state).toBe('signed'); await w.phone.f.receive((await w.tab.store.events()).map((x) => JSON.parse(x.wire) as unknown));
+      const ports = { ...w.ports, waits: (_device: string, wait: unknown) => void waits.push(wait) }, rootN = (owner: string) => w.phone.f.snapshot()!.records.at(-1)!.vaults.find((e) => e.pubkey === owner)!.rootN;
+      expect(await beginRemoveDevice(w.phone.host, w.laptop.pubkey)).toEqual({ ok: true });
+      for (let run = 0; run < 3; run++) expect(await runRemoveDevice(w.phone.host, ports, signal())).toEqual({ status: 'waiting', cause: 'working' });
+      expect(waits.at(-1)).toEqual({ kind: 'keys', names: ['Sam'] }); expect(asked.filter((kind) => kind === 4469)).toHaveLength(1); expect([rootN(w.mum), rootN(sam)]).toEqual([2, 1]);
+      await storeRoot(w.phone.keyStore, vault.vaultId, root); const f = await w.phone.reopen(); (w.phone.host as { fathom: () => Fathom }).fathom = () => f; (w.phone as { f: Fathom }).f = f;
+      expect(await runRemoveDevice(w.phone.host, ports, signal())).toEqual({ status: 'refused', detail: 'removal-not-signed' }); expect(waits.at(-1)).toBeNull(); expect(rootN(sam)).toBe(3);
+      answer.yes = true; expect(await runRemoveDevice(w.phone.host, ports, signal())).toEqual({ status: 'done' });
+    });
+    /** The laptop's removal by the phone as an earlier version finished it: its own, in a batch, with a new number for the vault's root, and nothing by the identity or about what the laptop had removed. */
+    const removedByEarlierVersion = async (w: World) => {
+      const r = await w.phone.f.save({ vaultOwner: w.mum, tierName: 'family', content: { type: 'device', item: deviceItemId(w.laptop.pubkey), op: 'edit', set: { removal: { cut: currentCut(w.phone.f.snapshot()!, w.laptop.pubkey, w.mum), by: 'device' } } } }); expect(r.ok).toBe(true); expect((await w.phone.f.requestBatch())?.state).toBe('signed');
+      const vault = w.phone.f.snapshot()!.records.at(-1)!.vaults.find((v) => v.pubkey === w.mum)!; expect((await w.phone.f.saveMany([successorConfig(w.phone.f.snapshot()!, vault, vault.rootFp, 2, '2026-01-01T00:00:00.000Z').req])).ok).toBe(true);
+    };
+    it('one an earlier version finished without it is signed from its row later: only that is asked for, and no key changes', async () => {
+      const w = await world(), answer = { yes: false }; signs4469(w, answer); await laptopRemovesTablet(w);
+      await removedByEarlierVersion(w);
+      const snap = () => w.phone.f.snapshot()!, roots = () => snap().records.at(-1)!.vaults.map((v) => v.rootFp), before = roots(), cut = snap().ledger.devices.get(w.laptop.pubkey)!.cut!;
+      expect(unsignedForGood(snap(), w.mum, w.laptop.pubkey)).toBe(true);
+      await w.phone.keyStore.delete(rootsIndexName(w.s.fx.vaults.ada.vaultId)); // a child's root that isn't here holds up nothing: no key changes
+      expect(await beginRemoveDevice(w.phone.host, w.laptop.pubkey)).toEqual({ ok: true }); answer.yes = true;
+      expect(await runRemoveDevice(w.phone.host, w.ports, signal())).toEqual({ status: 'done' });
+      expect(w.confirms.at(-1)).toMatchObject({ kind: 'remove-device', device: w.laptop.pubkey, signOnly: true, count: 0, stay: [{ device: w.tablet.pubkey }] });
+      expect(snap().ledger.identityCuts(w.laptop.pubkey, w.mum)).toEqual([cut]); expect(by(w, w.tablet.pubkey)).toBe('identity'); expect(roots()).toEqual(before);
+      expect(unsignedForGood(snap(), w.mum, w.laptop.pubkey)).toBe(false); expect(await beginRemoveDevice(w.phone.host, w.laptop.pubkey)).toEqual({ ok: false, reason: 'already-removed' });
+    });
+    it('a device only the removed one had removed is named in the question and stays removed', async () => {
+      const w = await world(); await laptopRemovesTablet(w);
+      expect(by(w, w.tablet.pubkey)).toBe('device');
+      expect(await removeLaptop(w)).toEqual({ status: 'done' });
+      expect(w.confirms.at(-1)).toMatchObject({ kind: 'remove-device', device: w.laptop.pubkey, stay: [{ device: w.tablet.pubkey }] });
+      expect({ laptop: by(w, w.laptop.pubkey), tablet: by(w, w.tablet.pubkey) }).toEqual({ laptop: 'identity', tablet: 'identity' });
+    });
+    it('so does one that such a device had removed before', async () => {
+      const w = await world(), other = newDeviceKey(insecureSeededRng('one more')), saved = async (from: World['phone'], set: object, op: 'create' | 'edit') => {
+        expect((await from.f.save({ vaultOwner: w.mum, tierName: 'family', content: { type: 'device', item: deviceItemId(other.pubkey), op, set } as never })).ok).toBe(true); expect((await from.f.requestBatch())?.state).toBe('signed');
+        for (const to of [w.phone, w.lap, w.tab]) if (to !== from) await to.f.receive((await from.store.events()).map((x) => JSON.parse(x.wire) as unknown)); };
+      await saved(w.phone, { device: other.pubkey, label: 'Device', platform: 'web' }, 'create'); await saved(w.tab, { removal: { cut: '0', by: 'device' } }, 'edit'); await laptopRemovesTablet(w); expect(by(w, other.pubkey)).toBe('device');
+      expect(await removeLaptop(w)).toEqual({ status: 'done' });
+      expect((w.confirms.at(-1) as unknown as { stay: { device: string }[] }).stay.map((d) => d.device)).toEqual([w.tablet.pubkey, other.pubkey].sort()); expect([by(w, w.tablet.pubkey), by(w, other.pubkey)]).toEqual(['identity', 'identity']);
+    });
+    it('a removal by the removed device that no batch it keeps covers is neither named nor signed, and stays cancelled', async () => {
+      const w = await world(); await laptopRemovesTablet(w, false);
+      expect(await removeLaptop(w)).toEqual({ status: 'done' });
+      expect(w.confirms.at(-1)).not.toHaveProperty('stay');
+      expect(w.phone.f.snapshot()!.ledger.devices.get(w.tablet.pubkey)?.cut).toBeNull();
+    });
+    describe('what the removed device had removed stays removed, whatever My Signet answers', () => {
+      type Answer = 'yes' | 'no' | 'silent';
+      /** What My Signet answers for each device, and what it is asked for, in order: a device's name, or the kind. */
+      const answers = (w: World, says: Record<string, Answer>, names: Record<string, string> = {}) => {
+        const asked: string[] = [], of: Record<string, string> = { [w.laptop.pubkey]: 'laptop', [w.tablet.pubkey]: 'tablet', ...names }, at: { do: ((name: string) => void) | null } = { do: null };
+        const signer = w.phone.signer as unknown as { signEvent(t: { kind: number; tags: string[][] }): Promise<unknown> }, real = signer.signEvent.bind(signer);
+        signer.signEvent = async (t) => {
+          const name = t.kind === 4469 ? of[t.tags.find((x) => x[0] === 'p')![1]!]! : String(t.kind); asked.push(name); at.do?.(name);
+          if (says[name] === 'no') throw new SignerRejected('no'); if (says[name] === 'silent') throw Object.assign(new Error('no answer'), { name: 'TimeoutError' });
+          return real(t);
+        };
+        return { asked, at, removals: () => asked.filter((name) => !/^\d/.test(name)).sort() };
+      };
+      const current = (w: World) => w.phone.f.snapshot()!, on = (w: World, device: string) => by(w, device) ?? 'live';
+      /** The phone's own removals of a device, and whether a batch covers them. */
+      const own = (w: World, device: string, owner = w.mum) => [...current(w).ledger.facts.values()].filter((f) => f.author === w.phoneKey.pubkey && f.vaultOwner === owner && f.content.type === 'device' && f.content.item === deviceItemId(device) && f.content.set?.['removal'] !== undefined).map((f) => f.batchN !== null);
+      const again = (w: World, ports: World['ports'] = w.ports) => runRemoveDevice(w.phone.host, ports, signal());
+      /** The phone's app is closed and opened again. */
+      const reopened = async (w: World) => { await w.phone.f.close(); const f = await w.phone.reopen(); w.phone.host.fathom = () => f; w.phone.f = f; };
+      /** The tablet is handed all the phone holds, as a relay would, and is asked for the current root of Mum's vault and for what the phone writes next. */
+      const tabletGets = async (w: World) => {
+        expect((await w.phone.f.save({ vaultOwner: w.mum, tierName: 'private', content: ENTRY(9) })).ok).toBe(true); const vault = current(w).records.at(-1)!.vaults.find((v) => v.pubkey === w.mum)!;
+        const wraps = async () => { for (const r of await w.phone.store.events()) if (r.kind === 1059) await w.tab.f.acceptDeviceRootEnvelope(r.wire).catch(() => null); };
+        await wraps(); await w.tab.f.receive(await w.phoneEvents()); await wraps();
+        return { roots: (await rootDeliveries(w.phone.store, w.tablet)).length, holds: await w.tab.f.holdsRoot(vault.vaultId, vault.rootFp), reads: [...w.tab.f.snapshot()!.model.items.values()].some((x) => x.item === ENTRY(9).item) };
+      };
+      const NOTHING = { roots: 0, holds: false, reads: false };
+
+      it.each([['signs both', 'yes'], ['says no to the second', 'no'], ['doesn\'t answer for the second', 'silent']] as const)('My Signet %s', async (_name, second) => {
+        const w = await world(), says: Record<string, Answer> = { tablet: second }, signer = answers(w, says); await laptopRemovesTablet(w);
+        const cut = current(w).ledger.devices.get(w.tablet.pubkey)!.cut; let before: unknown = null;
+        signer.at.do = (name) => { if (name === 'laptop' && before === null) before = own(w, w.tablet.pubkey); };
+        const first = await removeLaptop(w);
+        expect(before, 'the phone had removed it itself, in a batch, before anybody was asked').toEqual([true]);
+        expect(first).toEqual(second === 'yes' ? { status: 'done' } : second === 'no' ? { status: 'refused', detail: 'stay-not-signed' } : { status: 'waiting', cause: 'signer' });
+        expect({ laptop: on(w, w.laptop.pubkey), tablet: on(w, w.tablet.pubkey), cut: current(w).ledger.devices.get(w.tablet.pubkey)!.cut }).toEqual({ laptop: 'identity', tablet: second === 'yes' ? 'identity' : 'device', cut });
+        expect(current(w).records.at(-1)!.vaults.find((v) => v.pubkey === w.mum)!.rootN, 'the new keys wait for nobody').toBe(2);
+        expect((await rootDeliveries(w.phone.store, w.tablet)).length).toBe(0);
+        if (second !== 'yes') {
+          expect((await readDeviceRemoval(w.phone.keyStore))!.stay).toEqual([{ device: w.tablet.pubkey, person: w.mum, cut }]);
+          says['tablet'] = 'yes'; await w.ports.clock.advance(301_000); expect(await again(w)).toEqual({ status: 'done' });
+        }
+        expect(await readDeviceRemoval(w.phone.keyStore)).toBeNull(); expect(on(w, w.tablet.pubkey)).toBe('identity'); expect(current(w).ledger.identityCuts(w.tablet.pubkey, w.mum)).toEqual([cut]);
+        expect(await tabletGets(w)).toEqual(NOTHING); expect(w.confirms).toHaveLength(1);
+        expect(signer.removals()).toEqual(second === 'yes' ? ['laptop', 'tablet'] : ['laptop', 'tablet', 'tablet']);
+      });
+      it('of two such devices one is signed and the other refused: only the other is asked for again', async () => {
+        const spare = newDeviceKey(insecureSeededRng('a third')), w = await world({ spare }), says: Record<string, Answer> = { spare: 'no' }, signer = answers(w, says, { [spare.pubkey]: 'spare' });
+        const r = await w.lap.f.save({ vaultOwner: w.mum, tierName: 'family', content: { type: 'device', item: deviceItemId(spare.pubkey), op: 'edit', set: { removal: { cut: '0', by: 'device' } } } }); expect(r.ok).toBe(true); await laptopRemovesTablet(w);
+        expect(await removeLaptop(w)).toEqual({ status: 'refused', detail: 'stay-not-signed' });
+        expect([on(w, w.laptop.pubkey), on(w, w.tablet.pubkey), on(w, spare.pubkey)]).toEqual(['identity', 'identity', 'device']);
+        says['spare'] = 'yes'; expect(await again(w)).toEqual({ status: 'done' }); expect(on(w, spare.pubkey)).toBe('identity');
+        expect(signer.removals()).toEqual(['laptop', 'spare', 'spare', 'tablet']); expect(await tabletGets(w)).toEqual(NOTHING); expect(await rootDeliveries(w.phone.store, spare)).toEqual([]);
+      });
+      it('what was refused isn\'t asked for again while the first one\'s answer is still awaited', async () => {
+        const w = await world(), says: Record<string, Answer> = { laptop: 'silent', tablet: 'no' }, signer = answers(w, says); await laptopRemovesTablet(w);
+        expect(await removeLaptop(w)).toEqual({ status: 'waiting', cause: 'signer' });
+        for (let run = 0; run < 2; run++) { await w.ports.clock.advance(301_000); expect(await again(w)).toEqual({ status: 'waiting', cause: 'signer' }); }
+        expect(signer.removals()).toEqual(['laptop', 'laptop', 'laptop', 'tablet']); expect(on(w, w.tablet.pubkey)).toBe('device');
+        says['laptop'] = 'yes'; await w.ports.clock.advance(301_000); expect(await again(w)).toEqual({ status: 'refused', detail: 'stay-not-signed' }); expect(signer.removals().filter((x) => x === 'tablet')).toHaveLength(1);
+        says['tablet'] = 'yes'; expect(await again(w)).toEqual({ status: 'done' }); expect(await tabletGets(w)).toEqual(NOTHING);
+      });
+      it.each(['confirmed', 'stay-saved', 'removal-saved', 'signed', 'root-stored', 'locked', 'configured', 'record'])('the app is closed after the step "%s": it stays removed all the way', async (step) => {
+        const w = await world(), says: Record<string, Answer> = { tablet: 'no' }; answers(w, says); await laptopRemovesTablet(w);
+        w.control.crashAt = `remove-device:${step}`; expect(await removeLaptop(w)).toEqual({ status: 'refused', detail: 'setup-problem' }); expect(on(w, w.tablet.pubkey)).toBe('device');
+        await reopened(w); expect(on(w, w.tablet.pubkey)).toBe('device'); expect(await again(w)).toEqual({ status: 'refused', detail: 'stay-not-signed' });
+        expect([on(w, w.laptop.pubkey), on(w, w.tablet.pubkey)]).toEqual(['identity', 'device']); await reopened(w);
+        says['tablet'] = 'yes'; expect(await again(w)).toEqual({ status: 'done' }); expect(on(w, w.tablet.pubkey)).toBe('identity'); expect(await tabletGets(w)).toEqual(NOTHING); expect(w.confirms).toHaveLength(1);
+      });
+      it('where the removed device itself named the vault\'s newest root after its cut, the phone\'s own removal follows once the first one is signed', async () => {
+        const w = await world(), says: Record<string, Answer> = { tablet: 'no' }, fp = rootFingerprint('e7'.repeat(32)); answers(w, says); await laptopRemovesTablet(w);
+        expect((await movesTo(w, w.mum, fp)).ok).toBe(true); await w.phone.f.receive((await w.lap.store.events()).map((x) => JSON.parse(x.wire) as unknown));
+        expect(await removeLaptop(w)).toEqual({ status: 'refused', detail: 'stay-not-signed' });
+        expect([on(w, w.laptop.pubkey), on(w, w.tablet.pubkey), own(w, w.tablet.pubkey)]).toEqual(['identity', 'device', [true]]);
+        says['tablet'] = 'yes'; expect(await again(w)).toEqual({ status: 'done' }); expect(on(w, w.tablet.pubkey)).toBe('identity'); expect(await tabletGets(w)).toEqual(NOTHING);
+      });
+      it('a child\'s device that this person\'s identity can\'t sign for: the removal isn\'t finished before a batch covers this device\'s own', async () => {
+        const w = await world({ noLink: [['sam', 'mum']] }), says: Record<string, Answer> = {}, sams = w.s.fx.devices.samPhone.pubkey, sam = w.s.fx.people.sam.pubkey, signer = answers(w, says, { [sams]: 'sams' });
+        expect((await w.lap.f.save({ vaultOwner: sam, tierName: 'own', content: { type: 'device', item: deviceItemId(sams), op: 'edit', set: { removal: { cut: '0', by: 'device' } } } })).ok).toBe(true); expect((await w.lap.f.requestBatch())?.state).toBe('signed');
+        // The laptop's own last root of Mum's vault goes with its cut, so the identity's removal of the laptop comes first, and holds; no batch is signed meanwhile.
+        expect((await movesTo(w, w.mum, rootFingerprint('e7'.repeat(32)))).ok).toBe(true); await w.phone.f.receive((await w.lap.store.events()).map((x) => JSON.parse(x.wire) as unknown)); expect(on(w, sams)).toBe('device'); says['4461'] = 'no';
+        for (let run = 0; run < 2; run++) expect(await (run === 0 ? removeLaptop(w) : again(w))).toEqual({ status: 'refused', detail: 'removal-batch-refused' });
+        expect([on(w, w.laptop.pubkey), own(w, sams, sam), (await readDeviceRemoval(w.phone.keyStore))!.stay.map((d) => d.device), removalNamedDevices(current(w).ledger).has(sams)]).toEqual(['identity', [false], [sams], true]);
+        // A refused batch is asked for again only when the person asks (03 §3).
+        delete says['4461']; expect((await w.phone.f.retryBatch())?.state).toBe('signed'); expect(await again(w)).toEqual({ status: 'done' }); expect([on(w, sams), own(w, sams, sam)]).toEqual(['device', [true]]); expect(signer.removals()).toEqual(['laptop']);
+      });
+      describe('where nothing can be saved in the vault just now', () => {
+        /** A third device of Mum's named a newer root of her vault, which hasn't reached the phone yet. My Signet signs the laptop's removal and says no to the tablet's. */
+        const unsaveable = async (o: { unheld?: true } = {}) => {
+          const spare = newDeviceKey(insecureSeededRng('a third')), w = await world({ spare }), third = await w.device(spare, 'spare'), says: Record<string, Answer> = { tablet: 'no' }, signer = answers(w, says), root = 'e7'.repeat(32), vault = w.s.fx.vaults.mum; await laptopRemovesTablet(w);
+          expect((await movesTo(w, w.mum, rootFingerprint(root), third)).ok).toBe(true); if (o.unheld) w.phone.f.holdBack = () => undefined; await w.phone.f.receive((await third.store.events()).map((x) => JSON.parse(x.wire) as unknown)); expect(await w.phone.f.save({ vaultOwner: w.mum, tierName: 'family', content: ENTRY(8) })).toMatchObject({ ok: false, reason: 'no-key' });
+          expect(await removeLaptop(w)).toEqual({ status: 'waiting', cause: 'working' });
+          expect([on(w, w.laptop.pubkey), on(w, w.tablet.pubkey), own(w, w.tablet.pubkey)], 'only what is kept with the yes says that it stays removed').toEqual(['identity', 'live', []]);
+          return { w, says, signer, root, vault };
+        };
+        const named = (w: World) => removalNamedDevices(current(w).ledger).has(w.tablet.pubkey);
+        /** What the phone makes ready for the tablet when it hands out keys and record versions. */
+        const sends = async (w: World) => {
+          const to = async () => (await w.phone.store.events()).filter((r) => r.kind === 1059 && (JSON.parse(r.wire) as { tags: string[][] }).tags.some((t) => t[1] === w.tablet.pubkey)).length, before = await to(), o = { expectedRecord: current(w).records.at(-1)!.eventId, signal: signal() };
+          await w.phone.f.ensureRecordFanout(o); await w.phone.f.ensureFamilyEpochFanout(o); await w.phone.f.ensureChildEpochFanout(o); await w.phone.f.restageWithheldRerootLocks(); return await to() - before;
+        };
+        it('it is sent nothing, nobody is asked again by itself, and once the key is here the phone removes it itself', async () => {
+          const { w, says, signer, root, vault } = await unsaveable(); expect([named(w), await sends(w)]).toEqual([true, 0]);
+          for (let run = 0; run < 2; run++) expect(await again(w)).toEqual({ status: 'waiting', cause: 'working' });
+          expect(signer.removals()).toEqual(['laptop', 'tablet']);
+          await storeRoot(w.phone.keyStore, vault.vaultId, root); await reopened(w); expect(await again(w)).toEqual({ status: 'refused', detail: 'stay-not-signed' });
+          expect([on(w, w.tablet.pubkey), own(w, w.tablet.pubkey), named(w), await sends(w)]).toEqual(['device', [true], true, 0]);
+          says['tablet'] = 'yes'; expect(await again(w)).toEqual({ status: 'done' }); expect(on(w, w.tablet.pubkey)).toBe('identity'); expect(await tabletGets(w)).toEqual(NOTHING);
+        });
+        it('and the progress can\'t be read any more: what the removed device had done says that it stays removed', async () => {
+          const { w } = await unsaveable(); await w.phone.keyStore.put(DEVICE_REMOVAL_NAME, new TextEncoder().encode('{')); await reopened(w);
+          expect(await again(w)).toEqual({ status: 'waiting', cause: 'working' }); expect(own(w, w.tablet.pubkey)).toEqual([]);
+          expect([(await readDeviceRemoval(w.phone.keyStore))?.stay.map((d) => d.device), named(w), await sends(w)]).toEqual([[w.tablet.pubkey], true, 0]);
+        });
+        it('the other vaults\' new roots aren\'t made for it either, by what the removal itself kept', async () => {
+          const { w } = await unsaveable({ unheld: true }); expect(named(w), 'nothing else keeps it out here').toBe(false);
+          expect((await readDeviceRemoval(w.phone.keyStore))!.vaults.filter((v) => v.locked && v.configured), 'the children\'s vaults have theirs').toHaveLength(2); expect(await rootDeliveries(w.phone.store, w.tablet)).toEqual([]);
+        });
+        it('a press asks for it again while the vault still waits', async () => {
+          const { w, says, signer } = await unsaveable(); const { askedAgain } = await import('./device-removal'); says['tablet'] = 'yes'; askedAgain(w.laptop.pubkey);
+          expect(await again(w)).toEqual({ status: 'waiting', cause: 'working' }); expect(signer.removals()).toEqual(['laptop', 'tablet', 'tablet']); expect(on(w, w.tablet.pubkey)).toBe('identity');
+        });
+        it('it hides nothing the tablet wrote and takes back no key; and once the removal is over without it, it counts again, and that is known', async () => {
+          const { w } = await unsaveable(), { countsAgain } = await import('./removal-signature'), wrote = () => [...current(w).model.items.values()].some((x) => x.item === ENTRY(2).item), roots = async () => Promise.all(['mum', 'sam', 'ada'].map((n) => w.phone.f.holdsRoot(w.s.fx.vaults[n as 'mum'].vaultId, rootFingerprint(w.s.fx.vaults[n as 'mum'].root))));
+          const late = await w.tab.f.save({ vaultOwner: w.mum, tierName: 'private', content: ENTRY(7) }); expect(late.ok).toBe(true); await w.phone.f.receive((await w.tab.store.events()).map((x) => JSON.parse(x.wire) as unknown));
+          expect([wrote(), [...current(w).model.items.values()].some((x) => x.item === ENTRY(7).item), await roots(), removedHere(current(w).ledger, w.tablet.pubkey), named(w)]).toEqual([true, true, [true, true, true], false, true]);
+          // Another of Mum's devices removes the phone meanwhile, so the phone's removal of the laptop stops for good.
+          const cut = currentCut(w.tab.f.snapshot()!, w.phoneKey.pubkey, w.mum), r = await w.tab.f.save({ vaultOwner: w.mum, tierName: 'family', content: { type: 'device', item: deviceItemId(w.phoneKey.pubkey), op: 'edit', set: { removal: { cut, by: 'device' } } } }); expect(r.ok).toBe(true);
+          expect((await w.tab.f.requestBatch())?.state).toBe('signed'); await w.phone.f.receive((await w.tab.store.events()).map((x) => JSON.parse(x.wire) as unknown));
+          expect(await again(w)).toEqual({ status: 'refused', detail: 'remover-removed' }); expect(await readDeviceRemoval(w.phone.keyStore)).toBeNull();
+          expect([named(w), on(w, w.tablet.pubkey), countsAgain(current(w), w.tablet.pubkey), countsAgain(current(w), w.laptop.pubkey), countsAgain(current(w), w.phoneKey.pubkey)]).toEqual([false, 'live', true, false, false]);
+        });
+      });
+      describe('where the progress of the removal can\'t be read any more', () => {
+        const held = (w: World) => [...current(w).ledger.heldBack ?? []], unread = { status: 'refused', detail: 'removal-unread' };
+        /** What is left of the progress: none of it, all but the list of what stays removed, or that list and which device it was. */
+        const spoil = async (w: World, left: 'nothing' | 'no list' | 'the list') => {
+          const { stay, ...rest } = (await readDeviceRemoval(w.phone.keyStore))!;
+          if (left === 'nothing') await w.phone.keyStore.put(DEVICE_REMOVAL_NAME, new TextEncoder().encode('{"v":1,'));
+          else await writeSealedJson(w.phone.keyStore, DEVICE_REMOVAL_NAME, left === 'no list' ? { ...rest, stay: [stay[0]!.device] } : { v: 1, device: rest.device, confirmed: true, vaults: 'none', stay });
+          await expect(readDeviceRemoval(w.phone.keyStore)).rejects.toThrow();
+        };
+        it.each([['nothing', unread], ['no list', { status: 'done' }], ['the list', { status: 'done' }]] as const)('left of it: %s; the removal goes on, and what stays removed is known again', async (left, end) => {
+          const w = await world(), says: Record<string, Answer> = { tablet: 'no' }, signer = answers(w, says); await laptopRemovesTablet(w);
+          expect(await removeLaptop(w)).toEqual({ status: 'refused', detail: 'stay-not-signed' }); const { stay } = (await readDeviceRemoval(w.phone.keyStore))!; expect(stay).toHaveLength(1);
+          await spoil(w, left); await reopened(w); expect(await again(w)).toEqual({ status: 'refused', detail: 'stay-not-signed' });
+          expect((await readDeviceRemoval(w.phone.keyStore))).toMatchObject({ device: w.laptop.pubkey, stay }); expect([held(w), on(w, w.laptop.pubkey), on(w, w.tablet.pubkey)]).toEqual([[w.tablet.pubkey], 'identity', 'device']);
+          says['tablet'] = 'yes'; expect(await again(w)).toEqual(end); expect(on(w, w.tablet.pubkey)).toBe('identity'); expect([await readDeviceRemoval(w.phone.keyStore), held(w)]).toEqual([null, []]);
+          expect(await tabletGets(w)).toEqual(NOTHING); expect(w.confirms).toHaveLength(1); expect(signer.removals()).toEqual(['laptop', 'tablet', 'tablet', 'tablet']);
+        });
+        it('before the first one\'s removal is in a batch: it goes on from this device\'s own', async () => {
+          const w = await world(), says: Record<string, Answer> = { tablet: 'no' }; answers(w, says); await laptopRemovesTablet(w);
+          w.control.crashAt = 'remove-device:removal-saved'; expect(await removeLaptop(w)).toEqual({ status: 'refused', detail: 'setup-problem' }); expect(own(w, w.laptop.pubkey)).toEqual([false]);
+          await spoil(w, 'nothing'); expect(await again(w)).toEqual({ status: 'refused', detail: 'stay-not-signed' }); expect([on(w, w.laptop.pubkey), on(w, w.tablet.pubkey), held(w)]).toEqual(['identity', 'device', [w.tablet.pubkey]]);
+        });
+        it('no other removal can be started over it, nor can it be called off', async () => {
+          const w = await world(); answers(w, { tablet: 'no' }); await laptopRemovesTablet(w); await removeLaptop(w); await spoil(w, 'nothing');
+          expect(await beginRemoveDevice(w.phone.host, w.tablet.pubkey)).toEqual({ ok: false, reason: 'running' }); expect(await cancelRemoveDevice(w.phone.host)).toBe(false); await expect(readDeviceRemoval(w.phone.keyStore)).rejects.toThrow();
+        });
+        it('the list has only what this device, or one removed here, had removed and nobody has confirmed: not what lies past a cut, what only removed itself, or what would unbind this device', async () => {
+          const spare = newDeviceKey(insecureSeededRng('a third')), w = await world({ spare }), me = w.phoneKey.pubkey, says: Record<string, Answer> = { tablet: 'no' }; answers(w, says); await laptopRemovesTablet(w); const { stayingAgain } = await import('./device-removal');
+          expect(stayingAgain(current(w), me, w.mum), 'while the one that removed it counts, its removal holds').toEqual([]);
+          // Past its last batch the laptop removes one more.
+          expect((await w.lap.f.save({ vaultOwner: w.mum, tierName: 'family', content: { type: 'device', item: deviceItemId(spare.pubkey), op: 'edit', set: { removal: { cut: '0', by: 'device' } } } })).ok).toBe(true);
+          const held = (await w.lap.store.events()).map((x) => JSON.parse(x.wire) as unknown);
+          expect(await removeLaptop(w)).toEqual({ status: 'refused', detail: 'stay-not-signed' }); await w.phone.f.receive(held);
+          expect(stayingAgain(current(w), me, w.mum).map((d) => d.device)).toEqual([w.tablet.pubkey]);
+          expect(stayingAgain(current(w), w.tablet.pubkey, w.mum), 'never the device that asks').toEqual([]);
+          // The phone set the tablet up, so a removal of it from the very start by the tablet would leave the tablet bound to nobody.
+          expect((await w.tab.f.save({ vaultOwner: w.mum, tierName: 'family', content: { type: 'device', item: deviceItemId(me), op: 'edit', set: { removal: { cut: '0', by: 'device' } } } })).ok).toBe(true); expect(stayingAgain(w.tab.f.snapshot()!, w.tablet.pubkey, w.mum)).toEqual([]);
+          says['tablet'] = 'yes'; expect(await again(w)).toEqual({ status: 'done' }); expect(stayingAgain(current(w), me, w.mum)).toEqual([]);
+        });
+      });
+      it('from the row of a removal that an earlier version finished: refused, it stays removed and unfinished; signed, no key changes', async () => {
+        const w = await world(), says: Record<string, Answer> = { laptop: 'no', tablet: 'no' }, signer = answers(w, says); await laptopRemovesTablet(w);
+        await removedByEarlierVersion(w);
+        expect(unsignedForGood(current(w), w.mum, w.laptop.pubkey)).toBe(true); const roots = JSON.stringify(current(w).records.at(-1)!.vaults), batches = () => signer.asked.filter((x) => x === '4461').length, had = batches();
+        says['laptop'] = 'yes'; expect(await removeLaptop(w)).toEqual({ status: 'refused', detail: 'stay-not-signed' }); expect([on(w, w.laptop.pubkey), on(w, w.tablet.pubkey)]).toEqual(['identity', 'device']); expect(batches() - had).toBe(1);
+        says['tablet'] = 'yes'; expect(await again(w)).toEqual({ status: 'done' }); expect(on(w, w.tablet.pubkey)).toBe('identity'); expect(JSON.stringify(current(w).records.at(-1)!.vaults)).toBe(roots); expect(signer.removals()).toEqual(['laptop', 'tablet', 'tablet']);
+      });
+      it('from such a row, refused while the first one\'s answer is still awaited: a press asks for it again once that is there', async () => {
+        const w = await world(), says: Record<string, Answer> = { laptop: 'silent', tablet: 'no' }, signer = answers(w, says); await laptopRemovesTablet(w);
+        await removedByEarlierVersion(w);
+        expect(await removeLaptop(w)).toEqual({ status: 'waiting', cause: 'signer' });
+        says['laptop'] = 'yes'; await w.ports.clock.advance(301_000); expect(await again(w)).toEqual({ status: 'refused', detail: 'stay-not-signed' }); expect(signer.removals()).toEqual(['laptop', 'laptop', 'tablet']);
+        says['tablet'] = 'yes'; expect(await again(w)).toEqual({ status: 'done' }); expect(on(w, w.tablet.pubkey)).toBe('identity'); expect(signer.removals()).toEqual(['laptop', 'laptop', 'tablet', 'tablet']);
+      });
+    });
+    it('nothing else is saved under a named epoch', async () => {
+      const w = await world(), epochId = readFactHeader(w.laptopOld.content).epochId;
+      expect(await w.phone.f.save({ vaultOwner: w.mum, tierName: 'family', epochId, content: ENTRY(9) })).toEqual({ ok: false, reason: 'refused', detail: 'named-epoch' });
+    });
+  });
   it('removes a device that removed itself with a cut past its own chain: the owner writes the real cut and re-roots (02 §4 rule 4)', async () => {
     const w = await world();
     // The stolen laptop, still holding Mum's signer connection, batches a removal of itself at a cut far past its chain, which would keep everything it writes.
@@ -635,8 +951,8 @@ describe('removing one of this person\'s devices (spec 02 §4, 04 §6)', () => {
 
 describe('the managing guardian receives a re-root through identity-addressed wraps (spec 05 §6, 06 §5 (c))', () => {
   /** Dad's phone removes Dad's laptop and re-roots; Mum's phone (the managing guardian) receives what Dad's phone holds, as the relays would carry it. */
-  async function rerootByDad() {
-    const w = await world({ who: 'dad' });
+  async function rerootByDad(o: { unlisted?: boolean } = {}) {
+    const w = await world({ who: 'dad', ...o });
     expect(await removeLaptop(w)).toEqual({ status: 'done' });
     const mum = await w.device(w.s.fx.devices.mumPhone, 'mum-phone', 'mum');
     await mum.f.receive(await w.phoneEvents());
@@ -644,12 +960,13 @@ describe('the managing guardian receives a re-root through identity-addressed wr
     return { w, mum, addressed };
   }
   /** Opens each wrap through Mum's signer and routes it, as the identity inbox does; the root hello hook lists the root as the runtime's does. */
-  async function inbox(mum: Awaited<ReturnType<typeof rerootByDad>>['mum'], wires: readonly string[], ports: World['ports']) {
+  async function inbox(mum: Awaited<ReturnType<typeof rerootByDad>>['mum'], wires: readonly string[], ports: World['ports'], declined: ReadonlySet<string> = new Set()) {
     const routes: string[] = [];
     for (const wire of wires) {
       const opened = await mum.f.openIdentityWrap(wire);
       if (opened.kind !== 'opened') { routes.push(opened.kind); continue; }
       const route = await routeIdentityWrap(mum.f, opened.token, signal(), {
+        declined: (device) => declined.has(device),
         rootHello: async (hello, s) => { const outcome = await listHelloRoot(mum.host, ports, s, hello); return outcome.status === 'done' ? 'done' : outcome.signer ? 'signer' : 'retry'; },
       });
       routes.push(`${opened.what}:${route.kind}${'as' in route ? `:${route.as}` : ''}`);
@@ -686,6 +1003,24 @@ describe('the managing guardian receives a re-root through identity-addressed wr
     expect(again.filter((r) => r.startsWith('root-hello'))).toEqual(Array(3).fill('root-hello:done:root-hello'));
     expect(mum.f.snapshot()!.records.at(-1)!.version).toBe(before.version + 3);
     expect(mum.signer.requests.filter((r) => r.method === 'sign_event' && r.kind === 4464)).toHaveLength(signs);
+  });
+
+  it('the root hellos of a phone the record doesn\'t list yet sign nothing and stay, after a no to it too; after a yes they are done', async () => {
+    const { w, mum, addressed } = await rerootByDad({ unlisted: true }), phone = w.phone.key.pubkey;
+    const version = (): number => mum.f.snapshot()!.records.at(-1)!.version, before = version();
+    const hellos = async (declined: ReadonlySet<string> = new Set()): Promise<string[]> => (await inbox(mum, addressed, w.ports, declined)).filter((r) => r.startsWith('root-hello'));
+    for (let n = 0; n < 2; n++) expect(await hellos()).toEqual(Array(3).fill('root-hello:retry:root-hello'));
+    expect(version()).toBe(before);
+    // After a no they are laid aside (identity-inbox.test.ts), still there for a later yes.
+    expect(await hellos(new Set([phone]))).toEqual(Array(3).fill('root-hello:retry:root-hello'));
+    expect(version()).toBe(before);
+    // The yes: the record lists the phone, and what it asked for goes on by itself.
+    expect(await runListDevices(mum.host, { ...w.ports, confirm: async () => true } as never, signal(), new Set())).toEqual({ status: 'done' });
+    expect(mum.f.snapshot()!.records.at(-1)!.devices[w.s.fx.people.dad.pubkey]).toContain(phone);
+    const listed = version();
+    await hellos();
+    expect(await hellos()).toEqual(Array(3).fill('root-hello:done:root-hello'));
+    expect(version()).toBe(listed + 3);
   });
 
   it('a guardian follows a record version from the identity-addressed envelope alone, opened through the signer (06 §5 4464)', async () => {
@@ -1288,5 +1623,141 @@ describe('a relabelled `private` tier is never delivered as an audience (U10)', 
     expect(tiers).toContain(dad.tiers.family!);
     expect(tiers).not.toContain(old);
     expect(await mumReadsOldPrivate(w, [w.phone], [rootFingerprint(dad.root)])).toBe(false);
+  });
+});
+
+describe('a root another parent\'s phone names meanwhile (04 §6 step 7, 06 §6)', () => {
+  const ROOT = 'e7'.repeat(32), THEIRS = rootFingerprint(ROOT);
+  const wires = async (d: { store: Store }): Promise<unknown[]> => (await d.store.events()).map((r) => JSON.parse(r.wire) as unknown);
+  const samOf = (w: World, f: Fathom) => f.snapshot()!.records.at(-1)!.vaults.find((v) => v.vaultId === w.s.fx.vaults.sam.vaultId)!;
+  /** Sam's current root on this phone, its number, and the device that named it. */
+  const current = (w: World, f = w.phone.host.fathom()) => {
+    const snap = f.snapshot()!, entry = samOf(w, f), fp = currentRootOf(snap, entry), by = rootNamed(snap, entry.pubkey, entry.vaultId, fp);
+    return { fp, n: (by?.content.set?.['roots'] as Record<string, { n: number }> | undefined)?.[fp]?.n, by: by?.author };
+  };
+  /** Dad's phone removes his laptop. Mum's phone knows nothing of it: it has written a good deal since, so what it says last wins, and it names root `n` of Sam's vault. */
+  async function unaware(n: number, spare?: DeviceKey) {
+    const w = await world({ who: 'dad', ...(spare ? { spare } : {}) }), mum = await w.device(w.s.fx.devices.mumPhone, 'mum phone', 'mum');
+    for (let i = 0; i < 40; i++) expect((await mum.f.save({ vaultOwner: w.s.fx.people.mum.pubkey, tierName: 'private', content: ENTRY(100 + i) })).ok).toBe(true);
+    expect((await mum.f.saveMany([successorConfig(mum.f.snapshot()!, samOf(w, mum.f), THEIRS, n, '2026-01-01T00:00:00.000Z').req])).ok).toBe(true);
+    expect((await mum.f.requestBatch())?.state).toBe('signed');
+    return { w, mum };
+  }
+  /** One run of the removal; `events` come in once all its roots are named and told of, just before it looks whether it is done. */
+  async function runs(w: World, events: readonly unknown[]) {
+    const f = w.phone.host.fathom(); let told = false, came = false;
+    w.phone.host.fathom = () => ({ ...f, requestBatch: async () => { if (told && !came) { came = true; await f.receive([...events]); } return f.requestBatch(); } });
+    const out = await runRemoveDevice(w.phone.host, { ...w.ports, keysWaiting: () => { told = true; } }, signal());
+    w.phone.host.fathom = () => f; expect(came).toBe(true);
+    return out;
+  }
+  /** Mum's root gets here, as its lock does, and the phone is opened again. */
+  const getsTheRoot = async (w: World) => { await storeRoot(w.phone.keyStore, w.s.fx.vaults.sam.vaultId, ROOT); const f = await w.phone.reopen(); w.phone.host.fathom = () => f; };
+  const made = (w: World) => [...w.phone.host.fathom().snapshot()!.ledger.facts.values()].filter((f) => f.author === w.phoneKey.pubkey && f.content.type === 'vault.config' && f.content.item === w.s.fx.vaults.sam.vaultId && f.content.set?.['roots'] !== undefined).length;
+  const steps = async (w: World) => (await readDeviceRemoval(w.phone.keyStore))?.vaults.map((v) => [v.vaultId === w.s.fx.vaults.sam.vaultId ? 'sam' : 'other', v.fp !== null && v.configured]).sort();
+
+  it('with the same number, before the removal ends: it isn\'t done, and makes the next one for that vault alone', async () => {
+    const { w, mum } = await unaware(2); expect(await beginRemoveDevice(w.phone.host, w.laptop.pubkey)).toEqual({ ok: true });
+    const out = await runs(w, await wires(mum));
+    expect(current(w)).toEqual({ fp: THEIRS, n: 2, by: mum.key.pubkey }); // of the two, hers is the one that counts
+    expect([out, await steps(w)]).toEqual([{ status: 'waiting', cause: 'working' }, [['other', true], ['other', true], ['sam', false]]]);
+    await getsTheRoot(w);
+    expect(await runRemoveDevice(w.phone.host, w.ports, signal())).toEqual({ status: 'done' });
+    expect(current(w)).toEqual({ fp: expect.any(String), n: 3, by: w.phoneKey.pubkey }); expect(current(w).fp).not.toBe(THEIRS); expect(w.confirms).toHaveLength(1);
+  });
+  it('with a higher number, by a phone that was removed since: the one made here stands, and no other is made', async () => {
+    const spare = newDeviceKey(insecureSeededRng('mum spare')), { w, mum } = await unaware(3, spare), other = await w.device(spare, 'mum spare', 'mum');
+    await other.f.receive(await wires(mum));
+    const gone = { device: mum.key.pubkey, person: w.s.fx.people.mum.pubkey }; expect((await other.f.confirmRemovals([{ ...gone, cut: currentCut(other.f.snapshot()!, gone.device, gone.person) }])).ok).toBe(true);
+    expect(await beginRemoveDevice(w.phone.host, w.laptop.pubkey)).toEqual({ ok: true });
+    expect(await runs(w, [...await wires(mum), ...await wires(other)])).toEqual({ status: 'done' });
+    expect(w.phone.host.fathom().snapshot()!.ledger.devices.get(gone.device)?.cut).not.toBeNull();
+    expect([current(w), made(w), lostRoots(w.phone.f.snapshot()!, w.mum, w.phoneKey.pubkey)]).toEqual([{ fp: expect.any(String), n: 2, by: w.phoneKey.pubkey }, 1, null]); expect(current(w).fp).not.toBe(THEIRS);
+  });
+  it('with a higher number, by a phone in use: that one stands, and no other is made', async () => {
+    const { w, mum } = await unaware(3); expect(await beginRemoveDevice(w.phone.host, w.laptop.pubkey)).toEqual({ ok: true });
+    expect(await runs(w, await wires(mum))).toEqual({ status: 'done' });
+    expect([current(w), made(w), await readDeviceRemoval(w.phone.keyStore)]).toEqual([{ fp: THEIRS, n: 3, by: mum.key.pubkey }, 1, null]);
+  });
+  it('before Mum\'s identity has been told of the new roots: the removal goes on by itself', async () => {
+    const { w, mum } = await unaware(2), events = await wires(mum); let named = 0; expect(await beginRemoveDevice(w.phone.host, w.laptop.pubkey)).toEqual({ ok: true });
+    const out = await runRemoveDevice(w.phone.host, { ...w.ports, checkpoint: async (at: string) => { if (at === 'remove-device:configured' && ++named === 3) await w.phone.f.receive([...events]); } }, signal());
+    expect(current(w)).toMatchObject({ fp: THEIRS }); expect(out).toEqual({ status: 'waiting', cause: 'working' });
+    await getsTheRoot(w);
+    expect(await runRemoveDevice(w.phone.host, w.ports, signal())).toEqual({ status: 'done' }); expect(current(w)).toMatchObject({ n: 3, by: w.phoneKey.pubkey });
+  });
+  it('after the removal is done: the vault it lost is known from the facts alone; one with a higher number by a phone in use is not a loss', async () => {
+    for (const n of [2, 3]) {
+      const { w, mum } = await unaware(n), lost = () => lostRoots(w.phone.f.snapshot()!, w.mum, w.phoneKey.pubkey);
+      expect(await removeLaptop(w)).toEqual({ status: 'done' }); expect([lost(), await readDeviceRemoval(w.phone.keyStore)]).toEqual([null, null]);
+      await w.phone.f.receive(await wires(mum)); expect(current(w)).toMatchObject({ fp: THEIRS, n });
+      if (n === 3) expect(lost()).toBeNull(); else expect(lost()).toMatchObject({ device: w.laptop.pubkey, vaults: [{ vaultId: w.s.fx.vaults.sam.vaultId, fp: null }] });
+    }
+  });
+});
+
+describe('new roots nobody asked for, some of them still waiting (04 §6)', () => {
+  it.each([['a later root of the other parent\'s in the record is no reason for another version of it', 3], ['one of the other parent\'s with the same number, which the record has: ours is made again above it, though another vault still waits', 2]] as const)('%s', async (_name, number) => {
+    const w = await world(), f = w.phone.host.fathom(), dad = await w.device(w.s.fx.devices.dadPhone, 'dad phone', 'dad'), { mum, sam, ada } = w.s.fx.vaults;
+    const entry = (d: Fathom, vaultId: string) => d.snapshot()!.records.at(-1)!.vaults.find((v) => v.vaultId === vaultId)!;
+    const names = async (vaultId: string, root: string, n: number) => {
+      expect((await dad.f.saveMany([successorConfig(dad.f.snapshot()!, entry(dad.f, vaultId), rootFingerprint(root), n, '2026-01-01T00:00:00.000Z').req])).ok).toBe(true);
+      expect((await dad.f.requestBatch())?.state).toBe('signed');
+      await f.receive(await wires(dad));
+    };
+    const signed = () => w.phone.signer.requests.filter((r) => r.kind === 4464).length, versions = () => f.snapshot()!.records.length;
+    // Ada's next root waits: Dad's phone has named one that isn't here.
+    await names(ada.vaultId, 'e8'.repeat(32), 2);
+    await writeSealedJson(w.phone.keyStore, DEVICE_REMOVAL_NAME, { v: 1, device: w.laptop.pubkey, confirmed: true, vaults: [mum, sam, ada].map((v) => ({ vaultId: v.vaultId, owner: v.owner, fp: null, n: 0, locked: false, configured: false, hello: false })), record: null, stay: [], sentFirst: true });
+    w.phone.host.fathom = () => ({ ...f, rerootLocksSent: async () => true }); // the servers have every lock
+    const run = () => runRemoveDevice(w.phone.host, w.ports, signal());
+    for (let i = 0; i < 2; i++) expect((await run()).status).toBe('waiting'); // made and locked, then named
+    expect((await readDeviceRemoval(w.phone.keyStore))!.vaults.map((v) => [v.configured, v.n])).toEqual([[true, 2], [true, 2], [false, 0]]);
+    // Then Dad's phone, which knows nothing of that, names a later one for Sam's, and the record lists it. It has written a good deal since, so what it says last wins.
+    for (let i = 0; i < 40; i++) expect((await dad.f.save({ vaultOwner: w.s.fx.people.dad.pubkey, tierName: 'private', content: ENTRY(100 + i) })).ok).toBe(true);
+    const theirs = rootFingerprint('e7'.repeat(32));
+    await names(sam.vaultId, 'e7'.repeat(32), number);
+    const snap = f.snapshot()!, next = nextRecord(latestRecordEvent(snap), { vaults: snap.records.at(-1)!.vaults.map((v) => (v.vaultId === sam.vaultId ? { ...v, rootFp: theirs, rootN: number } : v)) });
+    expect((await f.save(familyFact(await signRecord(w.phone.signer, next, w.ports.clock.nowSeconds())))).ok).toBe(true);
+    expect(entry(f, sam.vaultId)).toMatchObject({ rootFp: theirs, rootN: number });
+    const ours = (await readDeviceRemoval(w.phone.keyStore))!.vaults[1]!.fp;
+    const before = [signed(), versions()];
+    for (let i = 0; i < 2; i++) expect((await run()).status).toBe('waiting');
+    const step = (await readDeviceRemoval(w.phone.keyStore))!.vaults[1]!;
+    if (number === 3) { expect([signed(), versions()]).toEqual(before); expect(step).toMatchObject({ fp: ours, n: 2 }); return; }
+    // Dropped at once; the next one is made on his, once that is here.
+    expect(step).toMatchObject({ fp: null, configured: false }); await storeRoot(w.phone.keyStore, sam.vaultId, 'e7'.repeat(32)); await f.receive(await wires(dad));
+    for (let i = 0; i < 2; i++) expect((await run()).status).toBe('waiting');
+    const again = (await readDeviceRemoval(w.phone.keyStore))!.vaults[1]!; expect(again.fp).not.toBe(ours); expect(again).toMatchObject({ n: 3, configured: true }); expect(entry(f, sam.vaultId)).toMatchObject({ rootFp: again.fp, rootN: 3 });
+  });
+
+  it('while one vault waits and the managing guardian hasn\'t listed another\'s new root, a batch is asked for what was written, and not again and again for the batch before it', async () => {
+    const w = await world({ who: 'dad' }), f = w.phone.host.fathom(), { dad, sam, ada } = w.s.fx.vaults, mum = await w.device(w.s.fx.devices.mumPhone, 'mum phone', 'mum');
+    const entry = mum.f.snapshot()!.records.at(-1)!.vaults.find((v) => v.vaultId === ada.vaultId)!;
+    expect((await mum.f.saveMany([successorConfig(mum.f.snapshot()!, entry, rootFingerprint('e8'.repeat(32)), 2, '2026-01-01T00:00:00.000Z').req])).ok).toBe(true);
+    expect((await mum.f.requestBatch())?.state).toBe('signed'); await f.receive(await wires(mum)); // a root of Ada's that isn't here: hers waits
+    await writeSealedJson(w.phone.keyStore, DEVICE_REMOVAL_NAME, { v: 1, device: w.laptop.pubkey, confirmed: true, vaults: [dad, sam, ada].map((v) => ({ vaultId: v.vaultId, owner: v.owner, fp: null, n: 0, locked: false, configured: false, hello: false })), record: null, stay: [], sentFirst: true });
+    w.phone.host.fathom = () => ({ ...f, rerootLocksSent: async () => true });
+    const run = () => runRemoveDevice(w.phone.host, w.ports, signal()), batches = () => f.snapshot()!.ledger.chainFor(w.s.fx.devices.dadPhone.pubkey, dad.owner).length;
+    for (let i = 0; i < 3; i++) expect((await run()).status).toBe('waiting');
+    expect((await readDeviceRemoval(w.phone.keyStore))!.vaults.map((v) => [v.configured, v.hello])).toEqual([[true, true], [true, true], [false, false]]);
+    const before = batches(); expect(before).toBeGreaterThan(0); for (let i = 0; i < 3; i++) expect((await run()).status).toBe('waiting'); expect(batches()).toBe(before);
+    expect((await f.save({ vaultOwner: dad.owner, tierName: 'private', content: ENTRY(200) })).ok).toBe(true); for (let i = 0; i < 2; i++) await run(); expect(batches()).toBe(before + 1);
+  });
+
+  it('waitsUnnamed: some not named yet, and those that are have been told', () => {
+    const open: RerootStep = { vaultId: 'ab'.repeat(16), owner: 'cd'.repeat(32), fp: null, n: 0, locked: false, configured: false, hello: false };
+    const named: RerootStep = { ...open, vaultId: '12'.repeat(16), fp: 'ef'.repeat(32), n: 2, locked: true, configured: true };
+    const progress = (...vaults: RerootStep[]): DeviceRemovalProgress => ({ v: 1, device: 'a1'.repeat(32), confirmed: true, vaults, record: null, stay: [], sentFirst: true });
+    const record = (rootN: number, rootFp = named.fp!) => ({ records: [{ vaults: [{ vaultId: named.vaultId, rootFp, rootN }] }] }) as unknown as Parameters<typeof waitsUnnamed>[1];
+    expect(waitsUnnamed(progress(open), null)).toBe(true);
+    expect(waitsUnnamed(progress({ ...named, hello: true }, open), record(1))).toBe(true);
+    expect(waitsUnnamed(progress(named, open), record(2))).toBe(true);
+    expect(waitsUnnamed(progress(named, open), record(3, '34'.repeat(32)))).toBe(true); // a later root, not ours
+    expect(waitsUnnamed(progress(named, open), record(1))).toBe(false);
+    expect(waitsUnnamed(progress({ ...named, hello: true }), record(2))).toBe(false);
+    const { sentFirst: _, ...asked } = progress(open);
+    expect(waitsUnnamed(asked, null)).toBe(false);
+    expect(waitsUnnamed(null, null)).toBe(false);
   });
 });

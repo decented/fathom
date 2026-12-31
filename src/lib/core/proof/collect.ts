@@ -3,7 +3,6 @@ import { deriveFactKey, readFactHeader } from '../crypto/fact-cipher';
 import { pickEvent, type VerifiedEvent } from '../events/event';
 import type { KeyLookup } from '../events/seal';
 import { KIND_BATCH } from '../batches/batch';
-import { allowedSigners } from '../family/record';
 import type { LedgerFact } from '../model/ledger';
 import type { Snapshot } from '../pipeline/rebuild';
 import type { SignedEvent } from '../ports';
@@ -21,11 +20,13 @@ import {
   type ProofFact,
   type ProofFile,
   type ProofItem,
+  type ProofItemType,
   type ProofMedia,
   type ProofSelection,
   type ProofTimestamp,
 } from './format';
 import { byL, deviceItem } from './util';
+import { linkedDevices, mediaKeys, versionsOf } from './versions';
 
 // Building an evidence bundle on the device (spec 10 §4), inside the core session, which alone holds the keys. Loaded on first use.
 // The only key material that leaves is per-fact keys (spec 04 §2: HKDF of the tier key and the fact's own salt; one fact's key opens that fact and nothing else) for the
@@ -64,51 +65,17 @@ function factKeyOf(ev: SignedEvent, f: LedgerFact, keyFor: KeyLookup): string | 
   }
 }
 
-/** Media references of an entry fact, posters included (spec 07 §5): the blob hash and its file key. */
-function mediaKeys(f: LedgerFact): { sha256: string; key: string }[] {
-  const set = f.content.set;
-  if (f.content.type !== 'entry' || !isObj(set) || !Array.isArray(set.media)) return [];
-  const out: { sha256: string; key: string }[] = [];
-  const add = (m: unknown, depth: number): void => {
-    if (!isObj(m) || depth > 1) return;
-    if (typeof m.sha256 === 'string' && HEX64.test(m.sha256) && typeof m.key === 'string' && HEX64.test(m.key)) out.push({ sha256: m.sha256, key: m.key });
-    add(m.poster, depth + 1);
-  };
-  for (const m of set.media) add(m, 0);
-  return out;
-}
-
-/**
- * Which devices' facts can go in a bundle for `person` (spec 03 §1): a device whose chain in its person's vault has a valid batch signed by someone a verifier will accept
- * for this person: the person, or for a child a guardian with a guardian link from the child in the head record. A verifier can tie nothing else to the person, so the
- * facts of any other device are left out of the bundle (and counted) rather than shown there as not linked.
- */
-export function linkedDevices(snapshot: Snapshot, person: string): (device: string) => boolean {
-  const record = snapshot.records.at(-1);
-  const allowed = record ? allowedSigners(record, person) : new Set([person]);
-  const memo = new Map<string, boolean>();
-  return (device) => {
-    let linked = memo.get(device);
-    if (linked === undefined) {
-      const owner = snapshot.ledger.devices.get(device)?.person ?? person;
-      linked = allowed.has(owner) && snapshot.ledger.chainFor(device, owner).length > 0;
-      memo.set(device, linked);
-    }
-    return linked;
-  };
-}
-
-/** spec 10 §4 warnings before an export: chosen items with a version in no batch yet, and chosen items with versions from a device that would be left out. */
-export function proofWarnings(snapshot: Snapshot, person: string, items: readonly { item: string; type: string }[]): { unconfirmed: number; leftOut: number } {
+/** spec 10 §4 warnings before an export, over the versions that would go in: chosen items with one in no batch yet, and chosen items with one from a device that would be left out. */
+export function proofWarnings(snapshot: Snapshot, person: string, items: readonly { item: string; type: ProofItemType }[]): { unconfirmed: number; leftOut: number } {
   const linked = linkedDevices(snapshot, person);
-  const chosen = new Set(items.map((i) => `${i.type}:${i.item}`));
   const open = new Set<string>();
   const out = new Set<string>();
-  for (const f of snapshot.ledger.facts.values()) {
-    const key = `${f.content.type}:${f.content.item}`;
-    if (f.vaultOwner !== person || !chosen.has(key)) continue;
-    if (!linked(f.author)) out.add(key);
-    else if (f.batchN === null) open.add(key);
+  for (const i of items) {
+    const key = `${i.type}:${i.item}`;
+    for (const f of versionsOf(snapshot, person, i.item, i.type)) {
+      if (!linked(f.author)) out.add(key);
+      else if (f.batchN === null) open.add(key);
+    }
   }
   return { unconfirmed: open.size, leftOut: out.size };
 }
@@ -130,17 +97,13 @@ export async function collectProof(src: ProofSource, sel: ProofSelection): Promi
     if (ev && ev.id === r.id) raw.set(r.id, ev);
   }
 
-  // One pass over the accepted facts: the person's items, every device's binding versions, every batch and every timestamp.
-  const byItem = new Map<string, LedgerFact[]>();
+  // One pass over the accepted facts: every device's binding versions, every batch and every timestamp.
   const bindings = new Map<string, LedgerFact[]>();
   const batches = new Map<string, Map<string, SignedEvent>>();
   const stamps = new Map<string, LedgerFact[]>();
   for (const f of ledger.facts.values()) {
     const c = f.content;
-    if (f.vaultOwner === sel.person && (PROOF_ITEM_TYPES as readonly string[]).includes(c.type)) {
-      const k = `${c.type}:${c.item}`;
-      byItem.set(k, [...(byItem.get(k) ?? []), f]);
-    } else if (c.type === 'device') {
+    if (c.type === 'device') {
       const k = `${f.vaultOwner}:${c.item}`;
       bindings.set(k, [...(bindings.get(k) ?? []), f]);
     } else if (c.type === 'batch' && isObj(c.set)) {
@@ -174,7 +137,7 @@ export async function collectProof(src: ProofSource, sel: ProofSelection): Promi
     const k = `${s.type}:${s.item}`;
     if (!HEX32.test(s.item) || !PROOF_ITEM_TYPES.includes(s.type) || chosen.has(k)) continue;
     chosen.add(k);
-    const held = [...(byItem.get(k) ?? [])].sort(byL);
+    const held = versionsOf(src.snapshot, sel.person, s.item, s.type);
     // Facts of a device no allowed batch ties to the person are left out (and counted): a verifier couldn't tie them to the person. If that leaves an item without
     // its create, the verifier shows its versions but no current form.
     const facts = held.filter((f) => linked(f.author));

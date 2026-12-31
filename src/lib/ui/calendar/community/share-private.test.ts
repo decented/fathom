@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { harness, MINE } from '../../../../../test/fixtures/share-harness';
 import { privateFollowId, readCommunities, setShare, type PrivateFollow } from '../../../app/communities';
 import { memoryDeviceDb } from '../../../app/device-db-memory';
-import { addPrivateFollow, parseHeldKeys, privateCommunityEvent, recordPrivateRead, type PcalKeyPort } from '../../../app/private-calendars';
+import { addPrivateFollow, cachedPrivateView, parseHeldKeys, privateCommunityEvent, readHeldKeys, recordPrivateRead, type PcalKeyPort } from '../../../app/private-calendars';
 import { itemKey } from '../../../core';
 import { toHex } from '../../../core/bytes';
 import type { PcalLink } from '../../../core/calendar/pcal-link';
@@ -10,7 +10,8 @@ import { pcalDKey, pcalEntryD, pcalMetaD, pcalPub, signPcalEntry, signPcalMeta, 
 import type { CalendarEvent } from '../../../core/calendar';
 import { CommunityHost } from './host.svelte';
 import type { CommunityRead, PrivateSource } from './read-community';
-import { copyEndMs, copyItemId, followAddress, lastEndMs, sourceAddress, sourceContentHash, sourceEndMs, sourceKey } from './share';
+import { keepMine } from './share-run';
+import { copyEndMs, copyItemId, copyOverrideId, familyCopies, followAddress, lastEndMs, sourceAddress, sourceContentHash, sourceEndMs, sourceKey } from './share';
 
 // Part C for private follows (spec C.2 to C.4 with B.8): the merge hazards X-1 to X-9 of the 9 December review, and B1-M1's remainder.
 
@@ -125,6 +126,18 @@ describe('X-5: a private series is copied with its overrides and kept in step', 
     expect(link.endsAt).toBeUndefined();
   });
 
+  it('a source with a change to a date it does not have is copied once and stays unedited: what the copy holds is compared, not what is drawn', async () => {
+    const odd = series({ overrides: [{ recurrenceId: '2027-02-08', summary: 'Swim gala' }, { recurrenceId: '2027-02-09', status: 'cancelled' }] });
+    const { host, live, db, h } = await privateShared('auto', [sealMeta({ live: [dA] }), sealEntry(dA, odd)]);
+    await host.open();
+    expect(live()).toHaveLength(1);
+    const link = (await readCommunities(db, 'p')).copies[0]!;
+    expect(link.copiedHash).toBe(link.sourceHash);
+    const [copy] = familyCopies(h.snap(), h.mum, h.access);
+    expect(copy!.detail.lapsed.map((o) => o.recurrenceId)).toEqual(['2027-02-09']);
+    expect(copy!.hash).toBe(link.copiedHash);
+  });
+
   it('a republish with only a new rev changes nothing; a changed override is brought in step, and a dropped one is removed', async () => {
     const { host, live, fields, relay, h } = await privateShared('auto', [sealMeta({ live: [dA] }), sealEntry(dA, series())]);
     await host.open();
@@ -142,6 +155,86 @@ describe('X-5: a private series is copied with its overrides and kept in step', 
     await host.refresh();
     expect(live('cal.override')).toEqual([]);
     expect(live()).toHaveLength(1);
+  });
+
+  it('an override the organiser takes away and puts back is made again under a new id, the same one on every device of the family', async () => {
+    const cancelled = { recurrenceId: '2027-02-15', status: 'cancelled' as const };
+    const run = async () => {
+      const made = await privateShared('auto', [sealMeta({ live: [dA] }), sealEntry(dA, series({ overrides: [cancelled] }))]);
+      const { host, live, relay, fields } = made;
+      const step = async (rev: number, overrides: PcalEntry['overrides']) => {
+        relay.events = [sealMeta({ live: [dA], rev }), sealEntry(dA, series({ rev, overrides }))];
+        await host.refresh();
+      };
+      const held = () => live('cal.override').map((i) => [i.item, fields(i.item, 'cal.override').recurrence_id, fields(i.item, 'cal.override').status]);
+      await host.open();
+      return { ...made, step, held };
+    };
+    const one = await run(), two = await run();
+    const copy = one.live()[0]!.item;
+    const first = one.held()[0]![0] as string;
+    // The first one keeps the id it always had.
+    expect(first).toBe(copyOverrideId(copy, '2027-02-15'));
+    const seen = new Set([first]);
+    let rev = 1;
+    for (let cycle = 0; cycle < 2; cycle++) {
+      for (const device of [one, two]) await device.step(rev + 1, []);
+      expect(one.held()).toEqual([]);
+      for (const device of [one, two]) await device.step(rev + 2, [cancelled]);
+      rev += 2;
+      expect(one.held().map((o) => o.slice(1))).toEqual([['2027-02-15', 'cancelled']]);
+      expect(two.held()).toEqual(one.held());
+      const id = one.held()[0]![0] as string;
+      expect(seen.has(id)).toBe(false);
+      seen.add(id);
+      const link = (await readCommunities(one.db, 'p')).copies[0]!;
+      expect(link.copiedHash).toBe(link.sourceHash);
+      const saves = one.h.state.saves;
+      await one.host.refresh();
+      expect(one.h.state.saves).toBe(saves);
+    }
+  });
+
+  it('a change that did not reach the saved copy is not recorded as applied, so the next read tries again', async () => {
+    const { host, live, relay, h, db } = await privateShared('auto', [sealMeta({ live: [dA] }), sealEntry(dA, series({ overrides: [] }))]);
+    await host.open();
+    const before = (await readCommunities(db, 'p')).copies[0]!.sourceHash;
+    const save = h.port.save.bind(h.port);
+    h.port.save = (requests, options) => save(requests.filter((r) => r.content.type !== 'cal.override'), options);
+    relay.events = [sealMeta({ live: [dA], rev: 2 }), sealEntry(dA, series({ rev: 2 }))];
+    await host.refresh();
+    expect((await readCommunities(db, 'p')).copies[0]!.sourceHash).toBe(before);
+    h.port.save = save;
+    await host.refresh();
+    expect(live('cal.override')).toHaveLength(1);
+    expect((await readCommunities(db, 'p')).copies[0]!.sourceHash).not.toBe(before);
+  });
+
+  it('Keep mine takes the change off the waiting list and leaves the copy, until the organiser changes it again', async () => {
+    const { host, live, fields, relay, h, db, keys } = await privateShared('check', [sealMeta({ live: [dA] }), sealEntry(dA, entry('Swim'))]);
+    await host.open();
+    await host.shareItem(FID, host.plans[FID]!.waiting[0]!);
+    const copy = live()[0]!.item;
+    h.add(h.mum, 'mumPhone', 'cal.event', copy, 'edit', { summary: 'Swim (bring goggles)' });
+    const change = async (rev: number, summary: string) => {
+      relay.events = [sealMeta({ live: [dA], rev }), sealEntry(dA, entry(summary, { rev }))];
+      await host.refresh();
+    };
+    await change(2, 'Swim gala');
+    expect(host.plans[FID]!.waiting.map((w) => w.kind)).toEqual(['review']);
+    const before = (await readCommunities(db, 'p')).copies[0]!;
+    // The event as the copy's page reads it: from the cache, with this profile's keys.
+    const follow = (await readCommunities(db, 'p')).follows[0] as PrivateFollow;
+    const current = (await cachedPrivateView(db, 'p', follow, await readHeldKeys(keys, FID), before.address))!.events[0]!;
+    await keepMine(db, 'p', before, current, NOW);
+    await host.load();
+    await host.refresh();
+    expect(host.plans[FID]!.waiting).toEqual([]);
+    const after = (await readCommunities(db, 'p')).copies[0]!;
+    expect(after).toMatchObject({ seenId: current.id, copiedHash: before.copiedHash, sourceHash: before.sourceHash });
+    expect(fields(copy)).toMatchObject({ summary: 'Swim (bring goggles)' });
+    await change(3, 'Swim gala, moved');
+    expect(host.plans[FID]!.waiting.map((w) => w.kind)).toEqual(['review']);
   });
 
   it('an override change alone is a change: the hash covers the overrides', () => {

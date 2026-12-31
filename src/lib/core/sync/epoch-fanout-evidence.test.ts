@@ -28,7 +28,7 @@ function harness(count = 65) {
   for (let offset = 0; offset < rest.length || !chunks.length; offset += 63) chunks.push([proofEpoch, ...rest.slice(offset, offset + 63)]);
   const inventory: SourceEpochInventory = { plan: { familyId: f.familyId, head: f.record.eventId, person: v.owner, device: source.pubkey, vault: v.vaultId,
     tier: v.tiers.family!, binding: 'ab'.repeat(32), proofEpoch, tierClass: 'family', owner: v.owner, tierName: 'family', readers: null, bindingTier: v.tiers.family!, bindingEpoch: proofEpoch, metadata: { config: null, currentRoot: rootFingerprint(v.root), epochs: [...keys.keys()], roots: [rootFingerprint(v.root)], removed: [] }, roots: [rootFingerprint(v.root)] },
-    currentEpoch: proofEpoch, keys, chunks, digest: 'cd'.repeat(32) };
+    currentEpoch: proofEpoch, keys, chunks, digest: 'cd'.repeat(32), left: 0, lacking: 0 };
   const target = { person: f.people.dad.pubkey, device: recipient.pubkey, binding: 'ef'.repeat(32) }, scope = new OpeningScope();
   const tuple = captureEpochRetryTuple(inventory, target, 0), nonceRng = insecureSeededRng('epoch-metadata-nonces'), key = insecureSeededRng('epoch-meta-key').bytes(32);
   const vault = createMetaVault(key, nonceRng), args = { device: source, vault, scope, check: () => {} }, evidence = createEpochRetryEvidence(args);

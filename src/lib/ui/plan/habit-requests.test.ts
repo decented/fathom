@@ -40,6 +40,18 @@ describe('habit requests', () => {
     expect(editHabitRequest(snap, mum, itemId(9), { title: 'Gone', perWeek: 2 })).toBeNull();
   });
 
+  it('a field the form left as it opened is not put back over a change made elsewhere', () => {
+    const { s, mum, habit } = build();
+    habit(1);
+    // The form opened with these; the habit was then changed on another device.
+    const base = { title: 'Push-ups', perWeek: 7, minutes: 15, start: '' };
+    s.fact('mumPhone', 'mum', 'private', { type: 'habit', item: itemId(1), op: 'edit', set: { per_week: 5, minutes: 30, start: '07:30' } });
+    const snap = snapshotOf(s);
+    expect(editHabitRequest(snap, mum, itemId(1), base, base)).toBeNull();
+    expect(editHabitRequest(snap, mum, itemId(1), { ...base, title: 'Sit-ups' }, base)?.content.set).toEqual({ title: 'Sit-ups' });
+    expect(editHabitRequest(snap, mum, itemId(1), { ...base, perWeek: 2, minutes: 45, start: '08:00' }, base)?.content.set).toEqual({ per_week: 2, minutes: 45, start: '08:00' });
+  });
+
   it('stopping and starting again are edits of the status; deleting is the tombstone', () => {
     const { s, mum, habit } = build();
     habit(1);

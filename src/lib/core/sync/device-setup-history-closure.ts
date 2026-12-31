@@ -1,7 +1,10 @@
+import { carriedIdentityRemoval, parseRemovalEvent } from '../bindings/bindings';
 import { equalBytes, toHex } from '../bytes';
-import type { VerifiedEvent } from '../events/event';
+import type { VerifiedEvent, VerifyCache } from '../events/event';
 import { readFactTags } from '../events/fact-event';
 import type { KeyLookup, OpenResult } from '../events/seal';
+import type { FactContent } from '../facts/content';
+import { allowedSigners } from '../family/record';
 import { parseEpochId, rootFingerprint, tierKey } from '../keys/vault';
 import type { Ledger } from '../model/ledger';
 import { OpeningScope } from '../opening';
@@ -16,6 +19,13 @@ export class DeviceSetupHistoryClosureError extends Error {
 }
 function fail(reason: DeviceSetupHistoryClosureError['reason']): never { throw new DeviceSetupHistoryClosureError(reason); }
 export interface DeviceSetupHistoryRoot { readonly vault: string; readonly fp: string; readonly bytes: Uint8Array }
+/** The facts a set-up packet can name (02 §3): what the new device's install reads. */
+export const PACKET_FACT_TYPES: ReadonlySet<string> = new Set(['device', 'batch', 'vault.config']);
+/** Whether a fact carries nothing but a removal signed by an identity allowed for that vault: the one thing a device takes from an author it can't attribute (02 §4). */
+export function onlyIdentityRemoval(content: FactContent, signers: ReadonlySet<string>): boolean {
+  const removal = carriedIdentityRemoval(content, parseRemovalEvent), set = content.set;
+  return removal !== null && signers.has(removal.signer) && !!set && Object.keys(set).length === 1 && Object.hasOwn(set, 'removal');
+}
 interface Trial { ledger: Ledger; claims: ReadonlyMap<string, DeviceSetupConfigClaim>; opened: Map<string, OpenResult> }
 const claimKey = (claim: DeviceSetupConfigClaim): string => JSON.stringify([claim.vault, claim.owner, claim.fp, claim.item, claim.field, claim.carrier, claim.association, claim.selectedBy]);
 const rootId = (vault: string, fp: string): string => vault + ':' + fp;
@@ -32,16 +42,24 @@ export async function closeDeviceSetupHistory(args: {
    * Missing-key predecessors must stay absent: sameAuthority relies on that distinction.
    * Normal callers omit it and retain independent per-trial opening. No adoption grant. */
   openedForBasis?(keyFor: KeyLookup): Map<string, OpenResult>;
+  /** Signature checks already passed (05 §4), shared by a caller that proves the same events more than once. Never plaintext. */
+  verify?: VerifyCache;
   /** A target restart owner retains the same cumulative budget across every discarded trial. */
   work?: DeviceSetupHistoryWork;
   /** See `checkEpochRecordKnowledge`. */
   listedSigners?: boolean;
+  /** The device in use only (02 §3): what the new device couldn't attribute is left out of what is proved, and out of the packet. A new device never leaves anything out. */
+  leaveOut?: boolean;
+  /** Roots that settings not written yet are going to name: they count as named. Only to find out whether everything else holds before they are written. */
+  toBeNamed?: readonly { readonly vault: string; readonly fp: string }[];
   scope: OpeningScope; check(): void;
-}): Promise<{ readonly roots: readonly DeviceSetupHistoryRoot[]; readonly ledger: Ledger; readonly occupiedItems: readonly string[] }> {
+}): Promise<{ readonly roots: readonly DeviceSetupHistoryRoot[]; /** Judged with every fact and all keys: every refusal goes by this one. */ readonly ledger: Ledger;
+  /** Judged as the new device can: without what is left out, with the handed-on roots alone and with no removal that only this one knows of. */ readonly provable: Ledger;
+  readonly leftOut: ReadonlySet<string>; readonly occupiedItems: readonly string[] }> {
   const resources = new OpeningScope(), roots = new Map<string, DeviceSetupHistoryRoot>(), prefixes = new Map<string, string>(), counts = new Map<string, number>();
   const current = (): void => { args.scope.check(); args.check(); resources.check(); };
-  const work = args.work ?? new DeviceSetupHistoryWork(current), verify = new Set<string>();
-  resources.defer(() => { for (const root of roots.values()) Uint8Array.prototype.fill.call(root.bytes, 0); roots.clear(); prefixes.clear(); counts.clear(); verify.clear(); });
+  const work = args.work ?? new DeviceSetupHistoryWork(current), verify: VerifyCache = args.verify ?? new Set();
+  resources.defer(() => { for (const root of roots.values()) Uint8Array.prototype.fill.call(root.bytes, 0); roots.clear(); prefixes.clear(); counts.clear(); });
   let complete = false;
   try {
     const sourceEvents = args.events, sourceBarriers = args.barriers; current();
@@ -79,13 +97,14 @@ export async function closeDeviceSetupHistory(args: {
     };
     const seeds = new Set<string>();
     for (const plan of plans) for (const fp of plan.roots) { work.visit(); await admit(plan.vault, fp); seeds.add(rootId(plan.vault, fp)); }
+    for (const { vault, fp } of args.toBeNamed ?? []) { work.visit(); if (!plans.some(plan => plan.vault === vault)) fail('invalid-local-state'); await admit(vault, fp); seeds.add(rootId(vault, fp)); }
     const lookup = (available: ReadonlySet<string>): KeyLookup => (tier, epoch) => {
       current(); const vault = tiers.get(tier), parsed = parseEpochId(epoch); if (!vault || !parsed) return null;
       const id = prefixes.get(vault + ':' + parsed.fp8); if (!id || !available.has(id)) return null;
       return tierKey(toHex(roots.get(id)!.bytes), epoch, tier);
     };
     let lookupFailure: { error: unknown } | undefined, conflict = false;
-    const trial = (keyFor: KeyLookup): Trial => {
+    const trial = (keyFor: KeyLookup, events: readonly VerifiedEvent[], carriedOnly = false): Trial => {
       current(); work.charge(events.length + barriers.length + args.snapshot.records.length);
       // Plaintext never crosses a key basis, direction or round. Only signature checks are shared.
       const opened = args.openedForBasis ? args.openedForBasis(keyFor) : new Map<string, OpenResult>();
@@ -96,7 +115,7 @@ export async function closeDeviceSetupHistory(args: {
       let ledger: Ledger;
       try {
         ledger = buildEpochTrialLedger({ snapshot: args.snapshot, events, barriers,
-          keyFor, tierIndex: args.tierIndex, caches: { verify, open: opened }, scope: resources, listedSigners: args.listedSigners === true }).ledger;
+          keyFor, tierIndex: args.tierIndex, caches: { verify, open: opened }, scope: resources, listedSigners: args.listedSigners === true, carriedOnly }).ledger;
       } catch (error) { current(); if (lookupFailure) throw lookupFailure.error; throw error; }
       current(); if (lookupFailure) throw lookupFailure.error;
       current(); const claims = captureDeviceSetupConfigClaims({ ledger, scopes, work });
@@ -118,20 +137,45 @@ export async function closeDeviceSetupHistory(args: {
         catch (error) { lookupFailure ??= { error }; throw error; }
       }
     };
-    let final: Trial;
+    /** What of the packet's facts lies open in this trial with an author that it binds to nobody. */
+    const unattributed = (from: Trial): Set<string> => {
+      const out = new Set<string>();
+      for (const [id, opened] of from.opened) {
+        work.visit(); if (!opened.ok || !PACKET_FACT_TYPES.has(opened.fact.content.type) || from.ledger.devices.has(opened.fact.author)) continue;
+        const vault = tiers.get(opened.fact.tierId), plan = plans.find(plan => plan.vault === vault);
+        if (plan && !onlyIdentityRemoval(opened.fact.content, allowedSigners(args.snapshot.ledger.record, plan.owner))) out.add(id);
+      }
+      return out;
+    };
+    /** What lies in a vault that isn't handed on: the new device never gets it. So what this one could prove is judged without it, and it is no reason that the new one can't open it; all else goes on seeing it. */
+    const elsewhere = new Set<string>();
+    if (args.leaveOut === true) {
+      const others = new Set<string>();
+      for (const entry of args.snapshot.ledger.record.vaults) for (const tier of Object.values(entry.tiers)) { work.visit(); if (!tiers.has(tier)) others.add(tier); }
+      for (const event of events) { work.visit(); const tier = readFactTags(event)?.tierId; if (tier && others.has(tier)) elsewhere.add(event.id); }
+    }
+    const given = (from: readonly VerifiedEvent[]): readonly VerifiedEvent[] => elsewhere.size ? from.filter(event => !elsewhere.has(event.id)) : from;
+    let final: Trial, full: Trial, leftOut: ReadonlySet<string> = new Set<string>(), kept: readonly VerifiedEvent[] = events;
     for (;;) {
-      const available = new Set(roots.keys()), positive = trial(lookup(available));
-      const negative = trial(union(lookup(available))); current(); if (conflict) fail('key-conflict');
+      const available = new Set(roots.keys()), positive = trial(lookup(available), given(kept));
+      const negative = trial(union(lookup(available)), kept); current(); if (conflict) fail('key-conflict');
       let added = false;
       for (const [key, claim] of negative.claims) {
         work.visit(); if (!positive.claims.has(key) || available.has(rootId(claim.vault, claim.fp))) continue;
         await admit(claim.vault, claim.fp); added = true;
       }
       if (added) continue;
+      if (args.leaveOut === true) {
+        // Always worked out from every fact under all the roots there are by now: one more root can bind an author, or open what an unknown one wrote.
+        const out = unattributed(leftOut.size ? trial(lookup(available), given(events)) : positive);
+        if (out.size !== leftOut.size || [...out].some(id => !leftOut.has(id))) { leftOut = out; kept = events.filter(event => !out.has(event.id)); continue; }
+        if (leftOut.size && unattributed(positive).size) fail('state-not-ready');
+      }
+      full = leftOut.size ? trial(union(lookup(available)), events) : negative; current(); if (conflict) fail('key-conflict');
       // Even an already seeded target fingerprint cannot excuse an unrooted historical carrier.
       for (const key of negative.claims.keys()) { work.visit(); if (!positive.claims.has(key)) fail('state-not-ready'); }
       for (const event of events) {
-        work.visit(); const tier = readFactTags(event)?.tierId, status = negative.ledger.status.get(event.id);
+        work.visit(); const tier = readFactTags(event)?.tierId, status = full.ledger.status.get(event.id);
         if (tier && tiers.has(tier) && status?.kind === 'parked' && (status.reason === 'no-key' || status.reason === 'newer-version')) fail('state-not-ready');
       }
       final = negative; break;
@@ -139,13 +183,13 @@ export async function closeDeviceSetupHistory(args: {
     // Rebuild from pinned seeds. Final negative knowledge is a veto, never positive authority.
     // This deliberately holds when authority witnesses changed; no replacement authority may be
     // bootstrapped by the very root whose original claim it would retrospectively justify.
-    const replay = new Set(seeds);
+    const replay = new Set(seeds); let provable: Ledger;
     for (;;) {
-      const positive = trial(lookup(replay));
+      const positive = trial(lookup(replay), given(kept)), same = sameAuthority(positive, final, elsewhere, work);
       let added = false;
       for (const [key, claim] of positive.claims) {
         work.visit(); if (!final.claims.has(key) || replay.has(rootId(claim.vault, claim.fp))) continue;
-        if (!sameAuthority(positive, final, claim, work)) continue;
+        if (!same(claim)) continue;
         const id = rootId(claim.vault, claim.fp); if (!roots.has(id)) fail('state-not-ready');
         // Admit only after this entire round's positive trial; its key basis is immutable.
         replay.add(id); added = true;
@@ -153,14 +197,16 @@ export async function closeDeviceSetupHistory(args: {
       if (added) continue;
       if (replay.size !== roots.size) fail('state-not-ready');
       for (const [key, claim] of final.claims) {
-        work.visit(); if (!positive.claims.has(key) || !sameAuthority(positive, final, claim, work)) fail('state-not-ready');
+        work.visit(); if (!positive.claims.has(key) || !same(claim)) fail('state-not-ready');
       }
-      break;
+      // The rounds above compare two judgements of one state, so both know the same removals. The new device knows only those that a fact in the packet carries.
+      const { removals, heldBack } = args.snapshot.ledger;
+      provable = args.leaveOut === true && (removals.length > 0 || heldBack && heldBack.size > 0) ? trial(lookup(replay), given(kept), true).ledger : positive.ledger; break;
     }
     current(); const result = [...roots.values()].sort((a, b) => rootId(a.vault, a.fp) < rootId(b.vault, b.fp) ? -1 : rootId(a.vault, a.fp) > rootId(b.vault, b.fp) ? 1 : 0);
     const occupiedItems = new Set<string>();
-    for (const opened of final.opened.values()) { work.visit(); if (opened.ok) occupiedItems.add(opened.fact.content.item); }
-    complete = true; return Object.freeze({ roots: Object.freeze(result), ledger: final.ledger, occupiedItems: Object.freeze([...occupiedItems].sort()) });
+    for (const opened of full.opened.values()) { work.visit(); if (opened.ok) occupiedItems.add(opened.fact.content.item); }
+    complete = true; return Object.freeze({ roots: Object.freeze(result), ledger: full.ledger, provable, leftOut, occupiedItems: Object.freeze([...occupiedItems].sort()) });
   } finally {
     if (!complete) resources.cancel();
     else {
@@ -171,19 +217,33 @@ export async function closeDeviceSetupHistory(args: {
 }
 
 /** Conservative ordinary witness congruence. Full chain equality can hold a legitimate history
- * until an ordinary refresh; accepting a changed or circular authority basis is never a fallback. */
-function sameAuthority(positive: Trial, final: Trial, claim: DeviceSetupConfigClaim, work: DeviceSetupHistoryWork): boolean {
+ * until an ordinary refresh; accepting a changed or circular authority basis is never a fallback.
+ * What does not depend on the claim is worked out once for the pair of trials, on the first claim that asks: neither trial changes once it is built. */
+function sameAuthority(positive: Trial, final: Trial, elsewhere: ReadonlySet<string>, work: DeviceSetupHistoryWork): (claim: DeviceSetupConfigClaim) => boolean {
   const p = positive.ledger, n = final.ledger;
-  for (const id of new Set([claim.carrier, claim.association, claim.selectedBy])) {
-    work.visit(); const fact = p.facts.get(id), other = n.facts.get(id);
-    if (!fact || !other || fact.batchN !== other.batchN || p.status.get(id)?.kind !== 'accepted' || n.status.get(id)?.kind !== 'accepted') return false;
-    // Check all opened predecessors, including refused carriers. A newly opened predecessor can
-    // change ordinary sequence acceptance without changing the selected configuration fields.
-    for (const [priorId, opened] of final.opened) {
-      work.visit(); if (!opened.ok || opened.fact.author !== fact.author || opened.fact.counter > fact.counter) continue;
-      if (!positive.opened.get(priorId)?.ok) return false;
+  /** For each author, the lowest counter of a fact only the final trial could open. Every opened predecessor counts, a refused carrier too: a newly opened predecessor can
+   * change ordinary sequence acceptance without changing the selected configuration fields, so a fact at or past that counter has not the same authority in both. One `elsewhere` isn't the new device's to open; what it changes shows in the statuses and the devices compared below. */
+  let unopened: Map<string, number> | null = null, devices: boolean | null = null;
+  const firstUnopened = (): Map<string, number> => {
+    const lowest = new Map<string, number>();
+    for (const [id, opened] of final.opened) {
+      work.visit(); if (!opened.ok || elsewhere.has(id) || positive.opened.get(id)?.ok) continue;
+      const { author, counter } = opened.fact, held = lowest.get(author); if (held === undefined || counter < held) lowest.set(author, counter);
     }
-  }
+    return lowest;
+  };
+  return claim => {
+    for (const id of new Set([claim.carrier, claim.association, claim.selectedBy])) {
+      work.visit(); const fact = p.facts.get(id), other = n.facts.get(id);
+      if (!fact || !other || fact.batchN !== other.batchN || p.status.get(id)?.kind !== 'accepted' || n.status.get(id)?.kind !== 'accepted') return false;
+      const from = (unopened ??= firstUnopened()).get(fact.author);
+      if (from !== undefined && from <= fact.counter) return false;
+    }
+    return devices ??= sameDevices(p, n, work);
+  };
+}
+
+function sameDevices(p: Ledger, n: Ledger, work: DeviceSetupHistoryWork): boolean {
   for (const [device, binding] of p.devices) {
     work.visit(); const other = n.devices.get(device);
     const pChain = p.chainFor(device, binding.person), nChain = n.chainFor(device, binding.person);

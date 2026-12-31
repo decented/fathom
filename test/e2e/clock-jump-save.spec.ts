@@ -5,7 +5,7 @@ import { tempDir } from './fixtures/exports';
 import { createRelay, type RelayFixture } from './fixtures/relay';
 import { makeSyncFamilyFixture } from './fixtures/sync-family';
 import { selfSignedTls } from './fixtures/tls';
-import { nav, runBatch, writeEntry } from './helpers';
+import { nav, runBatch, writeEntry, pressRestoreIt, restoreOver } from './helpers';
 
 // A deleted entry is erased once its tombstone has been held 7 days and a batch confirmed it (spec 05 §7). A long clock jump in an open tab makes the running session erase it, and the
 // next save must still go through (it was refused as "would un-accept an own fact" and the editor said "That could not be saved").
@@ -30,8 +30,9 @@ async function restoreFamily(page: Page, endpoints: string[], name: string): Pro
   await chooser.setFiles(path);
   await expect(page.getByText(/\.fathom \(/)).toBeVisible();
   await page.getByRole('button', { name: 'Restore', exact: true }).click();
+  await pressRestoreIt(page); // how old the backup is (05 §9)
   await expect(page.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
-  await expect(page.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0, { timeout: 60_000 });
+  await restoreOver(page);
 }
 const ids = (relay: RelayFixture, kind: number): Set<string> => new Set(relay.events().filter((event) => event.kind === kind).map((event) => event.id));
 const fresh = (relay: RelayFixture, kind: number, before: ReadonlySet<string>): string[] => [...ids(relay, kind)].filter((id) => !before.has(id));

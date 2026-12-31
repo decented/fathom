@@ -1,9 +1,11 @@
 <script lang="ts">
   import { personNames } from '../person-names';
   import PersonCounter from '../PersonCounter.svelte';
+  import { tick as drawn } from 'svelte';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import { projectDetail, projects } from '$lib/views';
+  import { stillShared } from '../../core/model/still-shared';
   import ConfirmDialog from '../log/ConfirmDialog.svelte';
   import { longDate } from '../log/format';
   import { liveSnapshot } from '../log/live.svelte';
@@ -11,13 +13,18 @@
   import { FAMILY_VIEW } from '../shell/controller';
   import { shell } from '../shell/shell.svelte';
   import { t } from '../t';
-  import { createPlanActions } from './actions.svelte';
+  import { deletionNote } from '../wording/wording';
+  import WordingLine from '../wording/WordingLine.svelte';
+  import { createPlanActions, leaveNotice } from './actions.svelte';
   import { liveClock } from './clock.svelte';
   import { deadlineText } from './format';
   import { calendarBackTarget, carryItemQuery } from '../calendar/navigation';
   import { projectOwner } from './locate';
+  import { settleFocus } from './refocus';
+  import { tierOf } from './requests';
   import './plan.css';
   import TodoItem from './TodoItem.svelte';
+  import GoneForms from './GoneForms.svelte';
   import UndoToast from './UndoToast.svelte';
 
   // One project (spec 08 §2): description and deadline at the top, then its open to-dos, then the log entries linked to it, newest first.
@@ -37,30 +44,45 @@
   const ownerProjects = $derived(live.value && owner !== null ? projects(live.value, owner, viewer, clock.tz) : []);
   const who = $derived(shell.snap.people.find((m) => m.pubkey === owner));
 
+  /** The person's own private thing in their shared project, which the badge above doesn't speak for (08 §4). */
+  const keptHere = (item: string, type: 'entry' | 'todo'): boolean => !!live.value && owner === viewer && detail?.project.shared === true && tierOf(live.value, owner, item, type) === 'private' && stillShared(live.value, owner, item, type).length === 0;
+
   // Opened from a calendar deadline: Back returns to that calendar page (spec 09); otherwise to the plan list.
   const calendarBack = $derived(calendarBackTarget(page.url.searchParams));
 
   let confirming = $state(false);
   let busy = $state(false);
 
-  async function status(next: 'active' | 'done' | 'archived'): Promise<void> {
+  const pageHeading = () => [document.querySelector<HTMLElement>('main h1'), document.getElementById('main')];
+
+  async function status(next: 'active' | 'done' | 'archived', pressed: HTMLElement): Promise<void> {
     if (owner === null || busy) return;
     busy = true;
-    await actions.setStatus(owner, id, next);
+    const ok = await actions.setStatus(owner, id, next);
     busy = false;
+    if (!ok) return;
+    await drawn();
+    settleFocus(pressed, pageHeading());
   }
 
   async function remove(): Promise<void> {
     if (owner === null || busy) return;
     busy = true;
+    const gone = { owner, id, title: detail?.project.title ?? '' };
     const ok = await actions.deleteProject(owner, id);
     busy = false;
     confirming = false;
-    if (ok) void goto('/plan');
+    if (ok) {
+      leaveNotice({ kind: 'deleted', ...gone });
+      await goto('/plan');
+      settleFocus(null, pageHeading());
+    }
   }
 </script>
 
 <svelte:head><title>{t('plan.project')}</title></svelte:head>
+
+{#if live.value}<GoneForms snap={live.value} {actions} {clock} projects={ownerProjects} {readOnly} />{/if}
 
 {#if detail}
   {@const p = detail.project}
@@ -73,7 +95,7 @@
         <span class="plan-chip">{p.status === 'active' ? t('plan.statusActive') : p.status === 'done' ? t('plan.statusDone') : t('plan.statusArchived')}</span>
         {#if p.shared}<span class="plan-chip">{t(shell.snap.profile?.role === 'adult' ? 'solo.sharedProject' : 'plan.sharedBadge')}</span>{/if}
         {#if p.deadline.kind !== 'none'}<span>{deadlineText(p.deadline, clock.tz)}</span>{/if}
-        {#if p.confirmation === 'not-yet-confirmed'}<span>{t('sync.notConfirmed')}</span>{/if}
+        {#if p.confirmation === 'not-yet-confirmed'}<span class="unconfirmed-mark" role="img" aria-label={t('sync.notConfirmed')} title={t('sync.notConfirmed')}></span>{/if}
       </p>
     </header>
 
@@ -86,11 +108,11 @@
         {#if p.can.edit}
           <a class="button primary plan-link-button" href={`/plan/project/${id}/edit${carryItemQuery(page.url.searchParams)}`}>{t('common.edit')}</a>
           {#if p.status === 'active'}
-            <button type="button" disabled={busy} onclick={() => void status('done')}>{t('plan.markDone')}</button>
-            <button type="button" disabled={busy} onclick={() => void status('archived')}>{t('plan.archive')}</button>
+            <button type="button" aria-disabled={busy} onclick={(e) => void status('done', e.currentTarget)}>{t('plan.markDone')}</button>
+            <button type="button" aria-disabled={busy} onclick={(e) => void status('archived', e.currentTarget)}>{t('plan.archive')}</button>
           {:else}
-            <button type="button" disabled={busy} onclick={() => void status('active')}>{t('plan.reopen')}</button>
-            {#if p.status === 'done'}<button type="button" disabled={busy} onclick={() => void status('archived')}>{t('plan.archive')}</button>{/if}
+            <button type="button" aria-disabled={busy} onclick={(e) => void status('active', e.currentTarget)}>{t('plan.reopen')}</button>
+            {#if p.status === 'done'}<button type="button" aria-disabled={busy} onclick={(e) => void status('archived', e.currentTarget)}>{t('plan.archive')}</button>{/if}
           {/if}
         {/if}
         {#if p.can.delete}<button type="button" onclick={() => (confirming = true)}>{t('plan.deleteProject')}</button>{/if}
@@ -106,7 +128,7 @@
         <p class="empty">{t('plan.noOpenTodos')}</p>
       {:else}
         <ul>
-          {#each detail.openTodos as row (row.id)}<TodoItem {row} {actions} {clock} projects={ownerProjects} {readOnly} />{/each}
+          {#each detail.openTodos as row (row.id)}<TodoItem {row} {actions} {clock} projects={ownerProjects} {readOnly} onlyYou={keptHere(row.id, 'todo')} />{/each}
         </ul>
       {/if}
     </section>
@@ -122,17 +144,19 @@
               <a class="entry" href={`/log/${e.id}`}>
                 <span class="date">{longDate(e.date)}</span>
                 <span class="title">{e.title || t('entry.untitled')}</span>
+                {#if keptHere(e.id, 'entry')}<span class="plan-chip">{t('plan.onlyYou')}</span>{/if}
               </a>
             </li>
           {/each}
         </ul>
       {/if}
     </section>
+    <WordingLine owner={owner ?? ''} item={id} type="project" />
   </article>
   <UndoToast {actions} />
 
   {#if confirming}
-    <ConfirmDialog message={t('entry.deleteProjectConfirm')} note={deleteCopiesNote(shell.snap.session, shell.snap.profile?.role === 'adult')} confirmLabel={t('common.delete')} {busy} onconfirm={() => void remove()} oncancel={() => (confirming = false)} />
+    <ConfirmDialog message={t('entry.deleteProjectConfirm', { title: p.title })} note={deletionNote(deleteCopiesNote(shell.snap.session, shell.snap.profile?.role === 'adult'), live.value, owner ?? '', id, 'project', viewer)} confirmLabel={t('common.delete')} {busy} onconfirm={() => void remove()} oncancel={() => (confirming = false)} />
   {/if}
 {:else if live.value}
   <p role="status">{t('errors.notFound')}</p>

@@ -2,7 +2,7 @@ import { afterEach, expect, test } from 'vitest';
 import { prepareWrapOriginFixture } from '../../../../test/fixtures/wrap-origin';
 import type { SessionOutbox } from './outbox-session';
 import { epochIndexName, epochKeyName, rootKeyName } from '../keys/keyring';
-import { epochId, rootFingerprint } from '../keys/vault';
+import { epochId, rootFingerprint, tierKey } from '../keys/vault';
 import { utf8 } from '../bytes';
 import { dbName, outboxKeyOf } from '../store/store';
 import { createMetaVault, metaKeyName } from '../keys/meta-seal';
@@ -45,17 +45,32 @@ for (const target of ['head', 'wrap', 'sender', 'recipient', 'configuration'] as
   });
 }
 
-for (const change of ['root-missing', 'root-conflict', 'history-missing', 'outside-chunk-conflict'] as const) {
+for (const change of ['root-missing', 'root-conflict', 'outside-chunk-conflict'] as const) {
   test(`fresh complete epoch inventory refuses ${change} despite live cached keys`, async () => {
     const { h, port, options } = await fixture(change === 'outside-chunk-conflict' ? 65 : 1), v = h.s.fx.vaults.mum, snapshot = h.core.snapshot();
     if (change === 'root-missing') await h.keys.delete(rootKeyName(v.vaultId, rootFingerprint(v.root)));
     if (change === 'root-conflict') await h.keys.put(rootKeyName(v.vaultId, rootFingerprint(v.root)), new Uint8Array(32).fill(7));
-    if (change === 'history-missing') await h.keys.put(epochIndexName(v.tiers.family!), utf8(JSON.stringify([epochId(2, 'ee'.repeat(32))])));
     if (change === 'outside-chunk-conflict') await h.keys.put(epochKeyName(v.tiers.family!, epochId(65, v.root)), new Uint8Array(32).fill(9));
     expect((await port.inspectEpochPublication(options)).kind).toBe('refused');
     expect(h.core.snapshot()).toBe(snapshot);
   });
 }
+
+// Spec 04 §5 "A key that isn't here".
+test('an earlier epoch whose key isn\'t here doesn\'t hold up the publication of the current one', async () => {
+  const { h, port, options } = await fixture(), v = h.s.fx.vaults.mum, snapshot = h.core.snapshot(), earlier = epochId(2, 'ee'.repeat(32));
+  await h.keys.put(epochIndexName(v.tiers.family!), utf8(JSON.stringify([earlier]))); expect(await h.keys.get(epochKeyName(v.tiers.family!, earlier)) ?? null).toBeNull();
+  expect((await port.inspectEpochPublication(options)).kind).toBe('current-epoch-evidence');
+  expect(h.core.snapshot()).toBe(snapshot);
+});
+
+test('the current epoch isn\'t published where its own key isn\'t here, neither stored nor to be made from the root, though an earlier one\'s is', async () => {
+  const { h, port, options } = await fixture(), v = h.s.fx.vaults.mum, snapshot = h.core.snapshot(), now = epochId(1, v.root), other = 'ee'.repeat(32), earlier = epochId(1, other);
+  await h.keys.delete(rootKeyName(v.vaultId, rootFingerprint(v.root))); await h.keys.delete(epochKeyName(v.tiers.family!, now));
+  await h.keys.put(epochKeyName(v.tiers.family!, earlier), tierKey(other, earlier, v.tiers.family!)); await h.keys.put(epochIndexName(v.tiers.family!), utf8(JSON.stringify([earlier, now])));
+  expect((await port.inspectEpochPublication(options)).kind).toBe('refused');
+  expect(h.core.snapshot()).toBe(snapshot);
+});
 
 for (const marker of ['sender-missing', 'recipient-missing', 'queue-missing', 'authored', 'origin-missing'] as const) {
   test(`physical epoch ${marker} refuses over cached acceptance`, async () => {

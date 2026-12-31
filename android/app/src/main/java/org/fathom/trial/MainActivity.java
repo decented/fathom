@@ -8,6 +8,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(FathomCapturePlugin.class);
         registerPlugin(FathomVaultPlugin.class);
         registerPlugin(FathomFilesPlugin.class);
+        registerPlugin(FathomCameraPlugin.class);
         registerPlugin(FathomRemindersPlugin.class);
         registerPlugin(FathomScreenPlugin.class);
         registerPlugin(FathomBackPlugin.class);

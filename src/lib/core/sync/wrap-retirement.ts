@@ -13,10 +13,12 @@ import { decodeHelloProof, helloMarkerName, helloNamingKey, helloProofName } fro
 import { helloSuperseded } from './hello-publication';
 import { decodeHistoryProof, historyMarkerName, historyNamingKey, historyProofName } from './record-history-evidence';
 import { historySuperseded } from './record-history';
+import { olderRecordCopy } from './record-versions';
+import { outboxQuorum, recordTransitionTargets, type OutboxConfiguration } from './outbox';
 
 export interface WrapRetirementDeps {
   rawStore: Store; vault: MetaVault; device: DeviceKey; person: string;
-  snapshot(): Snapshot | null; configs(): ReadonlyMap<string, unknown>;
+  snapshot(): Snapshot | null; configs(): ReadonlyMap<string, unknown>; configuration(): OutboxConfiguration;
   scope: OpeningScope; check(): void;
 }
 /** Sealed proof values are bounded by the same 4096-character plaintext limit (record and re-root proofs alike). */
@@ -25,7 +27,8 @@ const PROOF_MAX_SEALED_CHARS = REROOT_PROOF_MAX_SEALED_CHARS;
 /**
  * Retires this device's staged gift wraps that are proven superseded (spec 05 §5 "Gift-wrap publication", M4 task 5): their queue rows and sealed local origins go
  * in one commit; the wrap rows stay (local, and in the export). Retirement needs concrete supersession, never merely authority that is unprovable now:
- *  - a record envelope this device staged for an older record version than the accepted one (the accepted record never goes back);
+ *  - a record envelope this device staged for an older record version, once the relays have it (its sealed intent stays, so it isn't made again), or once nobody is owed it any more: whoever it
+ *    is for is no longer in the family, no longer listed, or removed (`olderRecordCopy`). One not sent yet stays: the newest version is taken in only after it (05 §5);
  *  - a re-root wrap whose root a later re-root replaced, or a root hello whose root the record already lists (`rerootRootCurrency`);
  *  - a re-root lock or delivery whose recipient is gone for good: a guardian removed from the family, a device removed or bound again (`rerootRecipientGone`);
  *  - a `devices` hello whose device the record now lists, whose device is no longer bound live to the member, or addressed to a managing guardian who is no
@@ -40,7 +43,7 @@ export async function retireSupersededWraps(deps: WrapRetirementDeps): Promise<n
   const { rawStore: store, vault, scope, check } = deps;
   const snapshot = deps.snapshot(); check();
   if (!snapshot) return 0;
-  const record = snapshot.ledger.record, configs = deps.configs();
+  const record = snapshot.ledger.record, configs = deps.configs(), configuration = deps.configuration();
   const all = await scope.wait(() => store.readAll()); check();
   const events = new Map(all.events.map(row => [row.id, row]));
   const recordKey = retainedRecordNamingKey(deps.device, scope, check);
@@ -113,7 +116,11 @@ export async function retireSupersededWraps(deps: WrapRetirementDeps): Promise<n
       }
       const proof = recordProof();
       if (proof && proof.tuple[2] === record.familyId && proof.tuple[3] !== record.eventId && proof.tuple[4] === deps.person && proof.tuple[5] === deps.device.pubkey) {
-        del.push(queue.id); meta[recordName] = null; meta[proof.intentName] = null;
+        if (olderRecordCopy(snapshot, proof.tuple, proof.senderBinding, proof.recipientBinding) === 'gone') { del.push(queue.id); meta[recordName] = null; meta[proof.intentName] = null; }
+        else {
+          const left = recordTransitionTargets(configuration, snapshot.records, proof.tuple[3]), sent = (targets: readonly { id: string }[]): boolean => outboxQuorum(queue.relays, targets.map(target => target.id)).sent;
+          if (sent(configuration.relays) && (left.length === 0 || sent(left))) { del.push(queue.id); meta[recordName] = null; }
+        }
       }
     } catch (error) {
       // An origin that does not open or decode proves nothing either way: the wrap stays as it is.

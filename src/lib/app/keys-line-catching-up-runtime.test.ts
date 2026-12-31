@@ -5,15 +5,14 @@
  * Mum's phone (this device) stages her `family` tier delivery to Dad's phone under record head N while the relay is offline, so it stays unsent. Dad's
  * tablet was removed earlier and Mum's config already answers that removal (the keys line's gate is open, and no rotation is owed). Then a `vault.config`
  * edit from Mum's laptop arrives, under the same head N, naming a root this phone does not hold:
- *   - `missing-keys`: an older root in `roots` (not current), so the inventory promises its first epoch and this phone has no key for it;
+ *   - an older root in `roots` (not current), whose first epoch this phone has no key for;
  *   - `no-root` (a sibling the draft does not name): a successor root marked current, which this phone has not installed yet (its root delivery has not
  *     arrived).
- * Both pass by themselves once the keys or the root arrive (a key-access change stages and proves again). The relay then comes back.
+ * The relay then comes back. The second passes by itself once the root arrives (a key-access change stages and proves again).
  *
  * The `no-root` test asserts the DESIRED behaviour (rule R2'): the keys line is never `cannot-send` (catching up, or nothing, is the honest answer); the
  * publisher's own epoch prepare for the delivery answers a catching-up reason, never `invalid-local-state`; and the other wraps in the same pass (the record
- * envelopes to Dad's phone) still go out. It failed on the trial 21 source at the keys-line and prepare assertions. The `missing-keys` test pins today's
- * `cannot-send` as an open finding (the draft's R2 was withdrawn; see the comment above it).
+ * envelopes to Dad's phone) still go out. It failed on the trial 21 source at the keys-line and prepare assertions. With the first, the keys that are here go all the same (04 §5).
  *
  * Real Core, crypto and Runtime; memory storage; a controlled transport and clock (no Worker, relay or phone).
  */
@@ -160,7 +159,7 @@ async function world() {
 
   /** Head N, relay offline: the delivery to Dad's phone and the record envelopes are staged and offered, and not sent. Then Mum's laptop's config edit
    * arrives (still head N) and the relay comes back. Returns the delivery and the record envelopes to Dad's phone. */
-  async function stageThenConfig(roots: RootsEdit) {
+  async function stageThenConfig(roots: RootsEdit, /** Another delivery takes its place. */ replaced = false) {
     await drive(async () => { const wraps = await wrapsToDad(); return wraps.epoch.length === 1 && wraps.other.length > 0 && wraps.epoch.every(id => offered.some(value => value.id === id)); });
     const before = await wrapsToDad(), delivery = before.epoch[0]!;
     expect((await queue(delivery))!.relays).toEqual({});
@@ -177,8 +176,11 @@ async function world() {
     online = true;
     session.requestOutbox();
     // The other wraps of the pass: the record envelopes to Dad's phone go out.
-    await drive(async () => { for (const id of before.other) if ((await queue(id))?.relays[RELAY]?.state !== 'ok') return false;
-      return prepares.some(value => value.wrapId === delivery && value.phase === 'after-config'); });
+    const went = async (id: string) => { const row = await queue(id); return row ? row.relays[RELAY]?.state === 'ok' : offered.some(value => value.id === id && value.phase === 'after-config'); };
+    await drive(async () => { for (const id of before.other) if (!(await went(id))) return false;
+      if (!replaced) return prepares.some(value => value.wrapId === delivery && value.phase === 'after-config');
+      for (const id of (await wrapsToDad()).epoch) if (id !== delivery && (await queue(id))?.relays[RELAY]?.state === 'ok') return true;
+      return false; });
     for (let i = 0; i < 10; i++) { await clock.advance(500); await turn(); await new Promise(yes => setTimeout(yes, 20)); }
     return { delivery, before };
   }
@@ -213,23 +215,20 @@ async function world() {
     return { line, staged, lane: [...new Set(after)], direct };
   }
 
-  return { s, mum, core, port, session, store, clock, headN, offered, prepares, stagings, keysLine, errors, queue, stageThenConfig, verdict, observe };
+  return { wrapsToDad, s, mum, core, port, session, store, clock, headN, offered, prepares, stagings, keysLine, errors, queue, stageThenConfig, verdict, observe };
 }
 
-// OPEN FINDING (keys line, part 2): the draft's rule R2 (report `missing-keys` from the inventory build as catching up) was withdrawn. No flow is known that
-// delivers a person's own `family` keys to that person's own devices, so "catching up" could be shown for ever, and `keys-waiting-after-edit.test.ts` pins a
-// local-evidence `missing-keys` as `cannot-send`. This test pins today's answer, `cannot-send`, until a ruling decides that such a key has a delivery path.
-it('P2 (missing-keys), open finding: a config edit naming a root this phone never held, under the same record version: pins today\'s `cannot-send`, and the pass goes on', async () => {
+// Spec 04 §5 (26 December): an earlier root's key that isn't here holds nothing up. The delivery made ready before gives way to one that says the same with the new list of roots, and that one goes.
+it('P2 (missing-keys): a config edit naming a root this phone never held, under the same record version: the current keys still go, and nothing says that they can\'t', async () => {
   const w = await world();
   const older = rootFingerprint('5e'.repeat(32));
-  const { delivery, before } = await w.stageThenConfig(() => ({ [older]: {} }));
-  for (const id of before.other) expect((await w.queue(id))!.relays[RELAY]?.state).toBe('ok');
-  const today = await w.observe(delivery);
-  expect(today.staged).toContain('refused:missing-keys');
-  expect(today.line).toContain('cannot-send');
-  expect(today.last).toBe('cannot-send');
-  expect(today.lane).toEqual(['invalid-local-state']);
-  expect(today.direct).toEqual({ kind: 'refused', reason: 'invalid-local-state' });
+  const { delivery, before } = await w.stageThenConfig(() => ({ [older]: {} }), true);
+  expect(w.offered.filter(value => value.phase === 'after-config').map(value => value.id)).toEqual(expect.arrayContaining(before.other));
+  const { epoch } = await w.wrapsToDad(), sent = await Promise.all(epoch.filter(id => id !== delivery).map(async id => (await w.queue(id))?.relays[RELAY]?.state));
+  expect(sent).toEqual(['ok']);
+  const now = await w.observe(delivery);
+  expect([now.staged.filter(value => value.startsWith('refused')), now.line.filter(value => value !== null), now.last]).toEqual([[], [], null]);
+  expect(now.direct.kind).toBe('refused');
 }, 120_000);
 
 it('P2 sibling (no-root): a successor root this phone has not installed yet, under the same record version: catching up, never cannot-send, and the pass goes on', async () => {

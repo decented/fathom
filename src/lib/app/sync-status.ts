@@ -1,7 +1,7 @@
 import type { TrustedOutboxSnapshot } from '../core/sync/outbox';
-import type { KeysWaiting } from './keys-waiting';
-import { localQueueView, type LocalQueueView } from '../views';
-import type { MediaQueueHold } from '../views/sync-queue';
+import type { KeysRefused, KeysWaiting } from './keys-waiting';
+// The queue's view alone: every start of the app loads this file, and the index would bring every other view with it.
+import { localQueueView, type LocalQueueView, type MediaQueueHold } from '../views/sync-queue';
 
 /** Spec 05 §6 origin network lease: off (no lane wants it), waiting (wanted, but the tab is hidden, offline or read-only, or earlier work is
  * still finishing), busy (another tab or profile holds it), running (this profile holds it), stopping, held (cleanup could not finish). */
@@ -12,8 +12,8 @@ export type SyncLaneState = 'idle' | 'queued' | 'running';
  * or not one of the live relays), refused (the relay refused the subscription or AUTH), unreachable (no connection). Never a completeness claim. */
 export type LiveRelayState = 'connected' | 'waiting' | 'refused' | 'unreachable';
 /** Spec 05 §6 (task 12a): per configured relay, when catch-up last finished reading it (agreement, or a paged sweep that reached its end), and whether it is read
- * by paging (no NIP-77), which never claims completeness. */
-export interface RelayCheck { readonly endpoint: string; readonly checkedAtSec: number | null; readonly paged: boolean }
+ * by paging (no NIP-77), which never claims completeness. `noNotices`: it gave facts in ten passes and took no question for notices of removals (spec 04 §5), so another relay has to bring those. */
+export interface RelayCheck { readonly endpoint: string; readonly checkedAtSec: number | null; readonly paged: boolean; readonly noNotices?: true }
 /** Local intent and physical ownership per lane only; no connectivity or delivery claim. */
 export interface SyncTransportStatus {
   readonly network: SyncNetworkState;
@@ -40,13 +40,30 @@ export interface SyncTransportStatus {
   readonly wrapBlocker: 'record-too-large' | null;
   /** Spec 04 §6: a rotation's keys may not have reached the family's devices, because this device's fan-out or publication is refused, and the removed device can still read what's written meanwhile. */
   readonly keysWaiting: KeysWaiting | null;
+  /** Keys sent to this device that it could not take in because it holds too much (05 §6). */
+  readonly keysRefused: KeysRefused | null;
   /** Spec 05 §5–6: every configured relay asks for AUTH before it takes a wrap addressed to a person, which identity connections never give, so new family keys
    * and other identity-addressed wraps cannot be sent from here. */
   readonly identityRefused: boolean;
   /** Spec 05 §6 identity inbox: while it opens wraps addressed to this person through the signer, how many of this pass's it has opened. */
   readonly inbox: { readonly opened: number; readonly total: number } | null;
+  /** Spec 04 §5: the devices whose own facts are still being read while the others' are; they get none of this device's keys until then. Absent when there are none. */
+  readonly readingDevices?: readonly string[];
+  /** Spec 05 §6: the devices of which some of what they wrote in one second can't be had from the relays that were read; absent when there are none. */
+  readonly partDevices?: readonly string[];
+  /** Spec 05 §5: messages sealed for this person's identity that wait until they press to have them opened (`ProfileSession.openMessages`); absent when none do. */
+  readonly messagesWaiting?: number;
+  /** Spec 04 §5: the devices whose keys lie here unused beside different ones until one side is removed; absent when none do. */
+  readonly keysHeld?: readonly string[];
+  /** Spec 04 §5 "Facts before sending": this device's own keys wait until it has read what the family wrote; absent when they don't. */
+  readonly ownKeysWait?: true;
+  /** Spec 04 §5: a tier has more epochs than a device takes, so this one's deliveries leave some out; absent when they don't. */
+  readonly keysLeftOut?: true;
 }
-export const SYNC_TRANSPORT_OFF: SyncTransportStatus = Object.freeze({ network: 'off', publish: 'off', live: 'off', ingress: 'idle', media: 'idle', lastSyncAtSec: null, poolFailed: false, poolKeepsFailing: false, relays: [], lastCatchUpAtSec: null, checks: [], wrapBlocker: null, keysWaiting: null, identityRefused: false, inbox: null });
+/** Whether some keys are still to come or to go (spec 04 §5): no screen says "up to date" or "caught up" meanwhile. */
+export const keysAreOpen = (transport: SyncTransportStatus): boolean => (transport.keysHeld?.length ?? 0) > 0 || transport.keysRefused !== null || transport.ownKeysWait === true;
+
+export const SYNC_TRANSPORT_OFF: SyncTransportStatus = Object.freeze({ network: 'off', publish: 'off', live: 'off', ingress: 'idle', media: 'idle', lastSyncAtSec: null, poolFailed: false, poolKeepsFailing: false, relays: [], lastCatchUpAtSec: null, checks: [], wrapBlocker: null, keysWaiting: null, keysRefused: null, identityRefused: false, inbox: null });
 
 /** Metadata only. Viewing or refreshing this state never starts a transport. */
 export type SyncStatusState =

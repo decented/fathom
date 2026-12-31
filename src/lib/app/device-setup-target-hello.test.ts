@@ -1,3 +1,4 @@
+import { DEVICE_SETUP_IMAGE_LIMITS } from '../core/sync/device-setup-store';
 import { createDeviceSetupTargetHelloTransfer, type DeviceSetupTargetHelloTransferPorts } from './device-setup-target-hello-transfer';
 import { IDBKeyRange, IDBObjectStore } from 'fake-indexeddb';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -124,9 +125,9 @@ it('compares physical rows after protected readers actually retire', async () =>
   vi.spyOn(DeviceSetupProtectedRead.prototype, 'close').mockImplementation(async function (this: DeviceSetupProtectedRead) { await close.call(this); if (!changed) { changed = true; await h.store.commit({ meta: { [META.counter]: 'changed-after-secret-retirement' } }); } });
   await expect(h.run()).rejects.toMatchObject({ cause: { reason: 'changed-image' } }); expect(changed).toBe(true); expect(await h.store.meta(META.counter)).toBe('changed-after-secret-retirement');
 });
-it('keeps the initial audit inside the original protected budget', async () => {
+it('keeps the initial audit inside the bound the whole operation has for its rows', async () => {
   const h = await harness(), actual = initial.inspectInitialDeviceSetupTargetImage;
-  vi.spyOn(initial, 'inspectInitialDeviceSetupTargetImage').mockImplementation(async capture => { capture.charge(8 * 1024 * 1024); return actual(capture); });
+  vi.spyOn(initial, 'inspectInitialDeviceSetupTargetImage').mockImplementation(async capture => { capture.charge(DEVICE_SETUP_IMAGE_LIMITS.bytes); return actual(capture); });
   await expect(h.run()).rejects.toBeDefined();
 });
 it('keeps the writer through a cancelled late actual image read and drains before returning', async () => {

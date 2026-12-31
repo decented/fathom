@@ -12,6 +12,7 @@
   // which, so it names neither and takes any characters.
   const unknownKind = $derived(profile?.lock === 'none');
 
+  // A PIN is never offered to the browser's password store, which could fill it in here for whoever opened this screen (spec 15 §4); a passphrase may be kept in one.
   let secret = $state('');
   let input = $state<HTMLInputElement>();
 
@@ -27,6 +28,8 @@
     await shell.unlock(attempt);
   }
 </script>
+
+<svelte:head><title>{t('lock.title')}</title></svelte:head>
 
 <main class="lock">
   <h1>{t('lock.title')}</h1>
@@ -48,7 +51,7 @@
         bind:value={secret}
         type="password"
         inputmode={profile?.lock === 'pin' ? 'numeric' : 'text'}
-        autocomplete="current-password"
+        autocomplete={isPassphrase ? 'current-password' : 'off'}
         aria-invalid={lock.error === 'wrong' ? 'true' : undefined}
         aria-describedby={lock.error ? 'lock-error' : undefined}
         disabled={lock.busy}
@@ -78,7 +81,7 @@
   {/if}
 
   {#if profile}
-    <p>
+    <p class="forgot">
       <a href={forgottenLockHref(profile.id)}>
         {#if profile.role === 'child'}
           {t('lock.forgotChild')}
@@ -112,6 +115,11 @@
     flex-wrap: wrap;
     gap: 0.75rem;
     margin-top: 1rem;
+  }
+  .forgot a {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--target);
   }
   .problem {
     color: var(--danger);

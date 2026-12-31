@@ -1,7 +1,7 @@
 import type { CalendarEvent, CalendarRange, CalendarTime, EventFields, EventOverride, ExpansionOptions, Occurrence, RecurrenceRule, WalkAllowance, WallTime, Weekday } from './types';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
-import { addDays, addYearsClamped, assertDate, assertTime, daysBetween, daysInMonth, instantToWall, isWallTime, wallTimeExists, wallToInstant, weekday } from './wall-time';
+import { addDays, addYearsClamped, assertDate, assertTime, daysBetween, daysInMonth, instantToWall, isWallTime, isCalendarDate, wallTimeExists, wallToInstant, weekday } from './wall-time';
 
 const WEEKDAYS: readonly Weekday[] = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'];
 const MAX_INTEGER = 2_147_483_647;
@@ -116,6 +116,8 @@ interface Facts {
    * whose place a walk allowance cut short (`pending`, with their candidate index): told on a later call, when there is allowance left or none is given.
    */
   overrides?: { error?: RangeError; readonly unknown: Set<string>; readonly pending: Map<string, number> };
+  /** The overrides that no longer fit the event (see `lapsedOverrides`), and those a walk allowance cut short, with their candidate index, told on a later call. */
+  lapsed?: { readonly ids: Set<string>; readonly pending: Map<string, number> };
 }
 /**
  * Facts kept, most recently used last. The working set is every event a screen checks on a render: the family's own, up to 1,024 copies (`COPIES_MAX`) and up to
@@ -459,6 +461,46 @@ function overridesVerdict(event: CalendarEvent, rule: RecurrenceRule, facts: Fac
   }
   if (facts.overrides.error) throw facts.overrides.error;
   return facts.overrides.pending.size === 0 ? facts.overrides.unknown : new Set([...facts.overrides.unknown, ...facts.overrides.pending.keys()]);
+}
+
+/** An event with more overrides than this is refused by the expander's default limit; its overrides are not looked up one by one either. */
+const LAPSED_MAX = 10_000;
+const NONE: ReadonlySet<string> = new Set();
+/**
+ * The overrides (by recurrence id) of a valid series that no longer fit it: one that names no occurrence, or whose own start or end is all-day where the series is timed (or
+ * the other way round). Two devices make such an event without either doing wrong: one changes the series while the other changes one of its dates. The expander stays
+ * strict (such an event throws in every window); a projection leaves these out first, and draws the rest.
+ *
+ * Each is looked up by index in its own period, as `overridesVerdict` does, never by expanding the series; a counted timed series spends the walk it keeps, from the
+ * caller's allowance. One whose place cannot be told (past `EXPAND_REACH`, or cut short by the allowance) is not said to have lapsed. Any other fault, in the event or in an
+ * override, is left for the expander to report. Kept per content, except what an allowance cut short.
+ */
+export function lapsedOverrides(event: CalendarEvent, options: Pick<ExpansionOptions, 'walkAllowance'> = {}): ReadonlySet<string> {
+  if (event.rrule === undefined || !event.overrides?.length || event.overrides.length > LAPSED_MAX) return NONE;
+  const facts = factsOf(event);
+  if (facts.lapsed && facts.lapsed.pending.size === 0) return facts.lapsed.ids;
+  let rule: RecurrenceRule;
+  try { rule = parseRRule(event.rrule); } catch { return NONE; }
+  const judge = (id: string, index: number | null, lapsed: NonNullable<Facts['lapsed']>): void => {
+    const named = index === null ? false : withinCount(event, rule, id, index, options.walkAllowance);
+    if (named === false) lapsed.ids.add(id);
+    else if (named === 'cut') lapsed.pending.set(id, index!);
+  };
+  if (facts.lapsed) {
+    for (const [id, index] of [...facts.lapsed.pending]) { facts.lapsed.pending.delete(id); judge(id, index, facts.lapsed); }
+    return facts.lapsed.ids;
+  }
+  const lapsed: NonNullable<Facts['lapsed']> = { ids: new Set(), pending: new Map() };
+  const { overrides, ...plain } = event;
+  try { checkCalendarEvent(plain); } catch { facts.lapsed = lapsed; return lapsed.ids; }
+  const timed = isWallTime(event.start);
+  for (const { recurrenceId: id, start, end } of overrides) {
+    if (!isCalendarDate(id)) continue;
+    if ([start, end].some((time) => time !== undefined && isWallTime(time) !== timed)) lapsed.ids.add(id);
+    else judge(id, candidateIndex(event, rule, id), lapsed);
+  }
+  facts.lapsed = lapsed;
+  return lapsed.ids;
 }
 
 /** A window of a series: its occurrences, and whether the series was too long to tell them all (see above). */

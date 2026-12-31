@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PartFailed from '../shell/PartFailed.svelte';
     import { logStream, projects, timeline, type TimelineKind } from '$lib/views';
   import { type Anchors, loadAnchors, withAnchors } from '$lib/views/anchors';
   import { liveSnapshot } from '../log/live.svelte';
@@ -11,11 +12,13 @@
   import { dayLabel, monthLabel } from './format';
   import TimelineEntry from './TimelineEntry.svelte';
   import '../plan/plan.css';
+  import { waitsHere } from '../shell/waits-here';
 
   // The timeline (spec 10 §1, 15 §1): the viewed person's record, newest month first, with filters by project, type and date range. Items carry
   // their confirmation state in words. No scores, no streaks, no counts presented as achievement - the timeline is evidence, not a leaderboard.
   // Derived when the snapshot or a filter changes; the date fields apply on change, not on every keystroke.
   const live = liveSnapshot();
+  const waits = $derived(waitsHere(live.value));
   const tz = deviceClock().tz;
   const viewer = $derived(shell.snap.profile?.person ?? '');
   // Spec 15 §1: the Timeline has no Family view; the switcher offers the viewer and, for a guardian, each child.
@@ -83,6 +86,7 @@
 
 <section class="timeline" aria-labelledby="tl-h">
   <h1 id="tl-h">{#if own || !who}{t('timeline.title')}{:else}{t('timeline.person', { name: who.name })}{/if}</h1>
+  {#if shell.snap.viewing === FAMILY_VIEW}<p>{t('family.ownOnly')}</p>{/if}
   <!-- Spec 10 §4: an evidence file of chosen items, for someone outside the family to check. -->
   <p><a href="/timeline?proof">{t('proof.open')}</a></p>
 
@@ -120,14 +124,14 @@
   <div class="visually-hidden" role="status">
     {#if live.value === null}{t('common.loading')}
     {:else if backwards}{t('filter.rangeOrder')}
-    {:else if shown === 0}{filtered ? t('timeline.emptyFiltered') : t('timeline.empty')}
+    {:else if shown === 0}{filtered ? t('timeline.emptyFiltered') : waits ? t('waits.nothingHere') : t('timeline.empty')}
     {:else if filtered}{t('filter.showing', { count: shown })}{/if}
   </div>
 
   {#if live.value === null}
     <p>{t('common.loading')}</p>
   {:else if shown === 0}
-    <p class="empty">{filtered ? t('timeline.emptyFiltered') : t('timeline.empty')}</p>
+    <p class="empty">{filtered ? t('timeline.emptyFiltered') : waits ? t('waits.nothingHere') : t('timeline.empty')}</p>
   {:else}
     {#each months as m (m.month)}
       <section class="month" aria-labelledby={`m-${m.month}`}>
@@ -172,7 +176,7 @@
   {/if}
 
   <!-- The portfolio list and builder link load after the timeline, so they never weigh on the first screen. -->
-  {#await import('./PortfolioPanel.svelte') then panel}<panel.default owner={viewing} {viewer} {canMake} />{/await}
+  {#await import('./PortfolioPanel.svelte') then panel}<panel.default owner={viewing} {viewer} {canMake} />{:catch}<PartFailed />{/await}
 </section>
 
 <style>

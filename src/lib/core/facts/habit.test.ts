@@ -50,6 +50,11 @@ describe('habit.check field shapes', () => {
     expect(ok(make('habit.check', 'create', { ...check, date: '2023-11-16' }))).toBe(false);
     expect(ok(make('habit.check', 'create', { ...check, date: '2024-01-01' }))).toBe(false);
   });
+  it('is refused, and nothing throws, when the signed time is outside the dates there are', () => {
+    for (const at of [8.64e12, 1e15, Number.MAX_SAFE_INTEGER, -1e15, -Number.MAX_SAFE_INTEGER]) expect(ok(make('habit.check', 'create', check), at), String(at)).toBe(false);
+    // The last signed time whose bound is still a date: from the year 10000 on the bound reads `+010000-…`, which sorts below every ordinary date.
+    expect(ok(make('habit.check', 'create', check), 8.64e12 - 86_400)).toBe(false);
+  });
   it('has no edit: a check is made and taken back, never changed', () => {
     const facts: FoldInput[] = [
       { id: 'a', author: 'phone', content: { v: 1, l: '1', type: 'habit.check', item: ITEM, op: 'create', set: check } },

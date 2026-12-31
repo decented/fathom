@@ -80,7 +80,7 @@ function scannedHeldChain(args: {
   };
   for (const row of [...rows.events, ...rows.parked]) {
     current(); let event: VerifiedEvent | null;
-    try { event = verifySignedEvent(parseWire(row.wire)); } catch { current(); return held('invalid-local-state'); }
+    try { event = verifySignedEvent(parseWire(row.wire), reads.verified); } catch { current(); return held('invalid-local-state'); }
     current();
     if (!event || event.id !== row.id || event.pubkey !== row.author || wireJson(event) !== row.wire) held('invalid-local-state');
     if (event.kind === 4464) {

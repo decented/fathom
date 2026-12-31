@@ -15,7 +15,7 @@ export function captureFactReconciliationOptions(input:unknown,current:()=>void)
     return Object.freeze(value);
   }catch{current();return null;}
 }
-export type ReconciliationCapture=Exclude<FactInventoryResult,{kind:'ready'}>|{kind:'ready';inventory:FactInventorySnapshot;options:Required<ClientOptions>};
+export type ReconciliationCapture=Exclude<FactInventoryResult,{kind:'ready'}>|{kind:'ready';inventory:FactInventorySnapshot;options:Required<ClientOptions>;skipped:ReadonlySet<string>};
 export interface FactReconciliationPorts {
   /** Actual State plus exact private inventory fence, including its private retired flag. */
   current():void;
@@ -61,7 +61,7 @@ export function createOwnedFactReconciliation(ports:FactReconciliationPorts):Own
     try{
       check();const capture=await ports.capture();check();
       if(capture.kind!=='ready'){retire(capture.reason);return capture;}
-      const created=createNegentropyClient(capture.inventory.points,capture.options);check();
+      const created=createNegentropyClient(capture.inventory.points,capture.options,capture.skipped);check();
       if(created.kind!=='ready'){const why=created.reason==='items'?'budget-exhausted':created.reason==='invalid-inventory'?'storage-error':'invalid-options';retire(why);return{kind:'refused',reason:why};}
       client=created.client;const initial:Step=client.start();check();
       if(initial.kind!=='continue'){

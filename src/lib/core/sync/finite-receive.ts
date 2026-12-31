@@ -11,6 +11,7 @@ import { OpeningScope } from '../opening';
 import type { Snapshot } from '../pipeline/rebuild';
 import { checkedFactMetadata, checkedFactRevision, type FactMetadataKey, type FactMetadataPage, type FactMetadataPageOptions } from '../store/fact-metadata';
 import type { EndpointCodec } from './outbox';
+import { helloKeysNow, type HelloKeys } from './hello-keys';
 import { sessionOutboxConfiguration, type OutboxRepairRelays } from './outbox-session';
 import { captureFiniteFactOptions } from './requested-fact-ids';
 import type { SessionWorkGuard } from './session-work-guard';
@@ -27,6 +28,8 @@ export interface FiniteReceiveGuard extends SessionWorkGuard {
 }
 export interface FiniteReceiverDeps {
   person: string; device: string;
+  /** The keys followed because of a waiting hello (spec 02 §2): authors beside the record's, as in `catchUpAuthors`. */
+  hellos?: HelloKeys;
   open(): boolean; writable(): boolean; snapshot(): Snapshot | null;
   configsKey(): string; keyAccessRevision(): string;
   hasAnyReadableEpoch(tier: string): boolean;
@@ -39,13 +42,14 @@ export interface FiniteReceiverDeps {
   factMetadataPage(options: FactMetadataPageOptions, guard: FiniteReceiveGuard): Promise<FactMetadataPage>;
   factMetadataRevision(guard: FiniteReceiveGuard): Promise<number>;
 }
-class UnsupportedTime extends Error {}
 class Refused extends Error { constructor(readonly reason: FiniteFactReceiveRefusal) { super(reason); } }
 function fail(reason: FiniteFactReceiveRefusal): never { throw new Refused(reason); }
 const sort = (values: Iterable<string>): string[] => [...new Set(values)].sort();
-interface Options { relayIndex: number; limit: number; since?: number; until?: number; ids?: readonly string[]; signal?: AbortSignal; repair?: true }
+interface Options { relayIndex: number; limit: number; since?: number; until?: number; ids?: readonly string[]; authors?: readonly string[]; counters?: readonly number[]; signal?: AbortSignal; repair?: true }
 interface Policy { basis: string; query: FiniteFactQuery; authors: Set<string>; tiers: Set<string>; ids: Set<string> | null }
-interface InventoryFence { controller: AbortController; retired: boolean; captured: boolean }
+interface InventoryFence { controller: AbortController; retired: boolean; captured: boolean;
+  /** Held facts the cut leaves out because no relay can be asked about their time: a comparison never names them, nor wants them from a relay that does. */
+  skipped: ReadonlySet<string> }
 interface ReconciliationOwner { fence:InventoryFence; retire:OwnedFactReconciliation['retire'] }
 interface SelectionOwner { fence: InventoryFence; ids: Set<string> | null; reason: FiniteFactReceiveRefusal | null; current(): void; retire: OwnedCandidateSelection['retire'] }
 interface State { selection: SelectionOwner | null; reconciliation:ReconciliationOwner|null; inventoryFence: InventoryFence | null; controller: AbortController; options: Options; policy: Policy; progress: { attempted: number; attemptedBytes: number; admitted: number; dropped: number }; reason: FiniteFactReceiveRefusal | null; physical: boolean; detach?: () => void }
@@ -110,7 +114,9 @@ export function createFiniteReceiver(deps: FiniteReceiverDeps): {
       const key = fact.content.set?.device;
       if (typeof key === 'string' && members.has(fact.vaultOwner)) addAuthor(key, fact.vaultOwner);
     }
-    const authors = sort(owners.keys()), tiers: string[] = [];
+    // A followed key never fails the read: one that is somebody's by now is left out, or is among the authors already.
+    if (deps.hellos) for (const { device, member } of helloKeysNow(snap, deps.hellos, owners)) if (!owners.has(device)) owners.set(device, member);
+    const may = sort(owners.keys()), authors = options.authors ? may.filter((author) => options.authors!.includes(author)) : may, tiers: string[] = [];
     const child = record.children.some((member) => member.pubkey === deps.person);
     for (const id of sort(record.vaults.flatMap((vault) => Object.values(vault.tiers)))) {
       const place = tierIn(record, id); if (!place) fail('ambiguous-policy');
@@ -119,14 +125,15 @@ export function createFiniteReceiver(deps: FiniteReceiverDeps): {
         if (record.guardians.some((member) => member.pubkey === place.owner) && deps.hasAnyReadableEpoch(id)) tiers.push(id);
       } else if (readership(record, deps.person, id) === 'reads') tiers.push(id);
     }
-    if (authors.length > FINITE_RECEIVE_MAX_AUTHORS || tiers.length > FINITE_RECEIVE_MAX_TIERS) fail('scope-too-large');
+    if (options.authors && authors.length !== options.authors.length) fail('nothing-to-query');
+    if (may.length > FINITE_RECEIVE_MAX_AUTHORS || tiers.length > FINITE_RECEIVE_MAX_TIERS) fail('scope-too-large');
     if (!authors.length || !tiers.length) fail('nothing-to-query');
     const query: FiniteFactQuery = deepFreeze({ endpoint, filter: { kinds: [4460] as const, authors, '#v': tiers, limit: options.limit,
-      ...(options.ids === undefined ? {} : { ids: options.ids }),
+      ...(options.counters ? { '#c': options.counters.map(String) } : {}), ...(options.ids === undefined ? {} : { ids: options.ids }),
       ...(options.since === undefined ? {} : { since: options.since }), ...(options.until === undefined ? {} : { until: options.until }) } });
     // Include the largest protocol subscription identifier framing, not only a bare filter.
     if (utf8(JSON.stringify(['REQ', 'x'.repeat(64), query.filter])).length > FINITE_RECEIVE_MAX_QUERY_BYTES) fail('scope-too-large');
-    const basis = JSON.stringify([record.familyId, record.eventId, deps.person, configuration, deps.configsKey(), deps.keyAccessRevision(), authors, tiers, endpoint, options.ids]);
+    const basis = JSON.stringify([record.familyId, record.eventId, deps.person, configuration, deps.configsKey(), deps.keyAccessRevision(), may, tiers, endpoint, options.ids, options.authors]);
     // Codec callbacks may reenter the owner. Nothing captured before them authorizes later work.
     if (!deps.open()) fail('closed');
     if (!deps.writable()) fail('not-writer');
@@ -163,7 +170,7 @@ export function createFiniteReceiver(deps: FiniteReceiverDeps): {
       assertCurrent(s);
       fence = s.inventoryFence;
       if(requiredFence&&(fence!==requiredFence||requiredFence.retired))fail('stale-scope');
-      if (!fence || fence.retired) s.inventoryFence = fence = { controller: new AbortController(), retired: false, captured: false };
+      if (!fence || fence.retired) s.inventoryFence = fence = { controller: new AbortController(), retired: false, captured: false, skipped: new Set() };
       if(configure){options=configure();currentInventory();}
       let maxItems: number;
       try {
@@ -201,7 +208,7 @@ export function createFiniteReceiver(deps: FiniteReceiverDeps): {
           },
         };
         let after: FactMetadataKey | null = null, revision: number | undefined, scanned = 0;
-        const copies = new Map<string, string>(), points = new Map<string, FactInventoryPoint>();
+        const copies = new Map<string, string>(), points = new Map<string, FactInventoryPoint>(), skipped = new Set<string>();
         const compare = (a: FactMetadataKey, b: FactMetadataKey): number => a.source < b.source ? -1 : a.source > b.source ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
         do {
           guard.assertCurrent();
@@ -238,7 +245,8 @@ export function createFiniteReceiver(deps: FiniteReceiverDeps): {
               if (!readable) continue;
             } else if (readership(record, deps.person, tierId) !== 'reads') continue;
             if (s.options.since !== undefined && createdAt < s.options.since || s.options.until !== undefined && createdAt > s.options.until) continue;
-            if (!Number.isSafeInteger(createdAt) || createdAt < 0) throw new UnsupportedTime();
+            // Spec 05 §3: one signed fact with a time NIP-77 cannot carry never stops the comparison of the others.
+            if (!Number.isSafeInteger(createdAt) || createdAt < 0) { skipped.add(id); continue; }
             if (!points.has(id)) {
               if (points.size >= maxItems) fail('scope-too-large');
               points.set(id, { createdAt, id });
@@ -261,13 +269,14 @@ export function createFiniteReceiver(deps: FiniteReceiverDeps): {
         const finalRevision = await scope.wait(() => guard.trackRead(() => deps.factMetadataRevision(guard)));
         guard.assertCurrent();
         if (checkedFactRevision(finalRevision) !== revision) fail('storage-error');
+        fence!.skipped = skipped;
         return { kind: 'ready', inventory: result };
       });
       currentInventory(); scope.check();
       if (result.kind === 'ready') fence.captured = true;
       return result;
     } catch (error) {
-      const reason = s.reason ?? (fence?.retired ? 'stale-scope' : error instanceof UnsupportedTime ? 'unsupported-time' : error instanceof Refused ? error.reason : 'storage-error');
+      const reason = s.reason ?? (fence?.retired ? 'stale-scope' : error instanceof Refused ? error.reason : 'storage-error');
       return { kind: 'refused', reason };
     } finally {
       scope.cancel();
@@ -280,7 +289,7 @@ export function createFiniteReceiver(deps: FiniteReceiverDeps): {
     if(s.physical||s.reconciliation||s.selection||parked===s)return Promise.resolve({kind:'refused',reason:'busy'});
     if(s.reason||state!==s)return Promise.resolve({kind:'refused',reason:s.reason??'stale-scope'});
     let fence=s.inventoryFence;
-    if(!fence||fence.retired)s.inventoryFence=fence={controller:new AbortController(),retired:false,captured:false};
+    if(!fence||fence.retired)s.inventoryFence=fence={controller:new AbortController(),retired:false,captured:false,skipped:new Set()};
     const generation=fence,holder:ReconciliationOwner={fence:generation,retire:()=>{}};s.reconciliation=holder;
     const current=():void=>{if(s.reconciliation!==holder)fail('stale-scope');assertCurrent(s);if(generation.retired||s.inventoryFence!==generation)fail('stale-scope');};
     const owned=createOwnedFactReconciliation({
@@ -288,7 +297,7 @@ export function createFiniteReceiver(deps: FiniteReceiverDeps): {
       async capture(){
         let options:ReturnType<typeof captureFactReconciliationOptions>=null;
         const result=await inventory(s,{},()=>{current();options=captureFactReconciliationOptions(input,current);if(!options)fail('invalid-options');return{maxItems:options.maxItems};},generation);
-        return result.kind==='ready'?{...result,options:options!}:result;
+        return result.kind==='ready'?{...result,options:options!,skipped:generation.skipped}:result;
       },
       reason(error){return s.reason??(generation.retired?'stale-scope':error instanceof Refused?error.reason:'storage-error');},
       release(){if(s.reconciliation===holder)s.reconciliation=null;if(state===s&&s.reason&&!s.physical&&!s.reconciliation&&!s.selection)state=null;},
@@ -437,11 +446,11 @@ export function createFiniteReceiver(deps: FiniteReceiverDeps): {
       creating = true;
       let s: State | null = null;
       try {
-        const { relayIndex = 0, limit = FINITE_RECEIVE_DEFAULT_LIMIT, since, until, ids, signal, repair } = captureFiniteFactOptions(input);
+        const { relayIndex = 0, limit = FINITE_RECEIVE_DEFAULT_LIMIT, since, until, ids, authors, counters, signal, repair } = captureFiniteFactOptions(input);
         if (!Number.isSafeInteger(relayIndex) || relayIndex < 0 || relayIndex > 31 || !Number.isSafeInteger(limit) || limit < 1 || limit > FINITE_RECEIVE_MAX_ATTEMPTS
           || since !== undefined && (!Number.isSafeInteger(since) || since < 0) || until !== undefined && (!Number.isSafeInteger(until) || until < 0)
           || since !== undefined && until !== undefined && since > until || repair !== undefined && repair !== true) fail('invalid-options');
-        const options: Options = { relayIndex, limit, ...(since === undefined ? {} : { since }), ...(until === undefined ? {} : { until }), ...(ids === undefined ? {} : { ids }), ...(signal ? { signal } : {}), ...(repair ? { repair } : {}) };
+        const options: Options = { relayIndex, limit, ...(since === undefined ? {} : { since }), ...(until === undefined ? {} : { until }), ...(ids === undefined ? {} : { ids }), ...(authors === undefined ? {} : { authors }), ...(counters ? { counters } : {}), ...(signal ? { signal } : {}), ...(repair ? { repair } : {}) };
         const expected = policy(options);
         s = { selection: null, reconciliation:null, inventoryFence: null, controller: new AbortController(), options, policy: expected, progress: { attempted: 0, attemptedBytes: 0, admitted: 0, dropped: 0 }, reason: null, physical: false }; state = s;
         const captured = s;

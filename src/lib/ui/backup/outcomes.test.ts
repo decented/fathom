@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { exportProblem, keepsFileWhole, rekeyProblem, restoreProblem, sizeParts, stopsForGood } from './outcomes';
+import { WAIT_PREFIX } from '../../app/restore-wait';
 import { finishingView } from './finishing';
 
 describe('what the screens say (plan Task 20)', () => {
@@ -8,18 +9,18 @@ describe('what the screens say (plan Task 20)', () => {
     expect(exportProblem('unverified')).toBe('backup.problem.unverified');
   });
 
-  it('words not-empty, family-mismatch and cannot-open plainly (05 §9), and the other-device refusal (02 §2)', () => {
+  it('words not-empty, family-mismatch and cannot-open plainly (05 §9)', () => {
     expect(restoreProblem({ ok: false, reason: 'not-empty' })).toBe('setup.restore.problem.notEmpty');
     expect(restoreProblem({ ok: false, reason: 'family-mismatch' })).toBe('setup.restore.problem.familyMismatch');
     expect(restoreProblem({ ok: false, reason: 'cannot-open' })).toBe('setup.restore.problem.cannotOpen');
-    expect(restoreProblem({ ok: false, reason: 'other-device' })).toBe('setup.restore.problem.otherDevice');
+    expect(restoreProblem({ ok: false, reason: 'cannot-open', detail: 'newer' })).toBe('setup.restore.problem.newer');
     expect(restoreProblem({ ok: false, reason: 'refused', detail: 'signer-refused' })).toBe('setup.restore.problem.signerRefused');
     expect(restoreProblem({ ok: false, reason: 'refused', detail: 'setup-problem' })).toBe('setup.restore.problem.generic');
     expect(restoreProblem({ ok: false, reason: 'refused', detail: 'read-failed' })).toBe('setup.restore.problem.readFailed');
   });
 
-  it('a restore that stopped for good can be given up (01 §4): another live device, a file that cannot be opened, a family that does not match, no trusted record, locks that stay shut; not one that only waits', () => {
-    for (const reason of ['other-device', 'cannot-open', 'family-mismatch', 'not-a-member', 'no-family-record'] as const) expect(stopsForGood({ ok: false, reason }), reason).toBe(true);
+  it('a restore that stopped for good can be given up (01 §4): a file that cannot be opened, a family that does not match, no trusted record, locks that stay shut; not one that only waits', () => {
+    for (const reason of ['cannot-open', 'family-mismatch', 'not-a-member', 'no-family-record'] as const) expect(stopsForGood({ ok: false, reason }), reason).toBe(true);
     expect(stopsForGood({ ok: false, reason: 'refused', detail: 'locks-stuck' })).toBe(true);
     for (const reason of ['waiting', 'declined', 'not-empty', 'open-elsewhere', 'different-identity', 'no-signer'] as const) expect(stopsForGood({ ok: false, reason }), reason).toBe(false);
     expect(stopsForGood({ ok: false, reason: 'refused', detail: 'signer-refused' })).toBe(false);
@@ -33,7 +34,9 @@ describe('what the screens say (plan Task 20)', () => {
     expect(finishingView(w('working'))).toEqual({ id: 'restore.finishing.waiting', reason: 'sync.waiting.working', retry: false });
     expect(finishingView(w('child-busy'))).toEqual({ id: 'restore.finishing.waiting', reason: 'sync.waiting.childBusy', retry: false });
     expect(finishingView(w('signer-refused', 'signer-refused'))).toEqual({ id: 'restore.finishing.waiting', reason: 'sync.waiting.refused', retry: true });
-    expect(finishingView(w('signer-refused', 'other-device'))).toEqual({ id: 'restore.finishing.otherDevice', retry: true, giveUp: true });
+    const gone = { kind: 'device', device: 'd'.repeat(64), label: 'Old laptop', children: ['Sam'], others: true }, asked = (x: object) => finishingView(w('signer-refused', `${WAIT_PREFIX}${JSON.stringify(x)}`));
+    expect(asked(gone)).toEqual({ id: 'restore.finishing.otherDevice', params: { device: 'Old laptop' }, retry: true, giveUp: true, gone, children: ['Sam'] });
+    expect(asked({ ...gone, label: '' })).toMatchObject({ id: 'restore.finishing.otherUnnamed' });
     expect(finishingView(w('signer-refused', 'corrupt-setup'))).toEqual({ id: 'restore.finishing.corrupt', retry: true, stop: true });
     expect(finishingView(w('signer-refused', 'old-not-removed'))).toEqual({ id: 'restore.finishing.stopped', retry: true });
   });

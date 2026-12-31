@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { MediaDeps, MediaReference } from '../../platform/browser/media';
+import type { FileLike } from '../../platform/browser/files';
 import { bytesSource } from '../../platform/browser/media';
 import { fakeClock } from '../../../../test/fake-signer';
 import { createDrafts, DRAFT_DEBOUNCE_MS } from '../../app/drafts';
@@ -37,5 +38,48 @@ describe('an unreadable attachment in an existing draft', () => {
       expect(editor.media.map(item => item.ref.type)).toEqual(['photo', 'audio']);
       expect(editor.text).toBe('TEST draft text survives a refused file');
     } finally { editor.dispose(); }
+  });
+});
+
+describe('photos dropped on the editor', () => {
+  const file = (name: string, type: string, size = 3): FileLike => ({ name, type, size, arrayBuffer: async () => Uint8Array.of(1, 2, 3).buffer });
+  const make = (media: MediaReference[] = []) => {
+    h.media = { rng: insecureSeededRng('drop-media'), images: { decode: vi.fn(async () => { throw new Error('not a picture'); }), encodeJpeg: vi.fn() }, inspector: { audio: vi.fn(), video: vi.fn() } };
+    return new EntryEditor({} as unknown as ProfileSession, { kind: 'new', id: '01'.repeat(16), owner: 'aa'.repeat(32), media: media.map((ref) => ({ ref, blobs: [], existing: true })) }, 'aa'.repeat(32));
+  };
+
+  it('meet the refusals of the picker: one that cannot be read, one too big, one too many', async () => {
+    const dropped = make();
+    const picked = make();
+    for (const [name, size] of [['bad.png', 3], ['big.png', 21 * 1024 * 1024]] as const) {
+      await dropped.drop([file(name, 'image/png', size)]);
+      await picked.addFiles([{ name, mime: 'image/png', size, read: async () => Uint8Array.of(1, 2, 3) }]);
+      expect(dropped.error).not.toBeNull();
+      expect(dropped.error).toBe(picked.error);
+    }
+    const full = make(Array.from({ length: 10 }, (_, n) => ({ ...retained, media_id: String(n).repeat(32) })));
+    await full.drop([file('eleventh.png', 'image/png')]);
+    expect(full.error).toContain('10');
+    expect(full.media).toHaveLength(10);
+  });
+
+  it('other files are left out and the person is told', async () => {
+    const editor = make();
+    await editor.drop([file('notes.pdf', 'application/pdf')]);
+    expect(editor.error).toBe('Only photos can be dropped here. Use the buttons for audio and video.');
+    expect(editor.media).toHaveLength(0);
+  });
+
+  it('nothing is taken while a file is made ready, while recording, or on the last screen', () => {
+    const editor = make();
+    expect(editor.canDrop).toBe(true);
+    editor.busy = true;
+    expect(editor.canDrop).toBe(false);
+    editor.busy = false;
+    editor.recording = { kind: 'audio', elapsed: 1 };
+    expect(editor.canDrop).toBe(false);
+    editor.recording = null;
+    editor.step = 'done';
+    expect(editor.canDrop).toBe(false);
   });
 });

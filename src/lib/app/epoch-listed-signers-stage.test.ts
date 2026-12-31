@@ -33,10 +33,10 @@ describe('after a real later version converges, what is staged and sent leaves o
     const granVault = { owner: gran.pubkey, vaultId: hex(seed, 16), root: hex(seed, 32), tiers: { private: hex(seed, 16), family: hex(seed, 16) } };
     const v2 = JSON.parse(s.fx.recordEvent.content), mum = s.fx.vaults.mum, dad = s.fx.vaults.dad, dadPerson = s.fx.people.dad.pubkey;
     const granEntry = { pubkey: gran.pubkey, vault_id: granVault.vaultId, root_fp: rootFingerprint(granVault.root), root_n: 1, tiers: granVault.tiers }, granMember = { pubkey: gran.pubkey, name: 'Gran', colour: 'purple' };
-    // Her first device binds itself, so no version lists it yet (02 §2).
+    // Her first device binds itself, so version 3 doesn't list it yet (02 §2); hers, version 4, does.
     const devices = v2.devices as Record<string, string[]>;
     const v3 = s.fx.signAs('mum', { kind: 4464, created_at: NOW, tags: [], content: JSON.stringify({ ...v2, version: 3, handover_to: gran.pubkey, guardians: [...v2.guardians, granMember], vaults: [...v2.vaults, granEntry], devices }) });
-    const rest = Object.fromEntries(Object.entries(devices).filter(([person]) => person !== dadPerson));
+    const rest = { ...Object.fromEntries(Object.entries(devices).filter(([person]) => person !== dadPerson)), [gran.pubkey]: [granDevice.pubkey] };
     const v4 = signDeterministic({ kind: 4464, created_at: NOW, tags: [], content: JSON.stringify({ ...v2, version: 4, managing: gran.pubkey,
       guardians: [...v2.guardians.filter((member: { pubkey: string }) => member.pubkey !== dadPerson), granMember],
       vaults: [...v2.vaults.filter((vault: { pubkey: string }) => vault.pubkey !== dadPerson), granEntry], devices: rest }) }, gran.secretKey);

@@ -75,7 +75,7 @@
       {:else if !guide.aiQuestion && prompt && prompt.choices.length > 0}
         <div class="choices">
           {#each prompt.choices as choice (choice)}
-            <button type="button" disabled={editor.answering || editor.busy || editor.recording !== null} onclick={() => void submit(choiceLabel(choice), choice)}>
+            <button type="button" disabled={editor.answering || editor.busy || editor.starting || editor.recording !== null} onclick={() => void submit(choiceLabel(choice), choice)}>
               {#if picture[choice]}<span aria-hidden="true">{picture[choice]}</span>{/if}{choiceLabel(choice)}
             </button>
           {/each}
@@ -87,9 +87,9 @@
       {#if editor.nearCap}<p role="status">{t('entry.sizeWarning', { cap: MAX_CONTENT_CHARS })}</p>{/if}
       {#if editor.error}<p class="error" role="alert">{editor.error}</p>{/if}
       <div class="actions">
-        <button type="submit" class="primary" disabled={editor.answering || editor.busy || editor.recording !== null}>{t(guide.aiQuestion ? 'models.continueTree' : 'common.next')}</button>
-        <button type="button" onclick={() => void submit('', 'skip')} disabled={editor.answering || editor.busy || editor.recording !== null}>{t('session.skip')}</button>
-        <button type="button" onclick={() => void editor.finishGuide()} disabled={editor.answering || editor.busy || editor.recording !== null}>{t('session.finish')}</button>
+        <button type="submit" class="primary" disabled={editor.answering || editor.busy || editor.starting || editor.recording !== null}>{t(guide.aiQuestion ? 'models.continueTree' : 'common.next')}</button>
+        <button type="button" onclick={() => void submit('', 'skip')} disabled={editor.answering || editor.busy || editor.starting || editor.recording !== null}>{t('session.skip')}</button>
+        <button type="button" onclick={() => void editor.finishGuide()} disabled={editor.answering || editor.busy || editor.starting || editor.recording !== null}>{t('session.finish')}</button>
         <button type="button" disabled={editor.answering} onclick={oncancel}>{t('common.cancel')}</button>
       </div>
     </form>

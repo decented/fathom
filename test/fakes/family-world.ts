@@ -8,10 +8,17 @@ import type { Confirmation } from '../../src/lib/app/confirm';
 import { memoryDeviceDb } from '../../src/lib/app/device-db-memory';
 import { answerUsedBefore, chooseSetup, readSetup, type SetupAnswers, signIn, type SignInPorts } from '../../src/lib/app/first-run';
 import { type AddChildInput, addChildStatus, beginAddChild, type FamilyPorts, runAddChild } from '../../src/lib/app/family';
+import { familyFact, latestRecordEvent, signRecord } from '../../src/lib/app/records';
+import { listingContent } from '../../src/lib/app/list-device';
+import { signDeterministic } from '../deterministic-sign';
+import { loadKeyRing } from '../../src/lib/core/keys/keyring';
+import { deviceItemId, type VerifiedEvent, wireJson } from '../../src/lib/core';
+import { buildBatchTemplate } from '../../src/lib/core/batches/batch';
+import { sealFact } from '../../src/lib/core/events/seal';
 import { expect } from 'vitest';
 import { type ProfileRow, updateProfile } from '../../src/lib/app/profiles';
 import { createRuntime, type ProfileSession, type Runtime } from '../../src/lib/app/runtime';
-import type { RuntimePorts, SessionSigner } from '../../src/lib/app/runtime-ports';
+import type { RuntimePorts, SessionHost, SessionSigner } from '../../src/lib/app/runtime-ports';
 import { CHILD_SIGNER_PERMS, SIGNER_PERMS } from '../../src/lib/platform/browser/signer';
 
 // A guardian and children on one device, over in-memory stores, the fake My Signet (the guardian's identity, and a dependant route per child persona) and the
@@ -62,6 +69,8 @@ export interface Persona {
 
 export interface FamilyWorldOptions {
   /** The seed of the world's random bytes. Change it only where a test needs a particular order out of them, and say why there. */
+  /** The guardian's answer to each request; a yes to all without it. */
+  approve?: (req: { method: string; kind?: number }) => boolean;
   seed?: string;
   /** The answer the confirmation port gives (default yes). */
   confirm?: (req: Confirmation) => boolean | Promise<boolean>;
@@ -69,6 +78,8 @@ export interface FamilyWorldOptions {
   identity?: DeviceKey;
   /** Where the fake clock starts, in ms (default `START_MS`). */
   startMs?: number;
+  /** Another world's clock, for a second device in the same minutes. */
+  clock?: ReturnType<typeof fakeClock>;
   /** The endpoint codec the Runtime hands its Cores (default none: no sync configuration at all). */
   outboxEndpoints?: RuntimePorts['outboxEndpoints'];
 }
@@ -76,13 +87,13 @@ export interface FamilyWorldOptions {
 type ChildKs = FakeSessionKeys & { setPin(secret: string, kind: 'pin' | 'passphrase'): Promise<void>; clearPin(): Promise<void> };
 
 export function familyWorld(o: FamilyWorldOptions = {}) {
-  const clock = fakeClock(o.startMs ?? START_MS);
+  const clock = o.clock ?? fakeClock(o.startMs ?? START_MS);
   const locks = inProcessLocks();
   const db = memoryDeviceDb();
   const rng = insecureSeededRng(o.seed ?? 'family-world');
   const seeded = newDeviceKey(rng);
   const identity = o.identity ?? seeded;
-  const guardianSigner = fakeSigner({ key: identity, clock });
+  const guardianSigner = fakeSigner({ key: identity, clock, ...(o.approve ? { approve: o.approve } : {}) });
   const errors: unknown[] = [];
   const stores = new Map<string, Store>();
   const inner = new Map<string, RecordingKeyStore>();
@@ -95,7 +106,7 @@ export function familyWorld(o: FamilyWorldOptions = {}) {
   const confirms: Confirmation[] = [];
   const pairings: { clientKey: string; uri: string }[] = [];
   const childUris: string[] = [];
-  const control = { confirm: o.confirm ?? (() => true), nextPersona: null as string | null, pairHang: false, checkpoint: null as ((point: string) => void | Promise<void>) | null };
+  const control = { confirm: o.confirm ?? ((): boolean | Promise<boolean> => true) as (req: Confirmation) => boolean | Promise<boolean>, nextPersona: null as string | null, pairHang: false, checkpoint: null as ((point: string) => void | Promise<void>) | null };
   let paired: SessionSigner | null = null;
 
   const innerOf = (id: string): RecordingKeyStore => {
@@ -308,6 +319,16 @@ export type FamilyWorld = ReturnType<typeof familyWorld>;
 export const SAM: AddChildInput = { name: 'Sam', birth: '2016-04', colour: 'teal', links: 'sign', profile: { label: 'Sam on the family tablet', platform: 'web' } };
 export const ADA: AddChildInput = { name: 'Ada', birth: '2020-09', colour: 'orange', links: 'sign', profile: { label: 'Ada on the family tablet', platform: 'web' } };
 
+/** The managing guardian has said yes to a device: the next record version lists it (spec 02 §2). */
+export async function listDevice(w: FamilyWorld, s: ProfileSession, person: string, device: string): Promise<void> {
+  await s.withHost(async (host) => {
+    const snap = host.fathom().snapshot()!, prev = latestRecordEvent(snap);
+    const saved = await host.fathom().save(familyFact(await signRecord(host.signer!, listingContent(prev, snap.records.at(-1)!, person, device), w.clock.nowSeconds())));
+    if (!saved.ok) throw new Error('listing refused: ' + saved.reason);
+  });
+  await s.settled();
+}
+
 /** Begins adding a child on an open guardian session and registers the work. */
 export async function startAdd(w: FamilyWorld, s: ProfileSession, persona: string, input: AddChildInput): Promise<void> {
   w.control.nextPersona = persona;
@@ -323,4 +344,46 @@ export async function addChild(w: FamilyWorld, s: ProfileSession, persona: strin
   await startAdd(w, s, persona, input);
   await until(() => addFinished(s), 'add a child finished');
   await s.settled();
+}
+
+/**
+ * The managing guardian's other device made its own version of the accepted record's number while apart: the same content with `change` over it, signed so that it
+ * wins on the lower event id (spec 01 §3). Its time is just before `from` (the accepted record's own by default). It arrives here as its `family` fact. Returns the new head's event id.
+ */
+export async function replaceRecordHead(w: FamilyWorld, host: Pick<SessionHost, 'fathom'>, change: (content: Record<string, unknown>) => Record<string, unknown>, from?: number, save: (other: VerifiedEvent) => Promise<void> = async (other) => {
+  expect((await host.fathom().saveMany([familyFact(other)])).ok).toBe(true);
+}): Promise<string> {
+  const head = latestRecordEvent(host.fathom().snapshot()!)!;
+  const content = JSON.stringify({ ...change(JSON.parse(head.content) as Record<string, unknown>) });
+  // The highest of the lower ids found, so that a version that replaces this one in its turn can still be found.
+  let other: VerifiedEvent | null = null;
+  for (let i = 1; i < 2000 && (i <= 24 || other === null); i++) {
+    const next = signDeterministic({ kind: 4464, tags: [], created_at: (from ?? head.created_at) - i, content }, w.identity.secretKey);
+    if (next.id < head.id && (other === null || next.id > other.id)) other = next;
+  }
+  if (other === null) throw new Error('no lower event id found');
+  await save(other);
+  expect(host.fathom().snapshot()!.records.at(-1)!.eventId).toBe(other.id);
+  return other.id;
+}
+
+/** The same, as it comes from another of the guardian's devices: received, so this device's facts on the record that lost don't stop it (a save would be refused, spec 05 §3). */
+export async function receiveRecordHead(w: FamilyWorld, host: Pick<SessionHost, 'fathom' | 'keyStore'>, change: (content: Record<string, unknown>) => Record<string, unknown>): Promise<string> {
+  const key = newDeviceKey(insecureSeededRng(`another device ${host.fathom().snapshot()!.records.at(-1)!.eventId}`)); // a new one each time: its counter starts at 1
+  return replaceRecordHead(w, host, change, undefined, async (other) => {
+    const f = host.fathom(), snap = f.snapshot()!, tierId = snap.records.at(-1)!.vaults.find((v) => v.pubkey === snap.records.at(-1)!.managing)!.tiers['family']!;
+    const epochId = [...snap.ledger.facts.values()].find((x) => x.tierId === tierId)!.epochId;
+    const ring = await loadKeyRing({ keyStore: host.keyStore, record: snap.records.at(-1)!, records: snap.records, vaultConfigs: new Map() });
+    // The other device is added by this one; then come its record and the identity's batch over it.
+    const add = { type: 'device' as const, item: deviceItemId(key.pubkey), op: 'create' as const, set: { device: key.pubkey, label: 'Phone', platform: 'web' } };
+    expect((await f.saveMany([{ vaultOwner: snap.records.at(-1)!.managing, tierName: 'family', content: add }])).ok).toBe(true);
+    let counter = 0;
+    const from = BigInt(f.snapshot()!.model.devices.get(key.pubkey)!.bindingL); // its facts come after the one that bound it (spec 05 §3)
+    const rng = insecureSeededRng(`another device ${other.id}`), createdAt = w.clock.nowSeconds();
+    const fact = (content: object): VerifiedEvent => sealFact({ key, tierId, epochId, tierKey: ring.keyFor(tierId, epochId)!, content: { v: 1, l: String(from + 1n + BigInt(counter)), ...content } as Parameters<typeof sealFact>[0]['content'], counter: ++counter, createdAt, rng });
+    const sent = [fact(familyFact(other).content)];
+    const batch = signDeterministic(buildBatchTemplate({ device: key.pubkey, n: 1, prev: null, range: [1, 1], factIds: sent.map((e) => e.id), saltHex: 'ee'.repeat(16), createdAt }), w.identity.secretKey);
+    sent.push(fact({ type: 'batch', item: batch.id.slice(0, 32), op: 'create', set: { batch } }));
+    expect((await f.receive(sent.map((e) => JSON.parse(wireJson(e)) as unknown))).dropped).toEqual([]);
+  });
 }

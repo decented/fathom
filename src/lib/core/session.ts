@@ -1,11 +1,14 @@
 import { HEX32, HEX64, toHex, utf8 } from './bytes';
+import { removedHere } from './bindings/signer-only';
+import { familyDevices, type FoundRemoval, keepRemovals, KEPT_REMOVALS_NAME, type KeptRemoval, readKeptRemovals, signedRemoval, writeKeptRemovals } from './bindings/kept-removals';
 import { EVENT_PUBLISH_MAX_BYTES } from './sync/publish-limit';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { trustStored, type VerifiedEvent, type VerifyCache, verifySignedEvent } from './events/event';
-import { type DeviceKey, KIND_FACT, readFactTags } from './events/fact-event';
+import { clampCreatedAt, type DeviceKey, KIND_FACT, readFactTags } from './events/fact-event';
 import { parseBatch } from './batches/batch';
+import type { ConfirmRemovalsResult, RemovalToConfirm } from './pipeline/readable-removal';
 import { createSignQueue, type QueueItem, type SignQueue } from './batches/sign-queue';
-import { allowedSigners, childRootLockTargets, familyViewOf, farewellRecord, type FamilyRecord, KIND_FAMILY_RECORD } from './family/record';
+import { allowedSigners, childRootLockTargets, familyViewOf, farewellRecord, type FamilyRecord, KIND_FAMILY_RECORD, syncBefore } from './family/record';
 import { batchDue, batchQueueId, latestRelaySec, nextBatchTemplate, storeKV } from './pipeline/batching';
 import { canRead, type OpenResult, UnreadableMemo } from './events/seal';
 import { parseWire, wireJson } from './events/wire';
@@ -15,35 +18,38 @@ import { buildRootHello, buildRootLock } from './keys/root-lock';
 import { deviceRootRecipients, type DeviceRootVerdict, holdsRootOf, judgeDeviceRoot, judgeRootHello, liveBinding, type RootHelloVerdict, withheldRootDevices } from './keys/device-root';
 import { reminderIdKey } from './keys/reminder-id-key';
 import { rerootNamingKey, rerootProofName, type RerootProof, type RerootRole } from './sync/reroot-publication-evidence';
-import { decodeRerootWithheld, encodeRerootLocksMarker, encodeRerootWithheld, guardianLocksMarkerName, REROOT_WITHHELD_META_PREFIX, rerootLocksMarkerName, rerootWithheldMarkerName } from './sync/reroot-locks-marker';
+import { decodeRerootWithheld, decodeRerootLocksMarker, encodeRerootLocksMarker, encodeRerootWithheld, guardianLocksMarkerName, REROOT_WITHHELD_META_PREFIX, rerootLocksMarkerName, rerootWithheldMarkerName } from './sync/reroot-locks-marker';
 import { wireDigest } from './sync/record-wrap';
 import { buildDeviceSetupRoot, DEVICE_SETUP_ENVELOPE_MAX_BYTES, openDeviceSetupMessage } from './sync/device-setup-message';
 import { currentRootFp, parseVaultConfig } from './keys/ring-metadata';
+import { rootUndecided } from './keys/root-notes';
+import { markRootRead, rootsOnlyRead } from './keys/roots-read';
 import { newId, parseEpochId, rootFingerprint } from './keys/vault';
 import { isPlainObject } from './facts/content';
-import { configsKey, foldedConfigs } from './keys/vault-configs';
+import { configsKey, foldedConfigs, rootsLeftOut } from './keys/vault-configs';
 import { DEVICE_SETUP_META_PREFIX, isSealedMetaName, type MetaVault, openMetaVault, PCAL_FOLLOW_META_PREFIX, PCAL_PUB_META_PREFIX, sealedMetaStore } from './keys/meta-seal';
 import type { Clock, Held, IdentitySigner, KeyStore, Locks, Rng } from './ports';
 import { applyDeletions, liftBarrier } from './pipeline/deletion';
 import { admit, claimedIds, notWriter, type ReceiveResult } from './pipeline/receive';
 import type { ErasedFact } from './model/ledger';
 import { rebuild, reconcile, type Snapshot } from './pipeline/rebuild';
-import type { CloseChildResult, RecoverOptions, RecoverResult, SelfBindResult } from './pipeline/recover';
+import type { CloseChildOptions, CloseChildResult, RecoverOptions, RecoverResult, SelfBindResult } from './pipeline/recover';
 import { RESTORE_MARKER } from './pipeline/recovery-meta';
 import { SETUP_ERASURE_HOLD_LIMIT, SETUP_ERASURE_HOLD_PREFIX, setupErasureHolds } from './pipeline/setup-erasure-hold';
 import type { SaveManyResult, SaveRequest, SaveResult, SealedFact, SessionInternals } from './pipeline/save';
 import type { TierName } from './facts/authority';
 import type { FactType } from './facts/types';
 import { itemKey } from './model/model';
-import { barrierKeyOf, dbName, outboxKeyOf, type OutboxRow, type BlobRow, type DeletedRow, type EventRow, META, type ParkedRow, type Store, type Write } from './store/store';
+import { barrierKeyOf, blobMetadataReceipts, dbName, outboxKeyOf, type OutboxRow, type BlobRow, type DeletedRow, type EventRow, META, type ParkedRow, type Store, type Write } from './store/store';
 import { planOutboxV2, readStoreSchema } from './store/outbox-migration';
 import { applyToRows, isEmptyWrite, mergeWrites, type Rows } from './store/write';
 import { type AttemptToken, type EndpointCodec, type OutboxSessionPort } from './sync/outbox';
 import { createRemovalQueue, removalRequests, type RemovalQueue } from './sync/removal-queue';
+import { type HelloKey, type HelloKeys, helloKeysNow, noteHelloKey, waitingKeys } from './sync/hello-keys';
 import { createSessionOutbox, sessionOutboxConfiguration, type OutboxMediaPolicy, type OutboxRepairRelays, type SessionOutbox, type SeedOutboxHistoryOptions, type SeedOutboxHistoryResult, type WrapPublicationPort } from './sync/outbox-session';
 import type { PrepareFactRepairOptions, PrepareFactRepairResult } from './sync/fact-repair-types';
 import type { PrepareMediaRepairOptions, PrepareMediaRepairResult } from './sync/media-repair-types';
-import { createDeviceAuth, type RelayAuthResult } from './sync/device-auth';
+import { createDeviceAuth, type RelayAuthInput, type RelayAuthResult } from './sync/device-auth';
 import { OpeningScope } from './opening';
 import type { RetireSupersededOptions, RetireSupersededResult } from './sync/record-publication-types';
 import type { EnsureRecordFanoutOptions, RecordFanoutResult, RecordFanoutRefusal } from './sync/record-fanout-types';
@@ -63,7 +69,7 @@ import type { EnsureFamilyEpochFanoutOptions, FamilyEpochFanoutResult } from './
 import type { DeliveredEpochsRead } from './sync/epoch-delivered';
 import { createDeviceSetupSourceEntry } from './sync/device-setup-source-entry';
 import type { AcceptChildDeviceSetupHelloResult, ChildDeviceSetupPacketResult, ChildSetupCeremony, ChildSetupDeps, ConfirmChildDeviceSetupResult, IssueChildDeviceSetupResult } from './sync/child-device-setup-source';
-import type { ReadDeviceSetupSourcePacketResult, InspectDeviceSetupSourcePreparationsResult, AcceptDeviceSetupSourceHelloOptions, AcceptDeviceSetupSourceHelloResult, CancelDeviceSetupSourceOptions, CancelDeviceSetupSourceResult, ConfirmDeviceSetupSourceOptions, ConfirmDeviceSetupSourceResult, DeviceSetupCandidateHandle, DeviceSetupCeremonyHandle, DeviceSetupSourceResult, IssueDeviceSetupSourceOptions, IssueDeviceSetupSourceResult, StageDeviceSetupSourceOptions, StageDeviceSetupSourceResult } from './sync/device-setup-source-types';
+import type { CheckDeviceSetupSourceResult, ReadDeviceSetupSourcePacketResult, InspectDeviceSetupSourcePreparationsResult, AcceptDeviceSetupSourceHelloOptions, AcceptDeviceSetupSourceHelloResult, CancelDeviceSetupSourceOptions, CancelDeviceSetupSourceResult, ConfirmDeviceSetupSourceOptions, ConfirmDeviceSetupSourceResult, DeviceSetupCandidateHandle, DeviceSetupCeremonyHandle, DeviceSetupSourceResult, IssueDeviceSetupSourceOptions, IssueDeviceSetupSourceResult, StageDeviceSetupSourceOptions, StageDeviceSetupSourceResult } from './sync/device-setup-source-types';
 type DeviceSetupSourceOwner = ReturnType<typeof import('./sync/device-setup-source-owner')['createDeviceSetupSourceOwner']>;
 
 /**
@@ -87,6 +93,8 @@ export interface FathomDeps {
   outboxMediaPolicy?: OutboxMediaPolicy;
   /** The relays storage changes left in the last 30 days (spec 05 §1): repair-only, never live or ordinary publication targets. */
   outboxRepairRelays?: OutboxRepairRelays;
+  /** Whether a restore is finishing (spec 05 §6): the catch-up's read may then answer a relay's AUTH though this device isn't bound yet. */
+  restoring?(): boolean;
   /** Cancels provisional opening resources; detached after a successful facade handoff. */
   signal?: AbortSignal;
   /** Trusted app registry check; physically awaited inside the native writer before ordinary loading. */
@@ -100,6 +108,8 @@ export interface FathomDeps {
   /** The person this device belongs to (their identity pubkey): gift wraps addressed to it are kept (spec 05 §6 step 2). */
   person: string;
   signer: IdentitySigner | null;
+  /** Told once per fact of a fault in this build's own check of it (`LedgerOptions.onError`): for a developer, without the fact's content. */
+  onError?: (error: Error) => void;
   /** Waits `ms` (the app passes its timers; core has none). Used only while a reader waits for a writer's new `meta` key; absent means a bare yield. */
   pause?: (ms: number) => Promise<void>;
   /**
@@ -142,6 +152,8 @@ export interface SaveManyOptions {
   /** Exact accepted item set for a direct string-valued relation, including tombstoned states.
    * Detects related items added after an editor captured its individual item versions. */
   expectedRelatedItems?: readonly { vaultOwner: string; type: FactType; field: string; value: string; items: readonly { item: string; factIds: readonly string[] }[] }[];
+  /** Asked with the write lock held, right before the save: false saves nothing (`stale-item`). For what rests on more than an item's versions, as a removal's cut does. */
+  still?(): boolean;
 }
 
 export interface Fathom {
@@ -164,6 +176,7 @@ export interface Fathom {
   /** Reprove and read bounded target ciphertext; no publication or delivery credit. */
   readDeviceSetupSourcePacket(bindingFact: string, options?: IssueDeviceSetupSourceOptions): Promise<ReadDeviceSetupSourcePacketResult>;
   /** Persists a short-lived same-person adult setup QR locally before disclosure; no transport activation. */
+  checkDeviceSetupSource(options?: IssueDeviceSetupSourceOptions): Promise<CheckDeviceSetupSourceResult>;
   issueDeviceSetupSource(options?: IssueDeviceSetupSourceOptions): Promise<IssueDeviceSetupSourceResult>;
   /** Fully verifies a local signed hello before persisting its first candidate and exposing check words. */
   acceptDeviceSetupSourceHello(wire: string, options?: AcceptDeviceSetupSourceHelloOptions): Promise<AcceptDeviceSetupSourceHelloResult>;
@@ -177,6 +190,37 @@ export interface Fathom {
   acceptDeviceRecordEnvelope(wire: string, options: AcceptDeviceRecordEnvelopeOptions): Promise<AcceptDeviceRecordEnvelopeResult>;
   /** Explicit current-bound adult fixed-family epoch reception, with durable acceptance separate from refold. */
   acceptDeviceEpochEnvelope(wire: string, options: AcceptDeviceEpochEnvelopeOptions): Promise<AcceptDeviceEpochEnvelopeResult>;
+  /** Of these ids, the gift wraps this device holds, exactly as stored: a delivery it could not take in when it came is offered again from here (spec 05 §6). */
+  heldWraps(ids: readonly string[]): Promise<{ id: string; wire: string }[]>;
+  /** The key messages held beside a different key (spec 04 §5), from devices that still count: offered again when a removal comes and after a reopening, whatever the relays still have. */
+  heldKeyMessages(): Promise<{ id: string; wire: string }[]>;
+  /** The newest key messages stored here, to be offered once more after the update that notes who brought each key (spec 04 §5); null once `storedKeysOffered` has said that it was done. */
+  storedKeyMessages(): Promise<{ id: string; wire: string }[] | null>;
+  storedKeysOffered(): Promise<void>;
+  /**
+   * Keeps signed identity removals (4469) on this device, each with the device it came from (this one's own key for one just signed here). They count from then on, also where no fact that carries
+   * them is here or can be saved (spec 02 §4 "Kept removals"). What isn't a signed 4469 is left out. True if any was new.
+   */
+  keepRemovals(found: readonly FoundRemoval[]): Promise<boolean>;
+  /**
+   * Takes in notices of removals (4470, spec 02 §4 "Notices") read from a relay: the removal in each is kept as `keepRemovals` keeps it, as from the device that signed the notice. What isn't a
+   * notice of this family, or is signed by a device this one doesn't ask for (`noticeAuthors`), is left out. True if any removal was new.
+   */
+  receiveNotices(raws: readonly unknown[]): Promise<boolean>;
+  /** The devices whose notices of removals this one asks the relays for: every one any version of the record here lists or listed, for anybody; its own;
+   * and, 256 at most, the keys in waiting hellos and the devices only a version that lost names. `turn`: of those last two only the ones whose turn it is (`WAITING_A_TURN`); left out, all. */
+  noticeAuthors(turn?: number): string[];
+  /** The identity removals kept here, whether or not they count now. */
+  keptRemovals(): readonly KeptRemoval[];
+  /** The devices those came from, for the screens. */
+  heldKeyDevices(): Promise<string[]>;
+  /** A self-binding `devices` hello that waits for the identity removals of the member's listed devices: this device then fetches the facts of the key it names, which carry them (spec 02 §2),
+   * though the record doesn't list it. Judged here, and again at every use; one key per member, in this session's memory. A fetch hint: it binds nothing. True when what this device fetches changed. */
+  followHello(hello: HelloKey): boolean;
+  /** That hello has ended (listed, declined, settled): its key is followed no longer. */
+  endHello(device: string): void;
+  /** The keys followed now, by member. */
+  followedKeys(): { member: string; device: string }[];
   /** Explicit fixed facts-only query authority; no transport/runtime activation. */
   openFiniteFactReceive(options: OpenFiniteFactReceiveOptions): Promise<OpenFiniteFactReceiveResult>;
   /** Guarded local queue projection/preparation/completion; this facade performs no network I/O. */
@@ -189,6 +233,8 @@ export interface Fathom {
   prepareFactRepair(options: PrepareFactRepairOptions): Promise<PrepareFactRepairResult>;
   /** Deliberate local preparation of one held ciphertext re-upload; no network. */
   prepareMediaRepair(options: PrepareMediaRepairOptions): Promise<PrepareMediaRepairResult>;
+  /** Spec 05 §6: puts this device's notices of removals that this relay took and has lost (`held`: those it has) back in the queue for it. How many. */
+  offerNoticesAgain(endpoint: string, held: ReadonlySet<string>): Promise<number>;
   /** The publish lane's gift-wrap view (spec 05 §5–6): prepare and dispatch one staged record or owner-family epoch wrap to one relay, with a fresh proof each time. */
   wrapPublication(): WrapPublicationPort;
   /** Stages accepted predecessor settings under the current farewell authority; never ordinary history or received wraps. */
@@ -232,7 +278,7 @@ export interface Fathom {
   /** Explicit owned device credential, with physical retirement separate from logical cancellation. */
   beginBlobUploadAuthentication(token: AttemptToken, signal?: AbortSignal): BlobUploadAuthOperation;
   /** Ephemeral device-only NIP-42 capability; current normalized mode-2 relay and exact challenge only. */
-  authenticateRelay(input: { endpoint: string; challenge: string }, signal: AbortSignal): Promise<RelayAuthResult>;
+  authenticateRelay(input: RelayAuthInput, signal: AbortSignal): Promise<RelayAuthResult>;
   /** Whether the farewell to the relays a switch back to mode 1 left is owed now (spec 05 §1): the same configuration the outbox sends from, so a note whose relays all normalise away owes nothing. */
   farewellOwed(): boolean;
   /** The relays that farewell contacts, canonical and sorted: only those of the accepted head's note, the same configuration the outbox sends from (so not an earlier change's, which mode 1 never contacts). Empty when no farewell is owed. Read-only. */
@@ -285,6 +331,14 @@ export interface Fathom {
    * `waiting-for-signer` until every signature is in, and nothing is stored before then.
    */
   recover(signer: IdentitySigner, opts?: RecoverOptions): Promise<RecoverResult>;
+  /** The identity's own removal (4469) of devices already being removed, signed and saved where every phone that could take one of them for live can read it (spec 02 §4, 04 §6; pipeline/readable-removal.ts).
+   * `signer`: the identity, for a session opened without one. `together`: none counts before all are signed. */
+  confirmRemovals(wanted: readonly RemovalToConfirm[], again?: boolean, o?: { signer?: IdentitySigner; together?: boolean }): Promise<ConfirmRemovalsResult>;
+  /** The devices that an unfinished removal on this device says stay removed (spec 02 §4), in place of those named before: no root, key or record version is sent to one, whatever the ledger says of it. It hides
+   * nothing and takes nothing back. Not kept here: the app names them again when it opens, for as long as that removal is under way. */
+  holdBack(devices: readonly string[]): void;
+  /** Whether such a removal is there for `device` (false while the signature is missing). */
+  removalReadable(device: string, person: string): Promise<boolean>;
   /**
    * Self-binding of a first device (spec 02 §2 case 1, 03 §3) with the session's identity signer: this device's `device`
    * fact and the identity batch covering it are stored together, because a lone first `device` fact is parked
@@ -295,15 +349,20 @@ export interface Fathom {
   selfBind(args: { label: string; platform: string }): Promise<SelfBindResult>;
   /**
    * A linked guardian closes and removes a child's `device` (spec 02 §2 "Closing batches are chained", §4 rule 7, 06 §4 batch row) with the identity `signer`: chained closing batches over the
-   * facts of that device this profile holds and the identity's removal at the last, carried here in the child's `own` tier. Does not bind this device. See `runCloseChildDevice` for the reasons.
+   * facts of that device this profile holds and the identity's removal at the last, carried here in the child's `own` tier. Does not bind this device. What the child writes meanwhile is closed over too, unless `dropLater`. See `runCloseChildDevice` for the reasons.
    */
-  closeChildDevice(signer: IdentitySigner, device: string): Promise<CloseChildResult>;
+  closeChildDevice(signer: IdentitySigner, device: string, opts?: CloseChildOptions): Promise<CloseChildResult>;
+  /**
+   * Forgets what is queued for closing a child's `device`, signed or not, so that the signer isn't asked for it any more and none of it can be stored. `removal`: the removal alone; the next call queues it
+   * again at the last of the closing batches, which then cover all that is held as that call begins.
+   */
+  forgetClosing(signer: IdentitySigner, device: string, what: 'all' | 'removal'): Promise<void>;
   /**
    * A person's press (spec 03 §3: a refusal is retried only when the person asks; review G1-01): forgets the refused recovery, close-child and
    * self-binding items queued for `signer` (the session's signer when omitted), so the next call of those flows builds them anew and asks again.
-   * Never called on a timer.
+   * `finishing`: a restore or a new sign-in isn't over yet, so the removals it signs besides are asked for again too. Never called on a timer.
    */
-  retryRefusedSigning(signer?: IdentitySigner): Promise<void>;
+  retryRefusedSigning(signer?: IdentitySigner, finishing?: boolean): Promise<void>;
   /**
    * spec 10 §4 (M7): an evidence bundle of this selection, built from what this device holds. The only keys in it are per-fact keys (the chosen items whose text is shown, and
    * the devices' bindings) and the chosen media's file keys; never a tier key, a root or a device key.
@@ -319,9 +378,9 @@ export interface Fathom {
    * cite them (spec 05 §5: blobs come first), under the write lock. For each: the barrier first (spec 05 §6 step 1,
    * §7: a hash in `deleted` is refused as `deleted`), then the SHA-256 of the bytes against the claimed hash (`hash`).
    * A session that isn't the writer drops every blob as `not-writer`. A blob already held is reported in `stored` and
-   * left as it is (its upload state is kept); so is a hash repeated within the call, once.
-   */
-  receiveBlobs(blobs: readonly { sha256: string; bytes: Uint8Array }[]): Promise<ReceiveBlobsResult>;
+   * left as it is (its upload state is kept); so is a hash repeated within the call, once. `server`: the media server (its endpoint id) the bytes were fetched from, which
+   * is then known to hold the blob (05 §5): what waits for that goes, and it is not uploaded there again. */
+  receiveBlobs(blobs: readonly { sha256: string; bytes: Uint8Array; server?: string }[]): Promise<ReceiveBlobsResult>;
   /**
    * Calls `fn` after each settle that erased events or blobs (spec 05 §7), once per settle, with the erased event ids and
    * the barred blob hashes as two lists (each sorted and unique; event ids and blob hashes are separate key spaces, so a
@@ -351,6 +410,11 @@ export interface Fathom {
    * repeat after a crash stores nothing more (`stored: 0`). Local only: dispatch is the publish lane's.
    */
   storeRerootLocks(args: { vaultId: string; rootFp: string; exclude: readonly string[] }): Promise<StoreRerootLocksResult>;
+  /**
+   * Whether the family's servers have taken every lock `storeRerootLocks` queued for these roots: the publish quorum of the relays there are now, the same that holds back what names a root (05 §5). True where
+   * nothing is published (mode 1).
+   */
+  rerootLocksSent(roots: readonly { vaultId: string; rootFp: string }[]): Promise<boolean>;
   /**
    * The other half of `storeRerootLocks` (04 §6, M4 task 10): that call addresses no device root lock to a device a pending or in-effect removal names, and records
    * which devices it left out. Once nothing names such a device (the removal turned out void), this stores its lock for the vault's current root, with the same
@@ -383,7 +447,9 @@ export interface Fathom {
    */
   acceptIdentityWrap(token: IdentityWrapToken, options: AcceptDeviceRecordEnvelopeOptions): Promise<AcceptIdentityWrapResult>;
   /** Whether this device's KeyStore holds the vault root with this fingerprint (no key material leaves): what a parked root hello waits on (spec 05 §6). */
-  holdsRoot(vaultId: string, rootFp: string): Promise<boolean>;
+  holdsRoot(vaultId: string, rootFp: string, toWrite?: true): Promise<boolean>;
+  /** Whether this device can write under the vault's current root now: it holds it, not only to read with, and which one that is can be told (spec 04 §6). */
+  writesUnderRoot(vaultId: string): boolean;
   /**
    * Re-rooting (spec 04 §6, 06 §5 (c)): stores a "root" hello to the managing guardian's identity, naming the vault's current root by its successor note (a fingerprint
    * and root count, never the root). Callable only by a session whose person owns the vault (an adult's own) or guards it (a child's), while the session holds the
@@ -399,7 +465,8 @@ export interface Fathom {
   ensureDevicesHellos(options: { expectedRecord: string }): Promise<import('./sync/devices-hello').EnsureDevicesHellosResult>;
   /**
    * On the managing guardian's device, in mode 2: stores, once each, a copy of every accepted record version for the identity of each guardian the record lists
-   * no device for (a guardian joining, M4 task 11c), so their first device can start its chain from the family's first version (sync/guardian-chain.ts). Local only.
+   * no device for (a guardian joining, M4 task 11c), so their first device can start its chain from the family's first version (sync/guardian-chain.ts); and the older versions
+   * each listed device is still owed (sync/record-versions.ts). Local only.
    */
   ensureGuardianChains(options: { expectedRecord: string }): Promise<import('./sync/guardian-chain').EnsureGuardianChainsResult>;
   /**
@@ -636,6 +703,7 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
   let current: Snapshot | null = null;
   let outbox: SessionOutbox | null = null;
   let finiteReceiver: FiniteReceiver | null = null;
+  const hellos: HelloKeys = { person: deps.person, byMember: new Map(), waiting: new Map() };
   let loadingFiniteReceiver = false;
   const recordFanoutScopes = new Set<OpeningScope>();
   const deviceEnvelopeScopes = new Set<OpeningScope>();
@@ -709,6 +777,23 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
    * raise makes a "not sent" cached before it be judged again (read27 change 5). */
   let stagingGeneration = 0;
   let vaultConfigs: Map<string, unknown> = new Map();
+  /** The identity removals kept on this device (spec 02 §4 "Kept removals"), and the list as the KeyStore has it: they differ after a write that failed, and the next pass writes it again. */
+  let removals: readonly KeptRemoval[] = [], storedRemovals = removals;
+  /** `holdBack`: one set for every ledger of this session, so that it counts at once, before anything else is looked at. */
+  const heldBack = new Set<string>();
+  /** Which removal each of this device's stored notices holds. */
+  const noticesMade = new Map<string, string | null>();
+  /** Adds what `found` brings, within its room; true if the list changed. Callers hold the write lock (or are still opening). */
+  async function keepFound(found: readonly KeptRemoval[], snap: Snapshot | null): Promise<boolean> {
+    if (!snap || wiped) return false;
+    const next = keepRemovals(removals, found, { records: snap.records, devices: snap.ledger.devices }), grew = next !== removals;
+    removals = next;
+    if (writable && removals !== storedRemovals) {
+      const bytes = writeKeptRemovals(next);
+      try { await keyStore.put(KEPT_REMOVALS_NAME, bytes); storedRemovals = next; } catch { /* What brought them is still here, or is read again: the next pass writes the list. */ } finally { bytes.fill(0); }
+    }
+    return grew;
+  }
   /** Whether the KeyStore holds this vault root (its bytes are read, fingerprinted and zeroed; nothing leaves). */
   const heldRoot = async (vaultId: string, rootFp: string): Promise<boolean> => {
     const held = await keyStore.get(rootKeyName(vaultId, rootFp));
@@ -729,6 +814,11 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
     return fp === p.entry.rootFp ? null : fp;
   };
   const successorCount = (vaultId: string, fp: string): number | null => parsedConfigOf(vaultId)?.cfg?.currentRoots.find((r) => r.fp === fp)?.n ?? null;
+  /** As `judgeDeviceRoot`; one that nothing current names is looked at once more, as it can be a root whose note was left out (spec 04 §6). */
+  const judgeRoot = async (args: Omit<Parameters<typeof judgeDeviceRoot>[0], 'successorFp' | 'own'>): Promise<DeviceRootVerdict> => {
+    const verdict = judgeDeviceRoot({ ...args, successorFp: successorOf(args.vaultId) });
+    return !verdict.ok && verdict.reason === 'not-current' ? (await import('./keys/lost-root')).judgeLostRoot(args) : verdict;
+  };
   const subscribers = new Set<(s: Snapshot | null) => void>();
   const erasedListeners = new Set<(erased: ErasedIds) => void>();
   opening.defer(() => {
@@ -744,6 +834,7 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
     storedRecords = null;
     vaultConfigs.clear();
     recordRaw.clear();
+    hellos.byMember.clear(); hellos.waiting.clear();
     for (const scope of deviceEnvelopeScopes) scope.cancel();
     deviceEnvelopeScopes.clear();
     for (const scope of recordFanoutScopes) scope.cancel();
@@ -806,6 +897,7 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
           keyPrimitives: acceptedKeyPrimitives, rawStore, seed: { anchor: family.anchor, familyId: family.familyId, records: storedRecords },
           chain: chain.map(wireJson), clock, rng: deps.rng, scope, check, ...(deps.outboxEndpoints ? { endpoints: deps.outboxEndpoints } : {}) };
         if (action.kind === 'packet') return deviceSetupSourceOwner.packet(source, action.fact);
+        if (action.kind === 'check') return deviceSetupSourceOwner.check(source);
         if (action.kind === 'preparations') return deviceSetupSourceOwner.inspect(source);
         if (action.kind === 'confirm') return deviceSetupSourceOwner.confirm({ ...source, source: internals,
           candidate: async (extra, guard) => {
@@ -868,11 +960,14 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
   }
   function acceptDeviceEpochEnvelope(wire: string, input: AcceptDeviceEpochEnvelopeOptions): Promise<AcceptDeviceEpochEnvelopeResult> {
     return deviceEnvelopeEntry(wire, input, 262144, deviceEpochSlot, async (options, scope) => {
-      const { receiveDeviceEpoch } = await import('./sync/device-epoch-receive');
-      return receiveDeviceEpoch(wire, options, {
+      const { receiveDeviceEpoch } = await import('./sync/device-epoch-receive'), shown: KeptRemoval[] = [];
+      const result = await receiveDeviceEpoch(wire, options, {
+        removals: (found) => { for (const removal of found) if (!removals.some((held) => held.event.id === removal.event.id)) shown.push(removal); },
         ...deviceEnvelopeDeps(scope), keyStore: deps.keyStore, keyPrimitives: acceptedKeyPrimitives,
         ring: () => ring, configs: () => vaultConfigs,
-        accepted: follow => {
+        accepted: (follow, replaced) => {
+          // Whatever a replaced key opened is opened again with the one that took its place (04 §5).
+          for (const [id, opened] of openCache) if (opened.ok && opened.fact.tierId === replaced.tier && replaced.epochs.has(opened.fact.epochId)) openCache.delete(id);
           deviceSetupSourceOwner?.revoke();
           for (const operation of deviceSetupSourceScopes) operation.cancel();
           accessGeneration++; follow(`${accessSession}:${accessGeneration}`);
@@ -882,6 +977,9 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
         },
         refold: async guard => { await settle(await readRows(guard), null, guard); },
       });
+      // A removal the tried keys opened is kept also when the delivery wasn't taken in (02 §4).
+      if (shown.length > 0) await addRemovals(shown).catch(() => {});
+      return result;
     });
   }
   /** The managing guardian's attested devices (M4 task 11c, sync/attested-devices.ts), from their sealed `meta` list; none on any other device's. */
@@ -926,7 +1024,7 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
       if (!writable) return { kind: 'refused', reason: 'not-writer' };
       if (current !== before || accessGeneration !== access) return { kind: 'refused', reason: 'stale-scope' };
       finiteReceiver ??= createFiniteReceiver({
-        person: deps.person, device: deviceKey.pubkey, open: () => !closed && !wiped, writable: () => writable,
+        person: deps.person, device: deviceKey.pubkey, hellos, open: () => !closed && !wiped, writable: () => writable,
         snapshot: () => current, configsKey: () => configsKey(vaultConfigs), keyAccessRevision: () => `${accessSession}:${accessGeneration}`,
         // Actual child audience authority is explicit delivery, never a root accidentally held in this profile.
         hasAnyReadableEpoch: (tier) => ring !== null && (current?.ledger.record.children.some(child => child.pubkey === deps.person)
@@ -960,7 +1058,7 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
     store, snapshot: () => current, open: () => !closed, writable: () => writable,
     recordPublication: { rawStore, vault: metaVault, device: deviceKey, person: deps.person, scopes: recordFanoutScopes,
       keyAccessRevision: () => `${accessSession}:${accessGeneration}`, configurationKey: () => configsKey(vaultConfigs),
-      source: snapshot => rawChain(snapshot)?.at(-1) ?? null,
+      chain: snapshot => rawChain(snapshot),
       epoch: { keyStore: deps.keyStore, keyPrimitives: acceptedKeyPrimitives, ring: () => ring, configs: () => vaultConfigs }, attested: attestedDevices },
     nowSec: () => clock.nowSeconds(), locked: (fn) => locks.withLock(writeLock, fn),
     subscribe: (fn) => { const listener = (): void => fn(); subscribers.add(listener); return () => { subscribers.delete(listener); }; },
@@ -996,7 +1094,8 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
       if (puts.length >= limit) { remaining = true; break; }
       const bytes = await keyStore.get(rootKeyName(entry.vaultId, rootFp));
       try {
-        if (!bytes || bytes.length !== 32 || toHex(sha256(bytes)) !== rootFp) { missing.push(entry.pubkey); continue; }
+        // One that is here only to be read with is none to give (04 §6).
+        if (!bytes || bytes.length !== 32 || toHex(sha256(bytes)) !== rootFp || rootFp !== entry.rootFp && (await rootsOnlyRead(keyStore, entry.vaultId)).has(rootFp)) { missing.push(entry.pubkey); continue; }
         for (const guardian of owed) {
           if (puts.length >= limit) { remaining = true; break; }
           const ev = buildRootLock({ device: deviceKey, recipient: guardian, vaultId: entry.vaultId, root: toHex(bytes), rng: deps.rng, clock });
@@ -1032,7 +1131,8 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
 
   const authenticateRelay = createDeviceAuth({
     device: deviceKey, person: deps.person, open: () => !closed, writable: () => writable,
-    snapshot: () => current, nowSec: () => clock.nowSeconds(), locked: (fn) => locks.withLock(writeLock, fn),
+    snapshot: () => current, nowSec: () => clock.nowSeconds(), restoring: () => deps.restoring?.() === true, locked: (fn) => locks.withLock(writeLock, fn),
+    before: () => { const storage = syncBefore(current?.records ?? []); return storage && deps.outboxEndpoints ? deps.outboxEndpoints.normalize({ mode: 2, relays: [...storage.relays], media: [] }).relays.filter((target) => target.id === target.url).map((target) => target.id) : []; },
     configuration: () => sessionOutboxConfiguration(current, {
       ...(deps.outboxEndpoints ? { codec: deps.outboxEndpoints } : {}),
       ...(deps.outboxMediaPolicy ? { mediaPolicy: deps.outboxMediaPolicy } : {}),
@@ -1071,12 +1171,20 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
     return checkedRead(guard, () => buildOver(events, next, built.configs, guard)); // a throw here has nothing left to zero: the first ring is already closed
   }
 
+  // A rebuild judges every fact again, so the same fault comes back each time: it is told once.
+  const toldFaults = new Set<string>();
+  function shapeFault(error: Error): void {
+    if (toldFaults.has(error.message)) return;
+    toldFaults.add(error.message);
+    deps.onError?.(error);
+  }
+
   /**
    * One rebuild over `events` with the key ring built from the folded vault.config facts `configs0` (the previous
    * snapshot's), and again while those facts change (a config can add roots and epochs that unlock more facts).
    */
   async function buildOver(events: readonly VerifiedEvent[], erased: readonly ErasedFact[], configs0: Map<string, unknown>, guard?: SessionWorkGuard): Promise<Built> {
-    let configs = configs0;
+    let configs = configs0; const lostRoots = new Map<string, Set<string>>(); // spec 04 §6: read with until their note is back
     for (let round = 0; ; round++) {
       guard?.assertCurrent();
       if (!family) return { snap: null, ring: null, configs };
@@ -1093,6 +1201,9 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
           ...(guard?.recordCandidates ? { candidateRecords: guard.recordCandidates } : {}),
           anchor: family.anchor,
           familyId: family.familyId,
+          removals,
+          heldBack,
+          self: deps.device.pubkey,
           // spec 04 §2, 06 §6: keys come from the KeyStore and the folded vault.config facts. The last call is for the settled chain.
           keys: async (record, chain) => {
             guard?.assertCurrent();
@@ -1101,7 +1212,7 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
               put: (name, bytes) => { guard.assertCurrent(); return keyStore.put(name, bytes); },
               delete: (name) => { guard.assertCurrent(); return keyStore.delete(name); },
             } : keyStore;
-            const load = () => loadKeyRing({ keyStore: guardedKeys, record, vaultConfigs: configs, recipientPerson: deps.person, records: chain,
+            const load = () => loadKeyRing({ keyStore: guardedKeys, record, vaultConfigs: configs, lostRoots, recipientPerson: deps.person, records: chain,
               ...(guard ? { signal: guard.scope.signal } : !opened ? { signal: opening.signal } : {}) });
             const r = guard ? await guard.scope.wait(load, (value) => value.close()) : opened ? await load() : await opening.acquire(load, (value) => value.close());
             if (guard) releases.set(r, guard.scope.defer(() => r.close()));
@@ -1110,6 +1221,7 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
           },
           caches: guard?.caches ?? { verify, open: openCache, ...(unreadable ? { unreadable } : {}) },
           erased,
+          onError: shapeFault,
         });
       } catch (e) {
         for (const r of loaded) drop(r);
@@ -1118,7 +1230,8 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
       // spec 15 §3: a throw between the rebuild and the return still zeroes every ring this rebuild loaded.
       try {
         const next = snap ? foldedConfigs(snap) : null;
-        const done = !snap || configsKey(next!) === configsKey(configs) || round >= MAX_CONFIG_ROUNDS - 1;
+        const more = snap !== null && rootsLeftOut(snap, next!) && (await import('./keys/lost-root')).addLostRoots(snap, lostRoots); guard?.assertCurrent();
+        const done = !snap || !more && configsKey(next!) === configsKey(configs) || round >= MAX_CONFIG_ROUNDS - 1;
         for (const r of loaded) if (!(done && snap && r === used)) drop(r);
         if (!snap) return { snap: null, ring: null, configs };
         if (done) return { snap, ring: used, configs, ...(used && releases.has(used) ? { release: releases.get(used)! } : {}) };
@@ -1233,7 +1346,8 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
       const check = (): void => { if (closed || wiped || !writable || current !== snap) throw new Error('stale'); scope.check(); };
       try {
         const { retireSupersededWraps: retire } = await scope.wait(() => import('./sync/wrap-retirement')); check();
-        const count = await retire({ rawStore, vault: metaVault, device: deviceKey, person: deps.person, snapshot: () => current, configs: () => vaultConfigs, scope, check });
+        const count = await retire({ rawStore, vault: metaVault, device: deviceKey, person: deps.person, snapshot: () => current, configs: () => vaultConfigs, scope, check,
+          configuration: () => sessionOutboxConfiguration(current, { ...(deps.outboxEndpoints ? { codec: deps.outboxEndpoints } : {}), ...(deps.outboxRepairRelays ? { repairRelays: deps.outboxRepairRelays } : {}) }) });
         if (count) sessionOutbox().notifyLocalCommit();
         return { kind: 'retired', count };
       } catch {
@@ -1359,6 +1473,8 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
     let adopted = false;
     try {
       guard?.checkCandidate?.(built.snap, barrier);
+      // spec 02 §4: whatever removal an opened fact carries is kept from here on, before this pass is adopted. The ledger just built counted it already, so nothing is built again for it.
+      if (built.snap) await keepFound(built.snap.ledger.removals, built.snap);
       let w: Write = pre ?? {};
       let candidateFamily = family;
       let candidateChain: VerifiedEvent[] | null = null;
@@ -1367,7 +1483,7 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
       if (built.snap) {
         const now = clock.nowSeconds();
         // spec 05 §6 step 7: move rows between events and parked to match the new statuses.
-        const rec = reconcile({ snapshot: built.snap, rows: { events: eff.events, parked: eff.parked }, self: deps.device.pubkey, now });
+        const rec = reconcile({ snapshot: built.snap, rows: { events: eff.events, parked: eff.parked }, self: deps.device.pubkey, hellos, now });
         // spec 05 §7: physically remove what the model deleted, judged over the rows as they stand after the moves.
         const after = applyToRows(eff, rec);
         // spec 05 §7, §9: nothing is erased while a restore or a re-key's import is under way. Not every key is in, so which facts still name a blob isn't known, and the restore would store again what this took away. The hold goes on counting (it is judged from `storedAt`), so the erasure comes with the first settle after the marker has gone.
@@ -1392,6 +1508,9 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
             lifted = lift.length;
           }
         }
+        // spec 02 §4 "Notices": whatever this pass learnt of, from a fact, a delivery, a notice or this device's own signer, goes out to the family once.
+        const notices = writable ? await checkedRead(guard, () => noticesToWrite(built.snap!, after.events, now)) : null;
+        if (notices) w = mergeWrites(w, notices);
         // spec 05 §9 Contents (M1c final review H3, L7): `meta` `records` holds the accepted chain, raw, once there is one,
         // so the export carries every version the device trusts, not only the ones it was given at setup.
         const chain = rawChain(built.snap, guard);
@@ -1466,7 +1585,11 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
     rng: deps.rng,
     mode: () => current?.records[current.records.length - 1]?.storage.mode ?? 1,
     snapshot: () => current,
-    writeTier: (vaultOwner: string, tierName: TierName, tierId?: string) => ring?.writeTier(vaultOwner, tierName, tierId) ?? null,
+    writeTier: (vaultOwner: string, tierName: TierName, tierId?: string) => {
+      const entry = current?.ledger.record.vaults.find((v) => v.pubkey === vaultOwner);
+      return current && entry && rootUndecided(current, entry) ? null : ring?.writeTier(vaultOwner, tierName, tierId, current?.ledger) ?? null;
+    },
+    epochKey: (tierId: string, epochId: string) => ring?.keyFor(tierId, epochId) ?? null,
     // spec 05 §6: the fact is judged by the device's own model before it is stored.
     candidate: async (extra: readonly VerifiedEvent[]) => {
       const built = await buildSnapshot(await readRows(), extra, await store.deletedRows());
@@ -1499,6 +1622,8 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
       family = { anchor, familyId, seed };
       storedRecords = recordsText;
     }
+    const kept = await keyStore.get(KEPT_REMOVALS_NAME);
+    storedRemovals = removals = readKeptRemovals(kept); kept?.fill(0);
     await settle(await readRows(), null);
   } catch (e) {
     opening.cancel();
@@ -1541,7 +1666,9 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
   }
 
   function saveManyLocked(reqs: readonly SaveRequest[], opts: SaveManyOptions = {}): Promise<SaveManyResult> {
-    if (!writable || closed) return Promise.resolve({ ok: false, reason: 'not-writer' });
+    /** Spec 15 §1: on a removed device that is the reason a save is refused for, whatever else stands in its way: it would lie past the cut. Any other one would send the person after something that can't help. */
+    const removed = (): SaveManyResult | null => current && removedHere(current.ledger, deviceKey.pubkey) ? { ok: false, reason: 'refused', detail: 'beyond-cut' } : null;
+    if (!writable || closed) return Promise.resolve(removed() ?? { ok: false, reason: 'not-writer' });
     const expectedRecord = opts.expectedRecord;
     const concern = opts.concern && { ...opts.concern };
     const expectedItems = opts.expectedItems?.map((item) => ({ ...item, factIds: item.factIds === null ? null : [...item.factIds].sort() }));
@@ -1550,6 +1677,8 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
       items: relation.items.map((item) => ({ item: item.item, factIds: [...item.factIds].sort() })).sort(orderRelated),
     }));
     return locks.withLock(writeLock, async () => {
+      const gone = removed();
+      if (gone) return gone;
       for (const expected of expectedItems ?? []) {
         const actual = current?.model.items.get(itemKey(expected.vaultOwner, expected.item, expected.type))?.result.state?.factIds ?? null;
         if (JSON.stringify(actual === null ? null : [...actual].sort()) !== JSON.stringify(expected.factIds)) return Promise.resolve({ ok: false as const, reason: 'refused' as const, detail: 'stale-item' });
@@ -1562,6 +1691,7 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
         }).sort(orderRelated);
         if (JSON.stringify(actual) !== JSON.stringify(expected.items)) return Promise.resolve({ ok: false as const, reason: 'refused' as const, detail: 'stale-item' });
       }
+      if (opts.still?.() === false) return { ok: false as const, reason: 'refused' as const, detail: 'stale-item' };
       if (expectedRecord !== undefined && current?.records.at(-1)?.eventId !== expectedRecord) return Promise.resolve({ ok: false as const, reason: 'refused' as const, detail: 'stale-family-record' });
       if (concern) {
         const { concernWrite } = await import('./sync/concern-send');
@@ -1586,9 +1716,8 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
   });
   const queueKv = storeKV(queueStore, META.signQueue);
   const queueOpen = (): boolean => writable && !closed;
-  const signQueue: SignQueue | null = deps.signer
-    ? createSignQueue({ kv: queueKv, signer: deps.signer, clock, locks, device: deps.device.pubkey, writable: queueOpen })
-    : null;
+  const signQueueOf = (signer: IdentitySigner): SignQueue => createSignQueue({ kv: queueKv, signer, clock, locks, device: deps.device.pubkey, writable: queueOpen });
+  const signQueue: SignQueue | null = deps.signer ? signQueueOf(deps.signer) : null;
 
   /** The batch fact's request for a signed batch, in the person's widest tier (spec 06 §4 batch row). */
   function batchFactRequest(item: QueueItem, snap: Snapshot): SaveRequest | null {
@@ -1764,9 +1893,40 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
     return batchDue(snap, deps.device.pubkey, deps.person, clock.nowSeconds(), last);
   }
 
+  /** The notices this device owes (spec 02 §4 "Notices"), for the write of the pass that found the removal. */
+  async function noticesToWrite(snapshot: Snapshot, rows: readonly EventRow[], now: number): Promise<Write | null> {
+    if (removals.length === 0) return null;
+    const { owedNotices } = await import('./sync/removal-notice'), at = clampCreatedAt(now, await latestRelaySec(store)); // Its date as a fact's (05 §3).
+    return wiped ? null : owedNotices({ snapshot, person: deps.person, device: deviceKey, kept: removals, rows, made: noticesMade, now: at, rng: deps.rng, verify });
+  }
+
+  /** Keeps removals that came from outside the stored facts, and judges the family again if any is new (spec 02 §4). */
+  async function addRemovals(found: readonly KeptRemoval[]): Promise<boolean> {
+    return locks.withLock(writeLock, () => takeRemovals(found));
+  }
+  /** The same for a caller that holds the write lock. */
+  async function takeRemovals(found: readonly KeptRemoval[]): Promise<boolean> {
+    if (closed || wiped || !writable || !current || !(await keepFound(found, current))) return false;
+    await settle(await readRows(), null);
+    return true;
+  }
+
+  /** The key messages kept here unused (spec 04 §5) that may be taken in now: beside a different key, or laid by for a sender whose removal doesn't stand here any more, or never could be told. */
+  async function heldKeys(): Promise<{ id: string; device: string; beside: boolean }[]> {
+    const snap = current; if (!snap || closed) return [];
+    const [{ epochBringersName, readBringers, rootsHeldName }, { listedDevice, provedRemoved }] = await Promise.all([import('./keys/epoch-bringers'), import('./bindings/signer-only')]);
+    const { record } = snap.ledger, out: { id: string; device: string; beside: boolean }[] = [];
+    for (const name of new Set(record.vaults.flatMap((entry) => [rootsHeldName(entry.vaultId), ...Object.values(entry.tiers).map(epochBringersName)]))) {
+      const raw = await deps.keyStore.get(name);
+      for (const held of readBringers(raw).held) if (!provedRemoved(snap.ledger, held.device) && Object.keys(record.devices).some((person) => listedDevice(record, person, held.device))) out.push(held);
+      raw?.fill(0);
+    }
+    return out;
+  }
   const session: Fathom = {
     inspectDeviceSetupSourcePreparations: deviceSetupSourceEntry.inspect,
     readDeviceSetupSourcePacket: deviceSetupSourceEntry.packet,
+    checkDeviceSetupSource: deviceSetupSourceEntry.check,
     issueDeviceSetupSource: deviceSetupSourceEntry.issue,
     acceptDeviceSetupSourceHello: deviceSetupSourceEntry.hello,
     cancelDeviceSetupSource: deviceSetupSourceEntry.cancel,
@@ -1790,6 +1950,7 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
         prepareRecordPublication: port.prepareRecordPublication, beginRecordPublication: port.beginRecordPublication, releaseRecordPublication: port.releaseRecordPublication,
         prepareEpochPublication: port.prepareEpochPublication, beginEpochPublication: port.beginEpochPublication, releaseEpochPublication: port.releaseEpochPublication,
         prepareRerootPublication: port.prepareRerootPublication, beginRerootPublication: port.beginRerootPublication, releaseRerootPublication: port.releaseRerootPublication,
+        prepareRootLockRepair: port.prepareRootLockRepair, identityRootLocks: port.identityRootLocks,
         prepareHelloPublication: port.prepareHelloPublication, beginHelloPublication: port.beginHelloPublication, releaseHelloPublication: port.releaseHelloPublication,
         prepareHistoryPublication: port.prepareHistoryPublication, beginHistoryPublication: port.beginHistoryPublication, releaseHistoryPublication: port.releaseHistoryPublication,
         retireSuperseded: retireSupersededWraps,
@@ -1797,6 +1958,7 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
     },
     prepareFactRepair: (options) => sessionOutbox().prepareFactRepair(options),
     prepareMediaRepair: (options) => sessionOutbox().prepareMediaRepair(options),
+    offerNoticesAgain: (endpoint, held) => sessionOutbox().offerNoticesAgain(endpoint, held),
     ensureRecordFanout,
     ensureRecordHistory,
     ensureFamilyEpochFanout,
@@ -1875,6 +2037,56 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
 
     receive(raws) {
       return receiveHeld(raws, false);
+    },
+
+    followHello(hello) {
+      if (!writable || closed || !current || !noteHelloKey(current, hellos, hello)) return false;
+      finiteReceiver?.revalidate();
+      return true;
+    },
+    endHello(device) {
+      for (const [member, hello] of hellos.byMember) if (hello.device === device) hellos.byMember.delete(member);
+      hellos.waiting.delete(device);
+      if (!closed) finiteReceiver?.revalidate();
+    },
+    followedKeys() {
+      const snap = current;
+      return snap ? helloKeysNow(snap, hellos, { size: 0 }).map(({ member, device }) => ({ member, device })) : [];
+    },
+
+    async heldKeyDevices() { return [...new Set((await heldKeys()).flatMap(({ device, beside }) => beside ? [device] : []))].sort(); },
+    keepRemovals: (found) => addRemovals(found.flatMap(({ event, from }) => { const kept = signedRemoval(event, from, verify); return kept ? [kept] : []; })),
+    async receiveNotices(raws) {
+      if (!current || raws.length === 0) return false;
+      const { openRemovalNotice } = await import('./sync/removal-notice'), snap = current;
+      if (!snap || closed) return false;
+      const authors = new Set(session.noticeAuthors()), { familyId } = snap.ledger.record;
+      const found = raws.flatMap((raw) => { const kept = openRemovalNotice(raw, familyId, verify); return kept && authors.has(kept.from[0]!) ? [kept] : []; });
+      return found.length > 0 && addRemovals(found);
+    },
+    noticeAuthors(turn) {
+      const snap = current;
+      return snap ? [...new Set([deps.device.pubkey, ...familyDevices(snap.records, new Map()), ...helloKeysNow(snap, hellos, { size: 0 }).map(({ device }) => device), ...waitingKeys(snap, hellos, turn)])].sort() : [];
+    },
+    keptRemovals: () => removals,
+    async heldKeyMessages() {
+      const ids = new Set((await heldKeys()).map(({ id }) => id));
+      return ids.size === 0 ? [] : (await store.events()).filter(row => row.kind === 1059 && ids.has(row.id)).map(({ id, wire }) => ({ id, wire }));
+    },
+
+    async storedKeyMessages() {
+      const { STORED_KEYS_OFFERED, storedKeyMessages } = await import('./sync/stored-keys');
+      if (!current || closed || !writable || await store.meta(STORED_KEYS_OFFERED) !== null) return null;
+      return storedKeyMessages(await store.events(), deviceKey, current.ledger, () => !closed && !wiped, async () => { await deps.pause?.(0); });
+    },
+    async storedKeysOffered() {
+      const { STORED_KEYS_OFFERED } = await import('./sync/stored-keys');
+      if (!closed && writable) await store.commit({ meta: { [STORED_KEYS_OFFERED]: '1' } });
+    },
+
+    async heldWraps(ids) {
+      const wanted = new Set(ids);
+      return (await store.events()).filter(row => row.kind === 1059 && wanted.has(row.id)).map(({ id, wire }) => ({ id, wire }));
     },
 
     async storeChildRootLocks({ vaultId, child }) {
@@ -1959,7 +2171,7 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
           }
           try {
             // The marker lists the queued wraps: a fact naming this root is not published before they reach quorum (spec 05 §5 "Gift-wrap publication").
-            // Devices a removal names are left out of the deliveries and recorded, so they are restaged if the removal turns void (`restageWithheldRerootLocks`).
+            // Devices not listed yet, or named by a removal, are left out of the deliveries and recorded, so they are restaged once listed, or if the removal turns void (`restageWithheldRerootLocks`).
             const withheld = withheldRootDevices(snap, deps.person, deviceKey.pubkey, exclude);
             const withheldMeta = withheld.length > 0 ? { [rerootWithheldMarkerName(vaultId, rootFp)]: encodeRerootWithheld(withheld) } : {};
             await settle(await readRows(), { events: { put: puts }, outbox: { put: publish.queue }, meta: { [marker]: encodeRerootLocksMarker(publish.queue.map((q) => q.ref)), ...withheldMeta, ...guardianMarkers, ...publish.meta } });
@@ -1974,6 +2186,19 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
           scope.cancel();
         }
       });
+    },
+
+    async rerootLocksSent(roots) {
+      const rec = current?.records.at(-1);
+      if (closed || !rec || rec.storage.mode !== 2) return !closed;
+      const { outboxQuorum } = await import('./sync/outbox'), relays = [...rec.storage.relays];
+      const relayIds = deps.outboxEndpoints ? deps.outboxEndpoints.normalize({ mode: 2, relays, media: [] }).relays.map((target) => target.id) : relays;
+      const queued = new Map((await readRows()).outbox.map((row) => [row.id, row]));
+      for (const { vaultId, rootFp } of roots) {
+        const marker = await store.meta(rerootLocksMarkerName(vaultId, rootFp));
+        if (marker === null || !decodeRerootLocksMarker(marker).every((ref) => { const row = queued.get(outboxKeyOf({ type: 'event', ref })); return row === undefined || outboxQuorum(row.relays ?? {}, relayIds).sent; })) return false;
+      }
+      return true;
     },
 
     async restageWithheldRerootLocks() {
@@ -1995,7 +2220,7 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
             const name = rerootWithheldMarkerName(entry.vaultId, rootFp), value = await store.meta(name);
             if (value === null) continue;
             const withheld = decodeRerootWithheld(value);
-            // Out of the record once restaged, or once the device is removed, contested or signer-only for good; kept while a removal still names it.
+            // Out of the record once restaged, or once the device is removed, contested or signer-only for good; kept while it isn't listed or a removal still names it.
             const ready = recipients.filter((r) => withheld.includes(r.device)), left = withheld.filter((d) => named.includes(d));
             if (ready.length === 0 && left.length === withheld.length) continue;
             const bytes = await keyStore.get(rootKeyName(entry.vaultId, rootFp));
@@ -2047,11 +2272,17 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
           scope.cancel(); // zeroes the opened root bytes
         }
         const rootFp = rootFingerprint(opened.root);
-        const verdict = judgeDeviceRoot({ snapshot: snap, device: deviceKey.pubkey, person: deps.person, sender: opened.sender, recipientBinding: opened.binding, vaultId: opened.vault, rootFp, successorFp: successorOf(opened.vault) });
+        const verdict = await judgeRoot({ snapshot: snap, device: deviceKey.pubkey, person: deps.person, sender: opened.sender, recipientBinding: opened.binding, vaultId: opened.vault, rootFp });
+        const wrapId = (parseWire(wire) as { id?: unknown } | null)?.id;
+        if (typeof wrapId === 'string') {
+          const { nameRoot, rootMayCount } = await import('./sync/roots-held');
+          await nameRoot(deps.keyStore, snap.ledger, opened.vault, { id: wrapId, device: opened.sender }, !verdict.ok && verdict.reason === 'sender-not-a-root-holder' && rootMayCount(snap.ledger, opened.vault, opened.sender)).catch(() => {});
+        }
         if (!verdict.ok) return verdict;
+        const freed = await markRootRead(keyStore, opened.vault, rootFp, false); // its sender counts
         // Already held (the same delivery offered again, or an identity root lock came first): nothing to change, and no key-access change for the live lane to restart on and be offered it again.
         // Held means the keys in memory have it too: a root stored by an earlier call whose reload then failed is still to be taken up.
-        if (await heldRoot(opened.vault, rootFp) && ring?.hasCurrentRoot(opened.vault)) return { ok: true, vaultId: opened.vault, rootFp };
+        if (!freed && await heldRoot(opened.vault, rootFp) && ring?.hasCurrentRoot(opened.vault)) return { ok: true, vaultId: opened.vault, rootFp };
         await storeRoot(keyStore, opened.vault, opened.root);
         if (closed || wiped) return { ok: false, reason: 'not-writer' };
         // The keys reload with the new root as the vault's current one (its fingerprint is the record's or the config's), as `refreshKeys` does.
@@ -2166,9 +2397,14 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
       childSetups.delete(ceremony);
     },
 
-    async holdsRoot(vaultId, rootFp) {
+    async holdsRoot(vaultId, rootFp, toWrite) {
       if (closed || wiped || typeof vaultId !== 'string' || typeof rootFp !== 'string') return false;
+      if (toWrite && current?.records.at(-1)?.vaults.find((v) => v.vaultId === vaultId)?.rootFp !== rootFp && (await rootsOnlyRead(keyStore, vaultId)).has(rootFp)) return false;
       return heldRoot(vaultId, rootFp);
+    },
+    writesUnderRoot(vaultId) {
+      const entry = current?.records.at(-1)?.vaults.find((v) => v.vaultId === vaultId);
+      return !closed && !wiped && current !== null && entry !== undefined && ring?.hasCurrentRoot(vaultId) === true && !rootUndecided(current, entry);
     },
 
     async acceptIdentityWrap(token, input) {
@@ -2197,10 +2433,17 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
             if (!snap || snap.records.length === 0) return { ok: false, reason: 'no-family' };
             const rootFp = lockFp;
             // 04 §3: an identity root lock cites no binding; the sender and the root are judged as for a device delivery.
-            const verdict = judgeDeviceRoot({ snapshot: snap, device: deviceKey.pubkey, person: deps.person, sender: opened.from, recipientBinding: null, vaultId: opened.vaultId, rootFp, successorFp: successorOf(opened.vaultId) });
+            const args = { snapshot: snap, device: deviceKey.pubkey, person: deps.person, sender: opened.from, recipientBinding: null, vaultId: opened.vaultId, rootFp, restoring: deps.restoring?.() === true };
+            let verdict = await judgeRoot(args);
+            // spec 04 §6: its maker is removed since. Then it can still be read with.
+            const own = !verdict.ok && verdict.reason === 'sender-not-a-root-holder';
+            if (own) verdict = (await import('./keys/lost-root')).judgeRemovedRoot(args);
             if (!verdict.ok) return verdict;
+            const by = snap.ledger.devices.get(opened.from), held = await heldRoot(opened.vaultId, rootFp);
+            // One that was here before stays as it was; a device in use that sends it takes the mark away.
+            const changed = own ? !held && await markRootRead(keyStore, opened.vaultId, rootFp, true) : by !== undefined && liveBinding(snap, opened.from, by.person) !== null && await markRootRead(keyStore, opened.vaultId, rootFp, false);
             // Already held (a device delivery came first): nothing to change, and the keys need no reload.
-            if (await heldRoot(opened.vaultId, rootFp)) return { ok: true, vaultId: opened.vaultId, rootFp };
+            if (held && !changed) return { ok: true, vaultId: opened.vaultId, rootFp };
             await storeRoot(keyStore, opened.vaultId, opened.root);
             if (closed || wiped) return { ok: false, reason: 'not-writer' };
             await settle(await readRows(), null);
@@ -2298,14 +2541,16 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
 
     async ensureGuardianChains({ expectedRecord }) {
       if (!writable || closed) return { kind: 'refused', reason: 'not-writer' };
-      const { planGuardianChains } = await import('./sync/guardian-chain');
+      const [{ planGuardianChains, GUARDIAN_CHAIN_PER_CALL }, { planOwedRecordVersions }] = await Promise.all([import('./sync/guardian-chain'), import('./sync/record-versions')]);
       return locks.withLock(writeLock, async () => {
         if (!writable || closed) return { kind: 'refused', reason: 'not-writer' } as const;
         const snap = current, rec = snap?.records.at(-1), chain = snap ? rawChain(snap) : null;
         if (!snap || !rec || !chain) return { kind: 'refused', reason: 'no-family' } as const;
         if (rec.eventId !== expectedRecord) return { kind: 'refused', reason: 'stale-record' } as const;
-        const planned = await planGuardianChains({ snapshot: snap, chain, device: deviceKey, person: deps.person, rng: deps.rng, clock, marker: name => store.meta(name) });
-        if ('kind' in planned) return planned;
+        const marker = (name: string) => store.meta(name), joining = await planGuardianChains({ snapshot: snap, chain, device: deviceKey, person: deps.person, rng: deps.rng, clock, marker });
+        if ('kind' in joining) return joining;
+        const owed = await planOwedRecordVersions({ snapshot: snap, chain, device: deviceKey, person: deps.person, rng: deps.rng, clock, marker, max: GUARDIAN_CHAIN_PER_CALL - joining.events.length });
+        const planned = { events: [...joining.events, ...owed.events], queue: [...joining.queue, ...owed.queue], meta: { ...joining.meta, ...owed.meta } };
         if (planned.events.length === 0) return { kind: 'stored', count: 0 } as const;
         try {
           await settle(await readRows(), { events: { put: planned.events }, outbox: { put: planned.queue }, meta: planned.meta });
@@ -2447,6 +2692,23 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
     writeQueuePassed: () => locks.withLock(writeLock, async () => {}),
     retryBatch,
 
+    async confirmRemovals(wanted, again = true, o = {}) {
+      if (!writable || closed) return { ok: false, reason: 'not-writer' };
+      const signer = deps.signer ?? o.signer, queue = signQueue ?? (signer ? signQueueOf(signer) : null);
+      if (!queue || !signer) return { ok: false, reason: 'not-allowed' };
+      const { confirmRemovals } = await import('./pipeline/readable-removal');
+      return confirmRemovals({ store, locks, writeLock, queue, signer, open: queueOpen, snapshot: () => current, nowSeconds: () => clock.nowSeconds(), save: (reqs) => saveManyHeld(reqs),
+        keep: async (events) => { await takeRemovals(events.map((event) => signedRemoval(event, deviceKey.pubkey, verify)!)); } }, wanted, again, o.together);
+    },
+    holdBack(devices) {
+      heldBack.clear();
+      for (const device of devices) heldBack.add(device);
+    },
+    async removalReadable(device, person) {
+      const { removalReadable } = await import('./pipeline/readable-removal');
+      return current !== null && !closed && removalReadable(current, store, device, person);
+    },
+
     async recover(signer, opts) {
       if (!writable || closed) return { ok: false, reason: 'not-writer' };
       const { runRecovery, createRecoveryPort } = await import('./pipeline/recover');
@@ -2454,19 +2716,29 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
       return runRecovery(createRecoveryPort(recoveryContext(), signer), signer, opts);
     },
 
-    async closeChildDevice(signer, device) {
+    async closeChildDevice(signer, device, opts) {
       if (!writable || closed) return { ok: false, reason: 'not-writer' };
       const { runCloseChildDevice, createRecoveryPort } = await import('./pipeline/recover');
       if (!writable || closed) return { ok: false, reason: 'not-writer' };
-      return runCloseChildDevice(createRecoveryPort(recoveryContext(), signer), signer, device);
+      return runCloseChildDevice(createRecoveryPort(recoveryContext(), signer), signer, device, opts);
     },
 
-    async retryRefusedSigning(signer) {
+    async forgetClosing(signer, device, what) {
+      const { recoveryQueueIds, createRecoveryPort } = await import('./pipeline/recover');
+      if (!writable || closed) return;
+      const port = createRecoveryPort(recoveryContext(), signer), ids = [recoveryQueueIds.remove(device)];
+      await port.locked(async () => {
+        if (what === 'all') for (let k = 0; (await port.queue.get(recoveryQueueIds.close(device, k))) !== null; k++) ids.push(recoveryQueueIds.close(device, k));
+        await port.forget(ids);
+      });
+    },
+
+    async retryRefusedSigning(signer, finishing) {
       const s = signer ?? deps.signer;
       if (!writable || closed || !s) return;
       const { retryRefusedRecovery, createRecoveryPort } = await import('./pipeline/recover');
       if (!writable || closed) return;
-      await retryRefusedRecovery(createRecoveryPort(recoveryContext(), s));
+      await retryRefusedRecovery(createRecoveryPort(recoveryContext(), s), finishing);
     },
 
     async selfBind(args) {
@@ -2525,11 +2797,17 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
           if (seen.has(b.sha256)) continue;
           seen.add(b.sha256);
           result.stored.push(b.sha256);
-          if (!heldAlready.has(b.sha256)) put.push({ sha256: b.sha256, bytes: b.bytes.slice(), servers: {} });
+          if (!heldAlready.has(b.sha256)) put.push({ sha256: b.sha256, bytes: b.bytes.slice(), servers: b.server === undefined ? {} : { [b.server]: 'ok' } });
         }
         if (put.length > 0) {
           try {
-            await store.commit({ blobs: { put } });
+            // spec 05 §5: a photo fetched from one server still has to reach the family's others, so its queue row comes with it, that server's part done.
+            const queued = (current?.ledger.record.storage.mode ?? 1) >= 2 && put.some((row) => Object.keys(row.servers).length > 0) ? new Set((await store.outbox()).map((row) => row.id)) : null;
+            const rows = queued === null ? [] : put.flatMap((row): OutboxRow[] => { const id = outboxKeyOf({ type: 'blob', ref: row.sha256 });
+              return Object.keys(row.servers).length === 0 || queued.has(id) ? [] : [{ id, type: 'blob', ref: row.sha256, relays: blobMetadataReceipts([{ sha256: row.sha256, size: row.bytes.length, servers: row.servers }], [row.sha256]).get(row.sha256) ?? {}, createdAt: clock.nowSeconds() }]; });
+            await store.commit({ blobs: { put }, ...(rows.length > 0 ? { outbox: { put: rows } } : {}) });
+            // An entry may have waited for a server to have one of these.
+            if (put.some((row) => Object.keys(row.servers).length > 0)) outbox?.notifyLocalCommit();
           } catch (e) {
             if (wiped) return notWriterAll(); // a bounded `close` zeroed the session while this was stuck: nothing was stored
             throw e;

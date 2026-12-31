@@ -5,16 +5,16 @@ import { tempDir } from './fixtures/exports';
 import { createRelay, type RelayFixture } from './fixtures/relay';
 import { makeSyncFamilyFixture } from './fixtures/sync-family';
 import { selfSignedTls } from './fixtures/tls';
-import { exportToFile, nav, writeEntry } from './helpers';
+import { exportToFile, nav, writeEntry, pressRestoreIt, restoreOver } from './helpers';
 
 // Spec 05 §6, the live lane end to end: two browsers of one family on two fixture relays, mode 2, no button pressed. Device A saves an entry and device B's Log shows it; B comes back from being
 // offline and catches up; one relay dies and the other one still carries the entry.
 //
 // How the two devices come to be (real add-a-device needs a camera and a QR code, and a restore REPLACES the exporting device, spec 02 §2, so "A exports, B restores" alone would cut A):
 //   1. A and B each open "I have used Fathom before" and stop at "Restore from a file": the profile (and its device key) exists, nothing is restored.
-//   2. A file is made in Node for the fake person in mode 2 with the two relays, and with B's device key already bound (a `device` fact by the exporting device).
-//   3. A restores it: the exporting device is replaced by A, B's key stays bound. A lists B in the family record (the confirmation it offers) and exports from Settings → Backup.
-//   4. B restores A's export. B is already bound and already listed, so the replacement is skipped and A stays live; the record B holds lists A, so B fetches A's facts.
+//   2. A file is made in Node for the fake person in mode 2 with the two relays, and with both browsers' device keys already bound (`device` facts by the exporting device) and listed.
+//   3. A restores it and exports from Settings → Backup. A is already bound and listed, so no recovery runs: nothing is asked about any device, and the exporting device stays live.
+//   4. B restores A's export. B is bound and listed too, so the same holds and A stays live; the record B holds lists A, so B fetches A's facts.
 test.use(appOriginUse);
 test.describe.configure({ mode: 'serial' });
 
@@ -63,14 +63,10 @@ async function restoreWith(page: Page, file: string): Promise<void> {
   await chooser.setFiles(file);
   await expect(page.getByText(/\.fathom \(/)).toBeVisible();
   await page.getByRole('button', { name: 'Restore', exact: true }).click();
+  await pressRestoreIt(page); // how old the backup is (05 §9)
   await expect(page.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
   // The recovery after a restore (closing batch, replacement, listing) finishes before the profile takes new entries.
-  await expect(page.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0, { timeout: 60_000 });
-}
-async function listNewDevice(page: Page): Promise<void> {
-  const list = page.getByRole('dialog').getByRole('button', { name: 'List the device' });
-  await list.click({ timeout: 60_000 });
-  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await restoreOver(page);
 }
 async function syncPanelText(page: Page): Promise<string> {
   await nav(page, '/settings');
@@ -92,10 +88,8 @@ test.beforeAll(async ({ browser }) => {
   await openRestore(a); await openRestore(b);
   const dir = tempDir('sync-live');
   mkdirSync(dir, { recursive: true });
-  const { path: seed } = await makeSyncFamilyFixture(dir, 'seed.fathom', { relays: relays.map((relay) => relay.endpoint), otherDevice: await deviceKey(b), facts: 2 });
+  const { path: seed } = await makeSyncFamilyFixture(dir, 'seed.fathom', { relays: relays.map((relay) => relay.endpoint), listed: [{ device: await deviceKey(a), label: 'First browser' }, { device: await deviceKey(b), label: 'Second browser' }], facts: 2 });
   await restoreWith(a, seed);
-  // A is the managing guardian and sees a bound device the record does not list (B, bound by the file): it offers to list it (list-device.ts), which is the person's confirmation.
-  await listNewDevice(a);
   const fromA = await exportToFile(a, dir);
   await restoreWith(b, fromA);
   // Both devices are writers on mode 2 with both relays configured.

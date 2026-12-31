@@ -1,4 +1,7 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { androidBuildChecks } from '../scripts/android-build-check.mjs';
+import { desktopBuildChecks } from '../scripts/desktop-build-check.mjs';
 import { assertReleaseEnv, remapFlags, rustFlags, tauriBuildArgs } from '../scripts/desktop-build.mjs';
 
 describe('desktop build path remapping', () => {
@@ -51,5 +54,31 @@ describe('desktop release environment', () => {
     for (const env of [{ TAURI_CONFIG: '{"build":{"features":["probe"]}}' }, { CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: 'true' }, { TAURI_CONFIG: '' }]) {
       expect(() => assertReleaseEnv(env)).toThrow(/not allowed in a release build/);
     }
+  });
+  it('refuses FATHOM_TEST_BUILD, which would let the web build carry the test signer or the Join diagnostics', () => {
+    for (const value of ['1', '0', '']) expect(() => assertReleaseEnv({ FATHOM_TEST_BUILD: value })).toThrow(/FATHOM_TEST_BUILD is not allowed in a release build/);
+  });
+});
+
+describe('desktop build check', () => {
+  const normal = { target: 'desktop', testSigner: false, joinTrace: false };
+  const gates = [['scripts/check-bundle.mjs'], ['scripts/size.mjs'], ['scripts/csp.mjs'], ['scripts/signer-relays-check.mjs']];
+  it('runs the same gates as the Android build on a build that may be released', () => {
+    expect(desktopBuildChecks(normal, {})).toEqual(gates);
+    expect(desktopBuildChecks(normal, {})).toEqual(androidBuildChecks({ ...normal, target: 'android' }, {}));
+  });
+  it('refuses the test signer and the Join diagnostics unless the caller says it is a test build', () => {
+    expect(() => desktopBuildChecks({ ...normal, testSigner: true }, {})).toThrow(/test signer.*FATHOM_TEST_BUILD=1/);
+    expect(() => desktopBuildChecks({ ...normal, joinTrace: true }, {})).toThrow(/Join diagnostics.*FATHOM_TEST_BUILD=1/);
+    expect(desktopBuildChecks({ ...normal, testSigner: true }, { FATHOM_TEST_BUILD: '1' })).toEqual([['scripts/check-bundle.mjs', '--expect']]);
+  });
+  it('refuses a missing marker and another target', () => {
+    expect(() => desktopBuildChecks(null, {})).toThrow(/does not exist/);
+    for (const target of ['web', 'android', undefined]) expect(() => desktopBuildChecks({ ...normal, target }, {})).toThrow(/not desktop/);
+  });
+  it('is what desktop:web, the first step of every desktop package, runs straight after the web build', () => {
+    const scripts = JSON.parse(readFileSync('package.json', 'utf8')).scripts as Record<string, string>;
+    expect(scripts['desktop:web']).toMatch(/^VITE_FATHOM_TARGET=desktop vite build && node scripts\/desktop-build-check\.mjs && /);
+    expect(JSON.parse(readFileSync('src-tauri/tauri.conf.json', 'utf8')).build.beforeBuildCommand).toBe('npm run desktop:web');
   });
 });

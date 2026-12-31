@@ -4,6 +4,7 @@ import {
   type FamilyRecord,
   type Fathom,
   HEX64,
+  KIND_FACT,
   buildRootLock,
   itemKey,
   type KeyStore,
@@ -39,15 +40,18 @@ import {
   runGuarded,
   saved,
   signAndSaveVersion,
+  Stop,
   stop,
   trackedFlow,
+  unlistedChildProfile,
   ask,
   writeChildProfileProgress,
 } from './child-profile';
 import { publishOwn } from './exchange';
+import { childTierMembers } from './child-tiers';
 import { clearFlow, type MakingFlow, noteFlow } from './family-making';
-import { ADD_CHILD_NAME, EDIT_MEMBER_NAME, childLocksName, childProfileKeyName, CorruptValue, ensureClientLinksKey, readSealedJson, writeSealedJson } from './key-names';
-import { type ProfileRow, syncLabels, updateProfile } from './profiles';
+import { ADD_CHILD_NAME, EDIT_MEMBER_NAME, childLocksName, childProfileKeyName, childProfileProgressName, CorruptValue, ensureClientLinksKey, readSealedJson, writerLockName, writeSealedJson } from './key-names';
+import { type ProfileRow, removeProfile, syncLabels, updateProfile } from './profiles';
 import { childrenOnWire, guardianLinkTemplate, latestRecordEvent, nextRecord, type RecordChild, vaultConfigFact } from './records';
 import type { PendingOutcome } from './runtime';
 import type { SessionHost, SessionSigner } from './runtime-ports';
@@ -123,6 +127,8 @@ export interface AddChildProgress {
   child: string | null;
   /** The child's device public key, with a profile now. */
   device: string | null;
+  /** The guardians a yes named (spec 01 §2): a link is signed to no other. An older progress has none, and there the guardians with a link time were named. */
+  named: string[];
   /** Per guardian, the `created_at` of their link template (asked for again as it was) and the signed link (the event's wire text). */
   linkTimes: Record<string, number>;
   linkWires: Record<string, string>;
@@ -138,6 +144,12 @@ export interface AddChildProgress {
    * crash cannot lose it. A cancel puts the mark back to this when no child profile is held on the device (spec 15 §3). Null until then: the add has not touched the mark.
    */
   lockBefore: boolean | null;
+  /** Who the family record listed when the add began, so a child it lists later is known to have been added meanwhile. Null for one begun by an earlier version of Fathom. */
+  known: string[] | null;
+  /** The add was given up because another device had added the child: the run that ends it says so, also after a stop. */
+  elsewhere: boolean;
+  /** The add was given up (a no, a cancel, or a record that lists the child elsewhere): kept before anything of it is destroyed, so whatever finds it only finishes the clearing. */
+  givenUp: boolean;
 }
 
 const isObject = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
@@ -163,9 +175,15 @@ export async function readAddChild(ks: KeyStore): Promise<AddChildProgress | nul
   if (!numMap(o['linkTimes']) || !strMap(o['linkWires']) || !(o['rootFp'] === null || (typeof o['rootFp'] === 'string' && HEX64.test(o['rootFp'])))) bad();
   if (!(o['ownLock'] === undefined || o['ownLock'] === null || typeof o['ownLock'] === 'string')) bad();
   if (!(o['lockBefore'] === undefined || o['lockBefore'] === null || typeof o['lockBefore'] === 'boolean')) bad();
+  if (!(o['named'] === undefined || (Array.isArray(o['named']) && o['named'].every((g) => typeof g === 'string' && HEX64.test(g))))) bad();
+  if (!(o['known'] === undefined || o['known'] === null || (Array.isArray(o['known']) && o['known'].every((g) => typeof g === 'string' && HEX64.test(g))))) bad();
+  if (!(o['elsewhere'] === undefined || typeof o['elsewhere'] === 'boolean')) bad();
+  if (!(o['givenUp'] === undefined || typeof o['givenUp'] === 'boolean')) bad();
   const rec = o['record'];
   if (!(rec === null || (isObject(rec) && Number.isSafeInteger(rec['createdAt']) && typeof rec['content'] === 'string' && Number.isSafeInteger(rec['version']) && (rec['wire'] === null || typeof rec['wire'] === 'string')))) bad();
-  return { ...(o as unknown as AddChildProgress), ownLock: (o['ownLock'] as string | null | undefined) ?? null, lockBefore: (o['lockBefore'] as boolean | null | undefined) ?? null };
+  return { ...(o as unknown as AddChildProgress), ownLock: (o['ownLock'] as string | null | undefined) ?? null, lockBefore: (o['lockBefore'] as boolean | null | undefined) ?? null, givenUp: o['givenUp'] === true,
+    known: (o['known'] as string[] | null | undefined) ?? null, elsewhere: o['elsewhere'] === true,
+    named: (o['named'] as string[] | undefined) ?? Object.keys(o['linkTimes'] as Record<string, number>) };
 }
 
 const writeAddChild = (ks: KeyStore, p: AddChildProgress): Promise<void> => writeSealedJson(ks, ADD_CHILD_NAME, { ...p });
@@ -180,11 +198,14 @@ export interface AddChildStatus {
   /** The guardian links are skipped (Heartwood without the phone-served route): the child's work will stay "not yet confirmed". */
   linksSkipped: boolean;
   profile: boolean;
+  /** The child profile it makes, and the vault: whether the accepted record lists that vault decides whether it can still be given up. */
+  profileId: string | null;
+  vault: string;
 }
 
 export async function addChildStatus(ks: KeyStore): Promise<AddChildStatus | null> {
   const p = await readAddChild(ks);
-  return p === null ? null : { state: p.state, name: p.name, linksSkipped: p.links === 'skip', profile: p.profile !== null };
+  return p === null ? null : { state: p.state, name: p.name, linksSkipped: p.links === 'skip', profile: p.profile !== null, profileId: p.childProfileId, vault: p.vaultId };
 }
 
 export type BeginAddChildResult =
@@ -236,17 +257,40 @@ export async function beginAddChild(
     childProfileId: input.profile ? id() : null,
     child: input.persona ?? null,
     device: null,
+    named: [],
     linkTimes: {},
     linkWires: {},
     rootFp: null,
     ownLock: null,
     record: null,
     lockBefore: null,
+    known: [...new Set([...rec.guardians, ...rec.children, ...rec.vaults].map((x) => x.pubkey))],
+    elsewhere: false,
+    givenUp: false,
   };
   // spec 15 §3 "Family flows under way": the plain setting first, then the sealed progress, so a re-key that cannot open the KeyStore still sees the flow.
-  await noteFlow(ports.db, host.profile.id, makingOf(started));
-  await writeAddChild(host.keyStore, started);
+  starting(host.keyStore);
+  try {
+    await noteFlow(ports.db, host.profile.id, makingOf(started));
+    await writeAddChild(host.keyStore, started);
+  } finally {
+    starting(host.keyStore);
+  }
   return { ok: true };
+}
+
+/** How often an add began and ended saving its first progress in this session: odd while one is, so its note has nothing behind it yet. */
+const starts = new WeakMap<object, number>();
+const starting = (ks: object): void => void starts.set(ks, (starts.get(ks) ?? 0) + 1);
+
+/**
+ * Clears the note of an add-a-child with no progress behind it: a stop at the very end of an add leaves one, and the child pass leaves the child's profile alone while it is there (spec 15
+ * §3). For the tab that writes, when it looks at what is under way; never the note of an add that is only just being saved.
+ */
+export async function settleAddNote(host: Pick<SessionHost, 'keyStore' | 'profile' | 'fathom'>, db: ChildPorts['db']): Promise<void> {
+  const before = starts.get(host.keyStore) ?? 0;
+  if (!host.fathom().writable || before % 2 === 1 || (await readAddChild(host.keyStore)) !== null || (starts.get(host.keyStore) ?? 0) !== before) return;
+  await clearFlow(db, host.profile.id, { kind: 'add-child' });
 }
 
 /** Whether the record already lists this person (as a guardian or a child) or a vault for them (spec 01 §5 step 3, 04 §3). */
@@ -254,40 +298,111 @@ function listsPerson(rec: FamilyRecord, person: string): boolean {
   return rec.guardians.some((g) => g.pubkey === person) || rec.children.some((c) => c.pubkey === person) || rec.vaults.some((v) => v.pubkey === person);
 }
 
-export type CancelAddChildResult = { ok: true } | { ok: false; reason: 'too-late' };
+/** Whether this record lists the vault this add made (or is to make) for the child: the family has the child then, and the add can only be finished. */
+const listsThisAdd = (rec: FamilyRecord, p: AddChildProgress): boolean => rec.vaults.some((v) => v.vaultId === p.vaultId && v.pubkey === p.child);
+
+export type CancelAddChildResult = { ok: true } | { ok: false; reason: 'too-late' | 'read-only' };
 
 /**
- * Gives up an add-a-child that has made nothing the family could see: before the vault exists (state `linked` at the latest). Burns the child profile's
- * KeyStore, if one was made, and the escrow, and clears the progress. The child's persona stays connected in My Signet until disconnected there.
+ * Gives up an add-a-child that has made nothing the family could see: until the accepted record lists its vault for the child (`too-late` then). Burns the child
+ * profile, if one was begun, with its KeyStore and escrow, and clears the progress. The child's persona stays connected in My Signet until disconnected there. Only in the
+ * tab that writes (`read-only` in another): that one may be running the add, which `haltFlow` can't stop from here, and only it can tell what was accepted.
  */
-export async function cancelAddChild(host: Pick<SessionHost, 'keyStore' | 'profile'>, ports: Pick<ChildPorts, 'keyStoreFor' | 'db'>): Promise<CancelAddChildResult> {
+export async function cancelAddChild(host: Pick<SessionHost, 'keyStore' | 'profile' | 'fathom'>, ports: ForgetPorts): Promise<CancelAddChildResult> {
   // A run that is waiting on the child's signer is stopped, and has ended, before anything is cleared: it can never write its progress back, or make a
   // vault, a record or a device key for a child that was given up (M2 Task 9 review M2). A new run waits until this is over.
   const resume = await haltFlow(host.keyStore, ADD_CHILD_FLOW);
+  const giveUp = async (p: AddChildProgress): Promise<CancelAddChildResult> => {
+    try {
+      await forgetAddChild(host, ports, p);
+    } catch (e) {
+      if (!(e instanceof Stop)) throw e; // it is given up already; the next run finishes the clearing
+    }
+    return { ok: true };
+  };
   try {
     const p = await readAddChild(host.keyStore);
     if (p === null) return { ok: true };
-    if (at(p.state) > at('linked') || p.rootFp !== null) return { ok: false, reason: 'too-late' };
-    if (p.childProfileId !== null) {
-      try {
-        await ports.keyStoreFor(p.childProfileId).destroy();
-      } catch (e) {
-        if (!(e instanceof Error && e.name === 'Destroyed')) throw e;
-      }
-      await host.keyStore.delete(childProfileKeyName(p.childProfileId));
+    const f = host.fathom();
+    if (!f.writable) return { ok: false, reason: 'read-only' };
+    if (p.givenUp) return await giveUp(p);
+    // The run has ended, so a save it had under way is in the record by now if it went through. The record decides, not the step: an accepted version can have been replaced since (01 §5).
+    if (p.rootFp !== null) {
+      const rec = f.snapshot()?.records.at(-1);
+      if (rec === undefined || listsThisAdd(rec, p)) return { ok: false, reason: 'too-late' };
     }
-    // Before the progress goes, so a crash here leaves a cancel that can be made again.
-    if (p.lockBefore === false) await releaseGuardianLock(ports.db, host.profile.id, 'this-add');
-    await host.keyStore.delete(ADD_CHILD_NAME);
-    await clearFlow(ports.db, host.profile.id, { kind: 'add-child' });
-    return { ok: true };
+    return await giveUp(p);
   } finally {
     resume();
   }
 }
 
+type ForgetPorts = Pick<ChildPorts, 'keyStoreFor' | 'db' | 'locks' | 'openStore' | 'deleteStore'>;
+
+/** Whether the child has written anything in the profile, unsaved drafts included (its database is readable without its key, spec 05 §4). */
+async function childWrote(ports: Pick<ChildPorts, 'openStore'>, device: string): Promise<boolean> {
+  const store = await ports.openStore(device);
+  try {
+    return (await store.draftIds()).length > 0 || (await store.events()).some((e) => e.authored && e.author === device && e.kind === KIND_FACT);
+  } finally {
+    await store.close().catch(() => undefined);
+  }
+}
+
+/** Leaves nothing of an add that no record lists: the child profile with its keys and database, the mark it made on the guardian's lock, its progress and its noted flow. A vault root already made stays in the KeyStore, and its lock to the guardian in the database: no record names the vault. */
+async function forgetAddChild(host: Pick<SessionHost, 'keyStore' | 'profile'>, ports: ForgetPorts, p: AddChildProgress): Promise<void> {
+  // First of all, so a stop in between can't leave a progress that goes on with a device whose key is gone. Every step below can be repeated.
+  if (!p.givenUp) await writeAddChild(host.keyStore, { ...p, givenUp: true });
+  if (p.childProfileId !== null) {
+    // Its row and database are made only once a record listed the child; that record can have been replaced since. They go as in a removal (`driveRemove`).
+    const row = await ports.db.profile(p.childProfileId);
+    const held = row === null ? null : await ports.locks.tryHold(writerLockName(row.device));
+    if (row !== null && held === null) return stop({ status: 'waiting', cause: 'child-busy' });
+    let kept = false;
+    try {
+      // The child can have opened the profile and written in it before the record was replaced. That is never deleted here: the profile stays, with its key, and goes only by a removal the
+      // guardian confirms (`runRemoveChildProfile`). Otherwise the database goes first, so that a stop in between leaves either all of the profile or nothing that was written.
+      kept = row !== null && (await childWrote(ports, row.device));
+      if (kept) await updateProfile(ports.db, p.childProfileId, { unlisted: true });
+      else {
+        if (row !== null) await ports.deleteStore(row.device);
+        try {
+          await ports.keyStoreFor(p.childProfileId).destroy();
+        } catch (e) {
+          if (!(e instanceof Error && e.name === 'Destroyed')) throw e;
+        }
+        if (row !== null) await removeProfile(ports.db, row.id);
+      }
+    } finally {
+      held?.release();
+    }
+    if (!kept) await host.keyStore.delete(childProfileKeyName(p.childProfileId));
+    await host.keyStore.delete(childProfileProgressName(p.childProfileId));
+    await clearFlow(ports.db, host.profile.id, { kind: 'child-profile', profile: p.childProfileId });
+  }
+  // Before the progress goes, so a crash here leaves a cancel that can be made again.
+  if (p.lockBefore === false) await releaseGuardianLock(ports.db, host.profile.id, 'this-add');
+  await host.keyStore.delete(ADD_CHILD_NAME);
+  await clearFlow(ports.db, host.profile.id, { kind: 'add-child' });
+}
+
+/** The add-a-child that is making this child profile, if one is: `accepted` once the record lists what it added, with only the profile left to finish. */
+export async function addMaking(host: Pick<SessionHost, 'keyStore' | 'fathom'>, profileId: string): Promise<'under-way' | 'accepted' | null> {
+  const p = await readAddChild(host.keyStore);
+  if (p === null || p.childProfileId !== profileId) return null;
+  const rec = host.fathom().snapshot()?.records.at(-1);
+  return p.state === 'saved' && !p.givenUp && rec !== undefined && listsThisAdd(rec, p) ? 'accepted' : 'under-way';
+}
+
+/** Ends an accepted add whose profile here will not open: the child is in the family, and "Set up again" makes the profile (`beginSetUpAgain`), so nothing of the add is left to do. */
+export async function endAcceptedAdd(host: Pick<SessionHost, 'keyStore' | 'profile'>, db: ChildPorts['db'], profileId: string): Promise<void> {
+  if ((await readAddChild(host.keyStore))?.childProfileId !== profileId) return;
+  await host.keyStore.delete(ADD_CHILD_NAME);
+  await clearFlow(db, host.profile.id, { kind: 'add-child' });
+}
+
 /** The id the running add-a-child is tracked under, so cancelling it stops it first (`haltFlow`). */
-const ADD_CHILD_FLOW = 'add-child';
+export const ADD_CHILD_FLOW = 'add-child';
 
 /**
  * Children this guardian cannot confirm the work of, because the record holds no 4465 link from the child to them (spec 02 §3 "Heartwood families": until the child
@@ -317,6 +432,11 @@ async function drive(host: SessionHost, ports: FamilyPorts, signal: AbortSignal)
     await clearFlow(db, host.profile.id, { kind: 'add-child' }); // finished: a crash between the progress and the setting left it behind
     return { status: 'done' };
   }
+  if (first.givenUp) {
+    liveFathom(host, signal); // only the tab that writes: in another, this progress may be gone and a new add begun
+    await forgetAddChild(host, ports, first);
+    return first.elsewhere ? { status: 'refused', detail: 'added-elsewhere' } : { status: 'done' };
+  }
   let p: AddChildProgress = first;
   const person = host.profile.person;
   const enter = async (patch: Partial<AddChildProgress>): Promise<void> => {
@@ -341,13 +461,34 @@ async function drive(host: SessionHost, ports: FamilyPorts, signal: AbortSignal)
     return { f, snap, rec };
   };
 
+  /** Another device has added this child since the add began (spec 01 §5 step 3): the add is over, with nothing of it left. */
+  const addedElsewhere = async (): Promise<never> => {
+    await forgetAddChild(host, ports, { ...p, elsewhere: true });
+    return stop({ status: 'refused', detail: 'added-elsewhere' });
+  };
+  const confirmed = (rec: FamilyRecord): Promise<boolean> =>
+    ask(ports.confirm({ kind: 'add-child', name: p.name, birth: p.birth, colour: p.colour, guardians: rec.guardians.map((g) => g.name), links: p.links, profile: p.profile !== null }, signal), signal);
+  /**
+   * The guardians of `rec` who still need a link, each named in a yes (spec 01 §2, §3). The record can list one who came after the question: the person is asked again, with every
+   * guardian named, and a no gives the add up. The yes is kept before anything is asked of the child's signer, so one that has to be tried again does not ask the person again.
+   */
+  const toLink = async (rec: FamilyRecord): Promise<string[]> => {
+    const guardians = rec.guardians.map((g) => g.pubkey), missing = guardians.filter((g) => p.linkWires[g] === undefined);
+    if (missing.some((g) => !p.named.includes(g))) {
+      if (!(await confirmed(rec))) {
+        if (signal.aborted) return stop({ status: 'waiting', cause: 'working' });
+        await forgetAddChild(host, ports, p);
+        return stop({ status: 'refused', detail: 'declined' });
+      }
+      await keep({ named: [...new Set([...p.named, ...guardians])] });
+    }
+    return missing;
+  };
+
   if (p.state === 'started') {
     const { rec } = recordOf();
     // spec 01 §2: a record version after first run and every guardian link is confirmed in Fathom first, naming the change.
-    const ok = await ask(
-      ports.confirm({ kind: 'add-child', name: p.name, birth: p.birth, colour: p.colour, guardians: rec.guardians.map((g) => g.name), links: p.links, profile: p.profile !== null }, signal),
-      signal,
-    );
+    const ok = await confirmed(rec);
     if (!ok) {
       // A dialog dismissed because the session closed answers "no" too: that is not the person declining (the confirmation contract, confirm.ts).
       if (signal.aborted) return stop({ status: 'waiting', cause: 'working' });
@@ -355,7 +496,7 @@ async function drive(host: SessionHost, ports: FamilyPorts, signal: AbortSignal)
       await clearFlow(db, host.profile.id, { kind: 'add-child' });
       return stop({ status: 'refused', detail: 'declined' });
     }
-    await enter({ state: 'confirmed' });
+    await enter({ state: 'confirmed', named: rec.guardians.map((g) => g.pubkey) });
   }
 
   if (p.state === 'confirmed') {
@@ -363,7 +504,7 @@ async function drive(host: SessionHost, ports: FamilyPorts, signal: AbortSignal)
     if (p.childProfileId !== null) {
       // What the mark was is kept BEFORE it is made, so a cancel or a failed add can put it back (`cancelAddChild`).
       if (p.lockBefore === null) await keep({ lockBefore: (await db.profile(host.profile.id))?.lockRequired === true });
-      await requireGuardianLock(db, host.profile.id);
+      await requireGuardianLock(db, host.profile.id, ports);
     }
     // spec 15 §3: the child's profile key is escrowed and its device key made first, so the record version can list the device.
     const device = p.childProfileId !== null ? await prepareChildKeys(ks, ports, p.childProfileId) : null;
@@ -376,9 +517,14 @@ async function drive(host: SessionHost, ports: FamilyPorts, signal: AbortSignal)
     if (p.links === 'skip') {
       await enter({ state: 'linked', child: p.persona });
     } else {
-      const want = rec.guardians.map((g) => g.pubkey);
-      if (p.child === null || want.some((g) => p.linkWires[g] === undefined)) {
-        const child = await signLinks(host, ports, signal, { p, keep, want, familyId: rec.familyId, rec });
+      // Known from the answers or from an earlier try, and not in the family then: their Signet is not asked again.
+      if (p.child !== null && listsPerson(rec, p.child)) return addedElsewhere();
+      const want = await toLink(rec);
+      if (p.child === null || want.length > 0) {
+        const child = await signLinks(host, ports, signal, { p, keep, want, familyId: rec.familyId, rec }).catch((e: unknown) => {
+          if (e instanceof Stop && e.outcome.status === 'refused' && e.outcome.detail === 'added-elsewhere') return addedElsewhere();
+          throw e;
+        });
         await effect('linked');
         await enter({ state: 'linked', child });
       } else {
@@ -391,7 +537,7 @@ async function drive(host: SessionHost, ports: FamilyPorts, signal: AbortSignal)
     const { rec } = recordOf();
     const child = p.child!;
     // spec 01 §5 step 3, 04 §3: a vault is made for a child the current record lists no vault for.
-    if (listsPerson(rec, child)) return stop({ status: 'refused', detail: 'already-member' });
+    if (listsPerson(rec, child)) return addedElsewhere();
     // spec 04 §3: the ids were chosen first and saved; a repeat gets the same entry and the same root.
     const { entry, root } = await createVault({ rng, keyStore: ks, owner: child, tierNames: ['own', 'keepers'], vaultId: p.vaultId, tierIds: { own: p.own, keepers: p.keepers } });
     await keep({ rootFp: entry.rootFp });
@@ -403,8 +549,15 @@ async function drive(host: SessionHost, ports: FamilyPorts, signal: AbortSignal)
   }
 
   if (p.state === 'vaulted') {
-    const lf = liveFathom(host, signal);
+    const { rec: base } = recordOf();
     const child = p.child!;
+    // This add's own version, accepted before a stop: known by its vault, since another device can have added the same child.
+    const accepted = listsThisAdd(base, p);
+    if (!accepted && listsPerson(base, child)) return addedElsewhere();
+    // The accepted record can list a guardian who came after the links were signed (spec 01 §3: one link per guardian).
+    const missing = accepted || p.links === 'skip' ? [] : await toLink(base);
+    if (missing.length > 0) await signLinks(host, ports, signal, { p, keep, want: missing, familyId: base.familyId, rec: base });
+    const lf = liveFathom(host, signal);
     // spec 01 §5 step 3, 15 §4: the root lock to the guardian's own identity goes into the database BEFORE the `family` fact lists the child's vault. Otherwise a stop between
     // the record and the other locks, then a forgotten lock, would let the re-key destroy the only copy of the vault's root. A wrap to the person is admitted by the normal
     // receive path; a repeat is a duplicate.
@@ -423,7 +576,8 @@ async function drive(host: SessionHost, ports: FamilyPorts, signal: AbortSignal)
     if (bad) return bad.reason === 'not-writer' ? stop({ status: 'waiting', cause: 'working' }) : stop({ status: 'refused', detail: `own-root-lock: ${bad.reason}` });
     await effect('ownLocked');
     const wires = Object.values(p.linkWires);
-    await signAndSaveVersion(
+    // Nothing to sign once the record lists this add, even when its own version is not in the chain: another device can have built the next one on it before a third replaced it.
+    if (!accepted) await signAndSaveVersion(
       host,
       ports,
       signal,
@@ -443,14 +597,22 @@ async function drive(host: SessionHost, ports: FamilyPorts, signal: AbortSignal)
         });
       },
       'add-child',
+      base.eventId,
     );
     await effect('recorded');
     await enter({ state: 'recorded', record: null });
   }
 
+  // The accepted version was replaced by another that does not list this add (spec 01 §3), before the locks and facts were done or while the child's profile was being made: back to
+  // where the version is built again, a new guardian is asked about, or the add ends as already in the family. The run ends here, so one run goes back once at most.
+  if ((p.state === 'recorded' || p.state === 'saved') && !listsThisAdd(recordOf().rec, p)) {
+    await enter({ state: 'vaulted', record: null });
+    return stop({ status: 'waiting', cause: 'working' });
+  }
+
   if (p.state === 'recorded') {
     const { f, snap, rec } = recordOf();
-    await finishChild({ db, profile: host.profile, fathom: f, store: host.store, ks, snap, rec, vaultId: p.vaultId, child: p.child!, device: p.device, deviceFact: p.profile, effect });
+    await finishChild({ db, clock, profile: host.profile, fathom: f, store: host.store, ks, snap, rec, vaultId: p.vaultId, child: p.child!, device: p.device, deviceFact: p.profile, effect });
     await enter({ state: 'saved' });
   }
 
@@ -466,6 +628,11 @@ async function drive(host: SessionHost, ports: FamilyPorts, signal: AbortSignal)
       const out = await runChildProfile(host, ports, id, signal);
       if (out.status !== 'done') return out;
     }
+    // The record can have been replaced while the rest was done: looked at once more, with nothing awaited between this and the end.
+    if (!listsThisAdd(recordOf().rec, p)) {
+      await enter({ state: 'vaulted', record: null });
+      return stop({ status: 'waiting', cause: 'working' });
+    }
     await ks.delete(ADD_CHILD_NAME);
     await clearFlow(db, host.profile.id, { kind: 'add-child' });
     return { status: 'done' };
@@ -478,10 +645,11 @@ async function drive(host: SessionHost, ports: FamilyPorts, signal: AbortSignal)
  * found half-way, spec 15 §3 "Family flows under way"). Every step checks what exists, so it is safe to run again: the root locks to every guardian's identity and to the child's own
  * (core builds them from the root this KeyStore holds and keeps them in the database, once per child, 04 §3, 05 §9); the child's `vault.config` (under `keepers`, written by the
  * guardian's device, 06 §6); with a profile now, the child's `device` fact (02 §3); the new facts reach the exchange before any profile is handed the record (Task 6 ruling); the
- * picker's labels follow the record; the person adding a child is a guardian now (01 §3). Throws `Stop` for a refusal or a wait.
+ * picker's labels follow the record; the person adding a child is a guardian now (01 §3); an older profile of the child's here that the family doesn't know is marked (01 §5). Throws `Stop` for a refusal or a wait.
  */
 export async function finishChild(a: {
   db: ChildPorts['db'];
+  clock: ChildPorts['clock'];
   profile: ProfileRow;
   fathom: Fathom;
   store: Store;
@@ -519,16 +687,31 @@ export async function finishChild(a: {
   const reqs: SaveRequest[] = [];
   // spec 06 §6: the child's `vault.config` is under `keepers` (04 §1), written by the guardian's device; spec 02 §3: the guardian's full profile writes the child's `device` fact.
   if (!snap.model.items.has(itemKey(child, a.vaultId, 'vault.config'))) {
-    reqs.push(vaultConfigFact(entry, { own: [child, ...guardians], keepers: guardians }, entry.rootFp, new Date(recordEvent.created_at * 1000).toISOString()));
+    // Any whole number can be signed as the record's time (spec 05 §3); one that is no date gives way to this device's clock.
+    const signedAt = new Date(recordEvent.created_at * 1000);
+    const created = Number.isNaN(signedAt.getTime()) ? new Date(a.clock.nowSeconds() * 1000) : signedAt;
+    reqs.push(vaultConfigFact(entry, { own: [child, ...guardians], keepers: guardians }, entry.rootFp, created.toISOString()));
   }
   if (a.device !== null && a.deviceFact !== null && !hasDeviceFact(snap, child, a.device)) reqs.push(childDeviceFact(child, a.device, a.deviceFact.label, a.deviceFact.platform));
   if (reqs.length > 0) saved(await f.saveMany(reqs));
+  // Settings saved for a record since replaced can lack a guardian the one that won lists.
+  for (const guardian of guardians) {
+    const now = f.snapshot(), all = now === null ? { reqs: [], expected: [] } : childTierMembers(now, guardian);
+    const mine = all.reqs.filter((r) => r.vaultOwner === child), expected = all.expected.filter((e) => e.vaultOwner === child);
+    if (mine.length > 0) saved(await f.saveMany(mine, { expectedItems: expected }));
+  }
   // Task 6 ruling: the carrier `family` fact reaches the exchange before any profile is handed the record directly.
   await publishOwn(db, a.profile, f, a.store);
   await syncLabels(db, rec);
   // The person adding a child is now a guardian (spec 01 §3); the session registers the child pass from the next open.
   await updateProfile(db, a.profile.id, { role: 'guardian' });
   await a.effect?.('factsSaved');
+  // A profile of the child's that was here before the record lost them is one the family no longer knows (01 §5): nothing it holds can be confirmed any more, so it is marked, and goes only by a removal that names it.
+  const now = f.snapshot()!;
+  for (const row of await db.profiles()) {
+    if (row.role === 'child' && row.person === child && row.device !== a.device && (row.familyId === undefined || row.familyId === rec.familyId) && unlistedChildProfile(now, { ...row, unlisted: true })) await updateProfile(db, row.id, { unlisted: true });
+  }
+  await a.effect?.('oldMarked');
 }
 
 /**
@@ -549,7 +732,8 @@ async function signLinks(
     // spec 01 §5: the persona the guardian approved must be the one asked for, and must not already be in the family.
     vet: (child) => {
       if ((p.persona !== null && p.persona !== child) || (p.child !== null && p.child !== child)) return stop({ status: 'refused', detail: 'wrong-persona' });
-      if (listsPerson(rec, child)) return stop({ status: 'refused', detail: 'already-member' });
+      // Not in the family when the add began: the right Signet answered, and another device was quicker.
+      if (listsPerson(rec, child)) return stop({ status: 'refused', detail: p.known !== null && !p.known.includes(child) ? 'added-elsewhere' : 'already-member' });
     },
     keepTimes: (child, linkTimes) => keep({ child, linkTimes }),
     keepWires: (linkWires) => keep({ linkWires }),

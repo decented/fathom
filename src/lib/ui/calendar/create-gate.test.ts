@@ -67,4 +67,11 @@ describe('the calendar for a guardian who is not managing', () => {
     state.viewer = manager;
     expect(render(CalendarEditor).body).not.toContain(SENTENCE);
   });
+  it('a child at the new-event address is not told they can edit events', async () => {
+    const { default: CalendarEditor } = await import('./CalendarEditor.svelte');
+    const { snap } = await joined();
+    state.snap = snap;
+    state.viewer = 'cd'.repeat(32);
+    expect(render(CalendarEditor).body).not.toContain('You can read and edit the events other guardians create.');
+  });
 });

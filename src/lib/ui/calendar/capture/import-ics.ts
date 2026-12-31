@@ -23,7 +23,35 @@ function refuse(): never {
 function repeatRefused(): never {
   throw new RangeError('Unsupported repeat');
 }
+/** Where `mark` first stands outside a double-quoted parameter value (RFC 5545 §3.2 allows `:`, `;` and `,` inside one), or -1. */
+function outsideQuotes(line: string, mark: string, from = 0): number {
+  let quoted = false;
+  for (let i = from; i < line.length; i++) {
+    if (line[i] === '"') quoted = !quoted;
+    else if (!quoted && line[i] === mark) return i;
+  }
+  return -1;
+}
+function parameters(text: string): string[] {
+  const out: string[] = [];
+  let from = 0;
+  for (let at = outsideQuotes(text, ';'); at >= 0; at = outsideQuotes(text, ';', from)) {
+    out.push(text.slice(from, at));
+    from = at + 1;
+  }
+  return [...out, text.slice(from)];
+}
+/** Outlook names zones in its own words ("GMT Standard Time"), which no IANA database knows. */
+function knownZone(tz: string): boolean {
+  try {
+    instantToWall(0, tz);
+    return true;
+  } catch {
+    return false;
+  }
+}
 const unescape = (s: string) => s.replace(/\\([nN,;\\])/gu, (_, c: string) => (c.toLowerCase() === 'n' ? '\n' : c));
+/** A time whose zone name is unknown comes back with a blank zone, for the guardian to choose in the review: an offset is never guessed. */
 function endpoint(prop: Property, zone: string): CalendarTime {
   const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?$/u.exec(prop.value);
   if (!m) return refuse();
@@ -36,9 +64,11 @@ function endpoint(prop: Property, zone: string): CalendarTime {
     return { date };
   }
   if ((type && type !== 'DATE-TIME') || m[6] !== '00' || (m[7] && tz)) return refuse();
-  const time = { date, time: m[4] + ':' + m[5], tz: m[7] ? 'UTC' : (tz ?? zone) };
-  assertTime(time);
-  if (wallToInstant(time) === null) return refuse();
+  const named = m[7] ? 'UTC' : (tz ?? zone);
+  const known = knownZone(named);
+  const time = { date, time: m[4] + ':' + m[5], tz: known ? named : '' };
+  assertTime({ ...time, tz: known ? named : 'UTC' });
+  if (known && wallToInstant(time) === null) return refuse();
   return time;
 }
 function repeat(raw: string, start: CalendarTime): CaptureFields {
@@ -52,7 +82,10 @@ function repeat(raw: string, start: CalendarTime): CaptureFields {
   const freq = parts.get('FREQ');
   const interval = parts.get('INTERVAL') ?? '1';
   const weekStart = parts.get('WKST');
-  if (weekStart === 'MO' || (WEEKDAYS.some((day) => day === weekStart) && (freq !== 'WEEKLY' || interval === '1'))) {
+  const startDay = WEEKDAYS[weekday(start.date)];
+  // The week start only decides which days share a week, so it changes nothing for a weekly rule on the start's own weekday alone.
+  const oneDay = !parts.has('BYDAY') || parts.get('BYDAY') === startDay;
+  if (weekStart === 'MO' || (WEEKDAYS.some((day) => day === weekStart) && (freq !== 'WEEKLY' || interval === '1' || oneDay))) {
     parts.delete('WKST');
   }
   const sameMonthDay = parts.get('BYMONTHDAY') === String(Number(start.date.slice(8)));
@@ -66,14 +99,25 @@ function repeat(raw: string, start: CalendarTime): CaptureFields {
     parts.set('FREQ', 'MONTHLY');
     parts.delete('BYMONTHDAY');
   }
-  if (freq === 'WEEKLY' && parts.get('BYDAY') === WEEKDAYS[weekday(start.date)]) parts.delete('BYDAY');
+  if (freq === 'WEEKLY' && parts.get('BYDAY') === startDay) parts.delete('BYDAY');
   const until = parts.get('UNTIL');
+  let untilUnknown = false;
   if (until?.includes('T')) {
     if (!('tz' in start) || !/^\d{8}T\d{6}Z$/u.test(until)) return repeatRefused();
     const limit = Date.parse(until.replace(/^(....)(..)(..)T(..)(..)(..)Z$/u, '$1-$2-$3T$4:$5:$6Z'));
     if (!Number.isFinite(limit)) return repeatRefused();
-    const local = instantToWall(limit, start.tz);
-    parts.set('UNTIL', local.time < start.time ? addDays(local.date, -1) : local.date);
+    if (start.tz === '') {
+      // The last date depends on the zone, so it is left blank for the guardian with the zone.
+      if (parts.has('COUNT')) return repeatRefused();
+      untilUnknown = true;
+      parts.delete('UNTIL');
+    } else {
+      const local = instantToWall(limit, start.tz);
+      // Whether that day's occurrence is within the limit is a question of instants: where the clocks go back, a later time can read earlier.
+      const last = wallToInstant({ date: local.date, time: start.time, tz: start.tz });
+      const past = last === null ? local.time < start.time : last > limit;
+      parts.set('UNTIL', past ? addDays(local.date, -1) : local.date);
+    }
   }
   try {
     const rule = parseRRule([...parts].map(([k, v]) => k + '=' + v).join(';'));
@@ -81,8 +125,8 @@ function repeat(raw: string, start: CalendarTime): CaptureFields {
       frequency: rule.freq,
       interval: String(rule.interval),
       days: [...(rule.byday ?? [])],
-      repeatEnd: rule.until ? 'until' : rule.count ? 'count' : 'never',
-      ...(rule.until ? { untilDate: rule.until } : {}),
+      repeatEnd: rule.until || untilUnknown ? 'until' : rule.count ? 'count' : 'never',
+      ...(rule.until ? { untilDate: rule.until } : untilUnknown ? { untilDate: '' } : {}),
       ...(rule.count ? { count: String(rule.count) } : {}),
     };
   } catch {
@@ -104,6 +148,8 @@ function durationEnd(start: CalendarTime, value: string): CalendarTime {
   if (!Number.isSafeInteger(seconds) || seconds % 60 !== 0 || (!seconds && !days)) return refuse();
   const date = addDays(start.date, days);
   if (!isWallTime(start)) return seconds === 0 ? { date } : refuse();
+  // Elapsed hours need the zone (its clocks may change on the way), so without one the end is left blank.
+  if (start.tz === '') return seconds === 0 ? { ...start, date } : { date: '', time: '', tz: '' };
   const shifted = wallToInstant({ ...start, date });
   if (shifted === null) return refuse();
   const instant = shifted + seconds * 1000;
@@ -126,10 +172,11 @@ function event(props: Map<string, Property>, zone: string): CaptureFields {
     startDate: start.date,
     allDay: !('time' in start),
   };
-  if ('time' in start) Object.assign(f, { startTime: start.time, zone: start.tz });
+  if ('time' in start) Object.assign(f, { startTime: start.time, zone: start.tz, ...(start.tz === '' ? { endZone: '' } : {}) });
   if (end) {
     if (isWallTime(end) && isWallTime(start)) {
-      if (wallToInstant(end)! <= wallToInstant(start)!) return refuse();
+      // Without both zones the order cannot be told here; saving the review checks it.
+      if (start.tz !== '' && end.tz !== '' && wallToInstant(end)! <= wallToInstant(start)!) return refuse();
       Object.assign(f, { hasEnd: true, endDate: end.date, endTime: end.time, endZone: end.tz });
     } else {
       if (end.date <= start.date) return refuse();
@@ -157,9 +204,11 @@ export function readIcs(input: string, zone: string): CaptureFields[] {
     .replace(/\n[ \t]/gu, '')
     .split('\n')) {
     if (!line.trim()) continue;
-    const colon = line.indexOf(':');
-    if (colon < 1 || complete) return refuse();
-    const [rawKey, ...params] = line.slice(0, colon).split(';');
+    if (line.indexOf(':') < 1 || complete) return refuse();
+    // A quote left open only matters in a line this reads: another one is passed over as before.
+    const whole = outsideQuotes(line, ':');
+    const colon = whole < 0 ? line.indexOf(':') : whole;
+    const [rawKey, ...params] = parameters(line.slice(0, colon));
     const key = rawKey!.toUpperCase(),
       value = line.slice(colon + 1);
     if (key === 'BEGIN') {
@@ -184,7 +233,7 @@ export function readIcs(input: string, zone: string): CaptureFields[] {
       if (['RDATE', 'EXDATE', 'EXRULE', 'RECURRENCE-ID'].includes(key)) return repeatRefused();
       if (key === 'STATUS' && value.toUpperCase() !== 'CONFIRMED') return refuse();
       if (!kept.has(key)) continue;
-      if (props.has(key)) return refuse();
+      if (props.has(key) || whole < 0) return refuse();
       const values = new Map<string, string>();
       for (const p of params) {
         const eq = p.indexOf('=');

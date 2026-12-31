@@ -1,19 +1,22 @@
+import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { runtimeOutboxFixture, turn, until, RELAY } from '../../../test/fixtures/runtime-outbox';
+import { deferred, runtimeOutboxFixture, turn, until, RELAY } from '../../../test/fixtures/runtime-outbox';
 import { wireJson } from '../core/events/wire';
 import type { SyncQuery } from '../core/sync/finite-receive-types';
 import type { FiniteFactReceiveCallbacks, FiniteFactReceiveSummary } from './finite-receive';
 import type { OutboxTransportAttachment } from './outbox-driver';
 import { retireRuntimeOutbox } from './runtime';
-import { CATCH_UP_EVERY_MS, createRuntimeLive, LIVE_HEALTHY_MS, LIVE_OVERLAP_SEC, liveTargets, WRAP_OVERLAP_SEC } from './runtime-live';
+import { CATCH_UP_EVERY_MS, createRuntimeLive, LIVE_HEALTHY_MS, LIVE_OVERLAP_SEC, liveTargets, NOTICE_PAGE_MS, WRAP_OVERLAP_SEC } from './runtime-live';
 import { openWhenFree } from './receive-turn';
 import { OpeningScope } from '../core/opening';
 import { insecureSeededRng } from '../core/ports';
 import { parseFamilyRecord } from '../core/family/record';
 import { buildRecordWrap } from '../core/sync/record-wrap';
+import { sealRemovalNotice } from '../core/sync/removal-notice';
 import type { AcceptDeviceRecordEnvelopeResult } from '../core/sync/device-record-envelope-types';
 import type { CatchUpVerdict, LiveLanePorts } from './runtime-outbox';
 import { PAGE_LIMIT, PAGES_PER_PASS, PAGE_CEILING_SEC } from './catch-up-paging';
+import { LONG_SWEEP_ROUNDS } from './facts-by-author';
 import type { LiveRelayState } from './sync-status';
 
 const cleanup: (() => Promise<unknown>)[] = [];
@@ -21,15 +24,17 @@ afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await c
 const DEVICE = 'ee'.repeat(32);
 const stop = (value: FiniteFactReceiveSummary['stop']): FiniteFactReceiveSummary => ({ stop: value, receivedEvents: 0, receivedBytes: 0, deliveredEvents: 0, relayComplete: 'unverified' });
 
-async function live(options: { realDevice?: boolean; negentropy?: boolean; failLive?: number; inbox?: (signal: AbortSignal) => Promise<boolean>; paging?: LiveLanePorts['paging']; receive?: (query: SyncQuery, callbacks: FiniteFactReceiveCallbacks, signal: AbortSignal) => FiniteFactReceiveSummary | Promise<FiniteFactReceiveSummary> } = {}) {
+async function live(options: { realDevice?: boolean; relayUrls?: readonly string[]; negentropy?: boolean; failLive?: number; holdSettled?: Promise<void>; inbox?: (signal: AbortSignal) => Promise<boolean>; paging?: LiveLanePorts['paging']; receive?: (query: SyncQuery, callbacks: FiniteFactReceiveCallbacks, signal: AbortSignal) => FiniteFactReceiveSummary | Promise<FiniteFactReceiveSummary> } = {}) {
   await import('../core/sync/finite-receive');
-  const h = await runtimeOutboxFixture(cleanup, 2, { automatic: true }), t = h.tab(), session = await t.open(); await retireRuntimeOutbox(t.runtime);
+  const h = await runtimeOutboxFixture(cleanup, 2, { automatic: true, ...(options.relayUrls ? { relays: options.relayUrls } : {}) }), t = h.tab(), session = await t.open(); await retireRuntimeOutbox(t.runtime);
   const core = session.fathom();
+  const noticeSubs: typeof subs = [];
   const subs: { query: SyncQuery; callbacks: FiniteFactReceiveCallbacks; signal: AbortSignal; end(value: FiniteFactReceiveSummary): void }[] = [];
   const loads: OutboxTransportAttachment[] = [];
   let closed = 0, released = 0, failed = 0, current: typeof core | null = core;
   const relays: ReadonlyMap<string, LiveRelayState>[] = [], caught: boolean[] = [], checks: { endpoint: string; checkedAtSec: number | null; paged: boolean }[] = [];
-  const catchUp = vi.fn(async (_index: number, _signal: AbortSignal): Promise<CatchUpVerdict> => 'agreed');
+  const refused: unknown[] = [], keysHeld: (readonly string[])[] = [], read: (number | null)[] = [], behind: (readonly string[])[] = [], part: (readonly string[])[] = [];
+  const catchUp = vi.fn(async (_index: number, _signal: AbortSignal, _named?: (count: number) => void): Promise<CatchUpVerdict> => 'agreed');
   const ports: LiveLanePorts = {
     core, current: () => current, clock: h.clock, timers: h.clock, env: t.env, device: options.realDevice ? session.profile.device : DEVICE,
     acquireNetwork: async () => ({ release() { released++; } }),
@@ -41,22 +46,23 @@ async function live(options: { realDevice?: boolean; negentropy?: boolean; failL
           const result = Promise.resolve().then(() => options.receive!(query, callbacks, signal)); return { result, settled: result.then(() => {}), cancel() {} };
         } } : {}),
         live(query: SyncQuery, callbacks: FiniteFactReceiveCallbacks, signal: AbortSignal) {
-          if (options.failLive && options.failLive-- > 0) { failed++; throw Error('subscribe failed'); }
+          if (options.failLive && query.filter.kinds[0] !== 4470 && options.failLive-- > 0) { failed++; throw Error('subscribe failed'); }
           let resolve!: (value: FiniteFactReceiveSummary) => void;
           const result = new Promise<FiniteFactReceiveSummary>(yes => { resolve = yes; });
           const end = (value: FiniteFactReceiveSummary) => resolve(value);
           signal.addEventListener('abort', () => end(stop({ kind: 'unavailable', reason: 'cancelled' })), { once: true });
-          subs.push({ query, callbacks, signal, end });
-          return { result, settled: result.then(() => {}), cancel: () => end(stop({ kind: 'unavailable', reason: 'cancelled' })) };
+          (query.filter.kinds[0] === 4470 ? noticeSubs : subs).push({ query, callbacks, signal, end });
+          return { result, settled: result.then(() => options.holdSettled), cancel: () => end(stop({ kind: 'unavailable', reason: 'cancelled' })) };
         } } as never;
     },
     synced: vi.fn(), catchUp, caughtUp: (complete: boolean) => { caught.push(complete); }, relays: states => { relays.push(states); }, onError: error => { h.errors.push(error); },
+    keysRefused: why => { refused.push(why); }, keysHeld: devices => { keysHeld.push(devices); }, factsRead: (at, still, some) => { read.push(at); behind.push(still ?? []); part.push(some ?? []); },
     checked: (endpoint, check) => { checks.push({ endpoint, ...check }); },
     ...(options.inbox ? { inbox: options.inbox } : {}),
     ...(options.paging ? { paging: options.paging } : {}),
   };
   const lane = createRuntimeLive(ports); cleanup.push(() => lane.close());
-  return { h, core, session, lane, subs, loads, relays, caught, checks, catchUp, ports, closed: () => closed, released: () => released, failed: () => failed, retire: () => { current = null; } };
+  return { h, core, session, lane, subs, noticeSubs, loads, relays, caught, checks, refused, keysHeld, read, behind, part, catchUp, ports, closed: () => closed, released: () => released, failed: () => failed, retire: () => { current = null; } };
 }
 
 it('runs a pass of the identity inbox after each catch-up pass, after the panel has the catch-up (spec 05 §6)', async () => {
@@ -67,6 +73,18 @@ it('runs a pass of the identity inbox after each catch-up pass, after the panel 
   expect(order).toEqual(['catch-up', 'inbox']); expect(x.caught).toEqual([true]);
   x.lane.nudge!(); await until(() => inbox.mock.calls.length === 2);
   expect(order).toEqual(['catch-up', 'inbox', 'catch-up', 'inbox']);
+});
+
+it('when the inbox reads a hello that names a new device, catches up and subscribes again under the wider filter at once, and only once (02 §2)', async () => {
+  const followed: { member: string; device: string }[] = [];
+  const inbox = vi.fn(async () => { if (inbox.mock.calls.length === 2) followed.push({ member: 'aa'.repeat(32), device: 'bb'.repeat(32) }); return true; });
+  const x = await live({ inbox }); vi.spyOn(x.core, 'followedKeys').mockImplementation(() => [...followed]);
+  x.lane.start(); await until(() => x.subs.length === 2 && inbox.mock.calls.length === 1); await turn();
+  // A pass that names nobody new starts nothing again.
+  expect([x.subs.length, x.catchUp.mock.calls.length]).toEqual([2, 1]);
+  x.lane.nudge!(); await until(() => x.subs.length === 4 && inbox.mock.calls.length === 3); await turn(); await turn();
+  expect(x.subs.slice(0, 2).every(sub => sub.signal.aborted)).toBe(true);
+  expect([x.subs.length, x.catchUp.mock.calls.length, inbox.mock.calls.length]).toEqual([4, 3, 3]);
 });
 
 it('subscribes to family facts and this device\'s wraps on the relay, then catches up through the ingress lane', async () => {
@@ -123,6 +141,19 @@ it('re-subscribes when the accepted record changes, and skips catch-up when the 
   expect(x.subs.slice(0, 2).every(sub => sub.signal.aborted)).toBe(true);
 });
 
+it('changes close together leave one set of subscriptions: the newest starts it, once every earlier one has settled (spec 05 §6)', async () => {
+  // A subscription settles only when the batch it is handing over is done, and each wrap in that batch may change the record or the keys.
+  let release!: () => void; const holdSettled = new Promise<void>(yes => { release = yes; });
+  const x = await live({ holdSettled }); x.lane.start(); await until(() => x.subs.length === 2 && x.caught.length === 1);
+  await x.h.mode(x.core, 2, true); x.lane.changed(); await turn();
+  await x.h.mode(x.core, 2, true); x.lane.changed(); await turn();
+  // Neither has begun again while the first set is still being retired.
+  expect(x.subs).toHaveLength(2);
+  release(); await until(() => x.caught.length === 2); await turn(); await turn();
+  const open = x.subs.filter(sub => !sub.signal.aborted).map(sub => `${sub.query.filter.kinds[0]} ${sub.query.endpoint}`).sort();
+  expect(open).toEqual([`1059 ${RELAY}`, `4460 ${RELAY}`]); expect(x.subs).toHaveLength(4);
+});
+
 it('re-subscribes when key access moves just after the snapshot notification that drove changed() (a root installed, keys refreshed), with no other trigger (R5-07)', async () => {
   const x = await live(); x.lane.start(); await until(() => x.subs.length === 2 && x.caught.length === 1);
   // As the Runtime drives the lane: from the Core's snapshot notification, which comes before the Core moves its key-access revision.
@@ -174,7 +205,7 @@ it('never holds the Core\'s one finite receive while subscribed, so catch-up and
 
 const factsOf = (x: Awaited<ReturnType<typeof live>>) => x.subs.filter(sub => sub.query.filter.kinds[0] === 4460);
 /** Advance the fake clock in small steps, letting the lane's promise chains run between them. */
-async function step(x: Awaited<ReturnType<typeof live>>, ms: number): Promise<void> { for (let left = ms; left > 0; left -= 250) { await x.h.clock.advance(Math.min(250, left)); await turn(); } }
+async function step(x: Pick<Awaited<ReturnType<typeof live>>, 'h'>, ms: number): Promise<void> { for (let left = ms; left > 0; left -= 250) { await x.h.clock.advance(Math.min(250, left)); await turn(); } }
 
 it('a relay that sends EOSE and then fails still backs off 1, 5, 15, then 60 s; staying healthy after EOSE resets the step', async () => {
   const x = await live(); x.lane.start(); await until(() => factsOf(x).length === 1); await turn();
@@ -432,7 +463,7 @@ it('live wrap handoff: a receiver error waits for another snapshot instead of sp
   expect(record).toHaveBeenCalledTimes(3);
 });
 
-it('retries held wraps in one loop at a time, and offers each at most eight times until the record, vault configs or key access change', async () => {
+it('retries held wraps in one loop at a time, and offers each at most eight times until the record, vault configs, key access or device bindings change', async () => {
   const x = await live(); x.lane.start(); await until(() => x.subs.length === 2); await turn();
   const wraps = x.subs.find(sub => sub.query.filter.kinds[0] === 1059)!;
   vi.spyOn(x.core, 'acceptDeviceRecordEnvelope').mockResolvedValue({ kind: 'refused', reason: 'unsupported-inner' });
@@ -459,6 +490,11 @@ it('retries held wraps in one loop at a time, and offers each at most eight time
   // New key access (a root or epoch arrived) resets the count.
   vi.spyOn(x.core, 'keyAccessRevision', 'get').mockReturnValue('other');
   change(); await until(() => epoch.mock.calls.length === 9);
+  // So does a device binding (the one a held delivery's sender waited for, say), though the record, configs and keys are as they were.
+  for (let i = 0; i < 10; i++) { change(); await turn(); await turn(); }
+  expect(epoch).toHaveBeenCalledTimes(16);
+  const device = 'cd'.repeat(32), devices = new Map(original.ledger.devices).set(device, { device, person: original.ledger.record.managing, bindingFactId: 'ce'.repeat(32), cut: null } as never);
+  snapshot.mockReturnValue({ ...original, ledger: { ...original.ledger, devices } }); x.lane.changed(); await until(() => epoch.mock.calls.length === 17);
 });
 
 /** A relay without NIP-77 holding family facts at these `created_at` times; it serves newest first, `until` inclusive. */
@@ -481,7 +517,7 @@ function pagedRelay(times: number[]) {
 it('pages a relay without NIP-77 back to the family start, saves where it got to, and resumes after a reload (spec 05 §6, task 12a)', async () => {
   const times = Array.from({ length: 600 }, (_, i) => 1_000 + i), relay = pagedRelay(times);
   const wrapQueries: SyncQuery[] = [];
-  const x = await live({ paging: relay.paging, receive: query => { wrapQueries.push(query); return stop({ kind: 'eose', hints: { finish: true, more: false, auth: false } }); } });
+  const x = await live({ paging: relay.paging, receive: query => { if (query.filter.kinds[0] === 1059) wrapQueries.push(query); return stop({ kind: 'eose', hints: { finish: true, more: false, auth: false } }); } });
   x.catchUp.mockResolvedValue('unsupported');
   x.lane.start(); await until(() => x.caught.length === 1);
   // Sixteen pages a pass: the sweep ran out of pages and saved its resume point.
@@ -514,7 +550,7 @@ it('pages a relay without NIP-77 back to the family start, saves where it got to
 
 it('a relay whose comparison agrees is not paged for facts; its device wraps still are', async () => {
   const relay = pagedRelay([1, 2, 3]), wrapQueries: SyncQuery[] = [];
-  const x = await live({ paging: relay.paging, receive: query => { wrapQueries.push(query); return stop({ kind: 'eose', hints: { finish: true, more: false, auth: false } }); } });
+  const x = await live({ paging: relay.paging, receive: query => { if (query.filter.kinds[0] === 1059) wrapQueries.push(query); return stop({ kind: 'eose', hints: { finish: true, more: false, auth: false } }); } });
   x.lane.start(); await until(() => x.caught.length === 1);
   expect(x.caught).toEqual([true]); expect(relay.windows).toEqual([]); expect(wrapQueries).toHaveLength(1);
   expect(x.checks).toEqual([{ endpoint: RELAY, checkedAtSec: x.h.clock.nowSeconds(), paged: false }]);
@@ -772,4 +808,478 @@ it('a pass that starts from another relay is still not caught up while any relay
   x.lane.nudge!(); await until(() => x.caught.length === 2);
   expect(x.catchUp.mock.calls.map(call => call[0])).toEqual([0, 1, 1, 0]);
   expect(x.caught).toEqual([false, false]);
+});
+
+it('keeps a key delivery this device is too full to take in, says so, and offers it again at each catch-up and after a reload (spec 05 §6, 04 §6)', async () => {
+  const wire = JSON.stringify({ id: 'ab'.repeat(32), kind: 1059, created_at: 1 }), relay = pagedRelay([]);
+  const x = await live({ paging: relay.paging, receive: () => stop({ kind: 'eose', hints: { finish: true, more: false, auth: false } }) });
+  vi.spyOn(x.core, 'acceptDeviceRecordEnvelope').mockResolvedValue({ kind: 'refused', reason: 'unsupported-inner' });
+  const epoch = vi.spyOn(x.core, 'acceptDeviceEpochEnvelope').mockResolvedValue({ kind: 'refused', reason: 'store-too-large' });
+  x.lane.start(); await until(() => x.subs.length === 2 && x.caught.length === 1); await turn();
+  expect(x.refused.at(-1)).toBeNull();
+  const wraps = x.subs.find(sub => sub.query.filter.kinds[0] === 1059)!;
+  expect(await wraps.callbacks.batch(1, [wire])).toBe('ack');
+  expect(epoch).toHaveBeenCalledOnce(); expect(x.refused.at(-1)).toBe('too-large');
+  // Neither a changed snapshot nor the same wrap read again reads the whole store once more.
+  const original = x.core.snapshot()!; vi.spyOn(x.core, 'snapshot').mockReturnValue({ ...original });
+  x.lane.changed(); await turn(); expect(await wraps.callbacks.batch(2, [wire])).toBe('ack'); expect(epoch).toHaveBeenCalledOnce();
+  x.lane.nudge!(); await until(() => x.caught.length === 2); expect(epoch).toHaveBeenCalledTimes(2);
+  expect((relay.saved() as unknown as { refused?: string[] }).refused).toEqual(['ab'.repeat(32)]);
+  await x.lane.close();
+  // A new opening: nothing in memory, and the wrap cursor is past it. It comes from this device's own store.
+  const again = await live({ paging: relay.paging, receive: () => stop({ kind: 'eose', hints: { finish: true, more: false, auth: false } }) });
+  const held = vi.spyOn(again.core, 'heldWraps').mockResolvedValue([{ id: 'ab'.repeat(32), wire }]);
+  vi.spyOn(again.core, 'acceptDeviceRecordEnvelope').mockResolvedValue({ kind: 'refused', reason: 'unsupported-inner' });
+  const taken = vi.spyOn(again.core, 'acceptDeviceEpochEnvelope').mockResolvedValue({ kind: 'accepted', added: 1, refold: 'ready' });
+  again.lane.start(); await until(() => again.caught.length === 1);
+  expect(held).toHaveBeenCalledWith(['ab'.repeat(32)]); expect(taken).toHaveBeenCalledOnce(); expect(again.refused.at(-1)).toBeNull();
+  expect(relay.saved()).not.toHaveProperty('refused');
+});
+
+describe('key deliveries this device is too full to take in (spec 05 §6)', () => {
+  const wrap = (n: number) => { const id = n.toString(16).padStart(64, '0'); return { id, wire: JSON.stringify({ id, kind: 1059, created_at: 1 }) }; };
+  async function full(count: number) {
+    const relay = pagedRelay([]), x = await live({ paging: relay.paging, receive: () => stop({ kind: 'eose', hints: { finish: true, more: false, auth: false } }) });
+    vi.spyOn(x.core, 'acceptDeviceRecordEnvelope').mockResolvedValue({ kind: 'refused', reason: 'unsupported-inner' });
+    const epoch = vi.spyOn(x.core, 'acceptDeviceEpochEnvelope').mockResolvedValue({ kind: 'refused', reason: 'store-too-large' });
+    x.lane.start(); await until(() => x.subs.length === 2 && x.caught.length === 1); await turn();
+    const wraps = Array.from({ length: count }, (_, i) => wrap(i + 1));
+    expect(await x.subs.find(sub => sub.query.filter.kinds[0] === 1059)!.callbacks.batch(1, wraps.map(each => each.wire))).toBe('ack');
+    const pass = async (n: number) => { x.lane.nudge!(); await until(() => x.caught.length === n + 1); await turn(); };
+    return { x, epoch, wraps, pass, saved: () => (relay.saved() as unknown as { refused?: string[] }).refused };
+  }
+  it('are tried again eight at a pass, the others first at the next', async () => {
+    const f = await full(10); expect(f.epoch).toHaveBeenCalledTimes(10); f.epoch.mockClear();
+    const tried = () => f.epoch.mock.calls.map(call => (JSON.parse(call[0] as string) as { id: string }).id);
+    await f.pass(1); expect(tried()).toEqual(f.wraps.slice(0, 8).map(each => each.id));
+    f.epoch.mockClear(); await f.pass(2); expect(tried().slice(0, 2)).toEqual(f.wraps.slice(8).map(each => each.id)); expect(tried()).toHaveLength(8);
+  });
+  it('are kept up to 256, the oldest dropped first', async () => {
+    const f = await full(258); await f.pass(1);
+    expect(f.saved()).toHaveLength(256); expect(f.saved()).not.toContain(f.wraps[0]!.id); expect(f.saved()).toContain(f.wraps[257]!.id);
+  });
+  it('say what a removed device may still read, once one was removed', async () => {
+    const f = await full(1); expect(f.x.refused.at(-1)).toBe('too-large');
+    const snap = f.x.core.snapshot()!, [key, binding] = [...snap.ledger.devices][0]!;
+    vi.spyOn(f.x.core, 'snapshot').mockReturnValue({ ...snap, ledger: Object.create(snap.ledger, { devices: { value: new Map([...snap.ledger.devices, [key, { ...binding, cut: 1 } as never]]) } }) });
+    await f.pass(1); expect(f.x.refused.at(-1)).toBe('too-large-removed');
+  });
+  it('stay in the saved list while they wait for something else, though the store is small enough again', async () => {
+    const f = await full(1); f.epoch.mockResolvedValue({ kind: 'held', reason: 'missing-sender-binding' } as never);
+    await f.pass(1); expect(f.x.refused.at(-1)).toBeNull(); expect(f.saved()).toEqual([f.wraps[0]!.id]);
+    f.epoch.mockResolvedValue({ kind: 'accepted', added: 1, refold: 'ready' });
+    const snap = f.x.core.snapshot()!; vi.spyOn(f.x.core, 'snapshot').mockReturnValue({ ...snap }); f.x.lane.changed(); await turn(); await f.pass(2); expect(f.saved()).toBeUndefined();
+  });
+});
+
+it('names the devices whose keys are held back here as soon as one is, and again once it has been taken in (spec 04 §5)', async () => {
+  const wire = JSON.stringify({ id: 'ac'.repeat(32), kind: 1059, created_at: 1 }), x = await live({ receive: () => stop({ kind: 'eose', hints: { finish: true, more: false, auth: false } }) }); let held: string[] = [];
+  vi.spyOn(x.core, 'heldKeyDevices').mockImplementation(async () => held); vi.spyOn(x.core, 'heldKeyMessages').mockResolvedValue([]);
+  vi.spyOn(x.core, 'acceptDeviceRecordEnvelope').mockResolvedValue({ kind: 'refused', reason: 'unsupported-inner' });
+  const epoch = vi.spyOn(x.core, 'acceptDeviceEpochEnvelope').mockImplementation(async () => { held = [DEVICE]; return { kind: 'held', reason: 'key-conflict' }; });
+  x.lane.start(); await until(() => x.subs.length === 2 && x.caught.length === 1); await turn(); expect(x.keysHeld.at(-1) ?? []).toEqual([]);
+  const wraps = x.subs.find((sub) => sub.query.filter.kinds[0] === 1059)!;
+  await wraps.callbacks.batch(1, [wire]); await turn(); expect(x.keysHeld.at(-1)).toEqual([DEVICE]);
+  epoch.mockImplementation(async () => { held = []; return { kind: 'accepted', added: 1, refold: 'ready' }; });
+  await wraps.callbacks.batch(2, [JSON.stringify({ id: 'ad'.repeat(32), kind: 1059, created_at: 2 })]); await turn(); expect(x.keysHeld.at(-1)).toEqual([]);
+  await x.lane.close();
+});
+
+it('offers the key messages stored here once more at the start, and says when each has been through the router (spec 04 §5)', async () => {
+  const wires = ['ac', 'ad'].map((id) => JSON.stringify({ id: id.repeat(32), kind: 1059, created_at: 1 })), x = await live({ receive: () => stop({ kind: 'eose', hints: { finish: true, more: false, auth: false } }) });
+  vi.spyOn(x.core, 'storedKeyMessages').mockResolvedValue(wires.map((wire) => ({ id: (JSON.parse(wire) as { id: string }).id, wire })));
+  vi.spyOn(x.core, 'acceptDeviceRecordEnvelope').mockResolvedValue({ kind: 'refused', reason: 'unsupported-inner' });
+  const epoch = vi.spyOn(x.core, 'acceptDeviceEpochEnvelope').mockResolvedValue({ kind: 'accepted', added: 0, refold: 'ready' }), order: number[] = [];
+  const said = vi.spyOn(x.core, 'storedKeysOffered').mockImplementation(async () => { order.push(epoch.mock.calls.length); });
+  x.lane.start(); await until(() => said.mock.calls.length === 1); expect(epoch.mock.calls.map(([wire]) => wire)).toEqual(wires); expect(order).toEqual([2]);
+  await x.lane.close();
+});
+
+describe('the family\'s facts read up to the present (spec 04 §5, facts before sending)', () => {
+  const OTHER_RELAY = 'wss://second.example', both = { relayUrls: [RELAY, OTHER_RELAY] };
+  /** Whether they count as read. */
+  const isRead = (x: Awaited<ReturnType<typeof live>>) => (x.read.at(-1) ?? null) !== null;
+  it('counts from the first relay that gave them to the end once the other has answered as well, or has failed', async () => {
+    for (const other of ['agreed', 'skipped'] as const) {
+      const x = await live(both), answers: ((verdict: CatchUpVerdict) => void)[] = [];
+      x.catchUp.mockImplementation(() => new Promise<CatchUpVerdict>((resolve) => { answers.push(resolve); }));
+      x.lane.start(); await until(() => answers.length === 1); expect(x.read).toEqual([null]);
+      answers[0]!('agreed'); await until(() => answers.length === 2); await turn(); expect(isRead(x)).toBe(false);
+      answers[1]!(other); await until(() => isRead(x)); expect(x.read.at(-1)).toBe(x.h.clock.nowSeconds()); await x.lane.close();
+    }
+  });
+  it('counts after a minute when the other relay doesn\'t answer, and never while none has given them', async () => {
+    const x = await live(both); let n = 0;
+    x.catchUp.mockImplementation((_index, signal) => n++ === 0 ? Promise.resolve('agreed') : new Promise<CatchUpVerdict>((resolve) => { signal.addEventListener('abort', () => resolve('skipped'), { once: true }); }));
+    x.lane.start(); await until(() => n === 2); await step(x, 59_000); expect(isRead(x)).toBe(false);
+    await step(x, 1_500); await until(() => isRead(x));
+    const none = await live(both); none.catchUp.mockResolvedValue('skipped');
+    none.lane.start(); await until(() => none.caught.length === 1); await step(none, 59_000); expect(none.read).toEqual([null]);
+    // It looks again after a minute, not after five.
+    none.catchUp.mockResolvedValue('agreed'); await step(none, 1_500); await until(() => isRead(none));
+  });
+  it('stops counting when every relay is gone, and counts again once one is back and has been read', async () => {
+    const x = await live(); x.lane.start(); await until(() => isRead(x) && factsOf(x).length === 1); factsOf(x)[0]!.callbacks.eose!();
+    x.catchUp.mockResolvedValue('skipped'); factsOf(x)[0]!.end(stop({ kind: 'error', code: 'connection' })); await until(() => !isRead(x));
+    await step(x, 1_000); await until(() => factsOf(x).length === 2); const passes = x.catchUp.mock.calls.length; x.catchUp.mockResolvedValue('agreed');
+    factsOf(x)[1]!.callbacks.eose!(); await until(() => x.catchUp.mock.calls.length === passes + 1); await until(() => isRead(x));
+  });
+  it('doesn\'t count what was read under authors or tiers that have changed since: that relay is read again first', async () => {
+    const x = await live(), open = x.core.openFiniteFactReceive.bind(x.core); let wider = false; const seen: boolean[] = [];
+    vi.spyOn(x.core, 'openFiniteFactReceive').mockImplementation(async (input) => {
+      const got = await open(input); if (got.kind !== 'ready' || !wider) return got;
+      const { query } = got.operation, filter = { ...query.filter, authors: [...query.filter.authors, 'cc'.repeat(32)] };
+      return { kind: 'ready', operation: { ...got.operation, query: { ...query, filter }, ingest: got.operation.ingest.bind(got.operation), cancel: got.operation.cancel.bind(got.operation) } } as never;
+    });
+    x.catchUp.mockImplementation(async () => { seen.push(isRead(x)); wider = true; return 'agreed'; });
+    x.lane.start(); await until(() => isRead(x)); expect(seen).toEqual([false, false]);
+  });
+  it('is said again with every later round', async () => {
+    const x = await live(); x.lane.start(); await until(() => isRead(x)); const first = x.read.at(-1)!;
+    await step(x, 5 * 60_000 + 500); await until(() => x.read.at(-1)! > first);
+  });
+  it('counts a relay with much to read once its sweep has ended: 16 pages of 32 a round, a round a minute', async () => {
+    const rows = 2_000, relay = pagedRelay(Array.from({ length: rows }, (_, n) => 1_000 + n)), x = await live({ paging: relay.paging }); x.catchUp.mockResolvedValue('partial');
+    x.lane.start(); await until(() => x.caught.length === 1); let rounds = 1;
+    while (!isRead(x) && rounds < 20) { await step(x, 60_500); rounds++; await until(() => x.caught.length === rounds); }
+    // A page starts at the last fact of the one before, so it brings 31 new ones.
+    expect(rounds).toBe(Math.ceil(rows / ((PAGE_LIMIT - 1) * PAGES_PER_PASS))); expect(isRead(x)).toBe(true);
+  });
+  describe('device by device, where a relay\'s sweep doesn\'t end', () => {
+    /** A relay with these many facts of each device, one a second; `Infinity`: there is always one more below. It says what was asked for, page by page. */
+    function byDevice(facts: Record<string, number>, saved: unknown = null) {
+      const asked: string[] = []; let kept = saved; const top = 1_600_000_000, id = (author: string, at: number) => `${author.slice(0, 32)}${at.toString(16).padStart(32, '0')}`;
+      const paging: NonNullable<LiveLanePorts['paging']> = {
+        async page(_index, { since, until = Infinity, limit, authors }, observe) {
+          asked.push(authors ? authors[0]! : 'all'); const rows: { author: string; at: number }[] = [];
+          for (const [author, count] of Object.entries(facts)) if (!authors || authors.includes(author)) for (let at = Math.min(top, until), n = 0; n < limit && at >= since && top - at < count; at--, n++) rows.push({ author, at });
+          observe(rows.sort((a, b) => b.at - a.at).slice(0, limit).map(({ author, at }) => JSON.stringify({ id: id(author, at), created_at: at }))); return 'read';
+        },
+        progress: { read: async () => kept, write: async (value) => { kept = JSON.parse(JSON.stringify(value)); } },
+      };
+      return { paging, asked, facts, saved: () => kept };
+    }
+    /** Rounds until the facts count as read, at most `most`; with what each round asked for. */
+    const rounds = async (x: Awaited<ReturnType<typeof live>>, relay: ReturnType<typeof byDevice>, most = 40) => {
+      const each: string[][] = []; x.lane.start();
+      for (let n = 1; n <= most; n++) { await until(() => x.caught.length >= n); await turn(); await turn(); each.push(relay.asked.splice(0)); if (isRead(x)) break; await step(x, 60_500); }
+      return each;
+    };
+    const family = async (facts: (d: { mum: string; dad: string; sam: string }) => Record<string, number>, saved: unknown = null) => {
+      const relay = byDevice({}, saved), x = await live({ paging: relay.paging, realDevice: true }), d = x.h.s.fx.devices, keys = { mum: d.mumPhone.pubkey, dad: d.dadPhone.pubkey, sam: d.samPhone.pubkey };
+      Object.assign(relay.facts, facts(keys)); x.catchUp.mockResolvedValue('partial'); return { relay, x, ...keys };
+    };
+    it('nobody waits for the one device whose facts have no end: after ten rounds of the whole and ten of its own, and it is named; from then on at once, also after the app was closed', async () => {
+      const a = await family(({ dad, sam }) => ({ [dad]: 40, [sam]: Infinity })), each = await rounds(a.x, a.relay);
+      expect(each.length).toBe(LONG_SWEEP_ROUNDS + LONG_SWEEP_ROUNDS - 1); expect(a.x.behind.at(-1)).toEqual([a.sam]);
+      expect(each.slice(0, LONG_SWEEP_ROUNDS - 1).flat().every((what) => what === 'all')).toBe(true);
+      const again = await family(({ dad, sam }) => ({ [dad]: 40, [sam]: Infinity }), a.relay.saved());
+      expect((await rounds(again.x, again.relay)).length).toBe(1); expect(again.x.behind.at(-1)).toEqual([again.sam]);
+    });
+    it('waits for a device with much to read until its facts are read to the end, and then names it no more', async () => {
+      const a = await family(({ dad, sam }) => ({ [dad]: 2_000, [sam]: Infinity })); const each = await rounds(a.x, a.relay, LONG_SWEEP_ROUNDS + 2);
+      expect(isRead(a.x)).toBe(false); expect(each.at(-1)).toContain(a.dad);
+      a.relay.facts[a.sam] = 0; for (let n = 0; n < 4 && !isRead(a.x); n++) { await step(a.x, 60_500); await turn(); }
+      expect(isRead(a.x)).toBe(true); expect(a.x.behind.at(-1)).toEqual([]);
+    });
+    it('the one named is read on, and gets its turn once its facts have an end', async () => {
+      const a = await family(({ dad, sam }) => ({ [dad]: 40, [sam]: Infinity })); await rounds(a.x, a.relay); expect(a.x.behind.at(-1)).toEqual([a.sam]);
+      a.relay.facts[a.sam] = 100; const passes = a.x.caught.length; await step(a.x, 5 * 60_000 + 500); await until(() => a.x.caught.length > passes); await turn(); await turn(); expect(a.x.behind.at(-1)).toEqual([]);
+      // It starts again: no new wait.
+      a.relay.facts[a.sam] = Infinity; const saved = await family(({ dad, sam }) => ({ [dad]: 40, [sam]: Infinity }), a.relay.saved()); expect((await rounds(saved.x, saved.relay)).length).toBe(1);
+    });
+    it('what this device wrote itself never holds it up, and with no other device read nothing goes', async () => {
+      const own = await family(({ mum, dad }) => ({ [mum]: Infinity, [dad]: 40 })), each = await rounds(own.x, own.relay);
+      expect(each.length).toBe(LONG_SWEEP_ROUNDS); expect(own.x.behind.at(-1)).toEqual([]); expect(each.flat()).not.toContain(own.mum);
+      const alone = await family(({ dad, sam }) => ({ [dad]: Infinity, [sam]: Infinity })); for (const device of Object.values(alone.x.h.s.fx.devices)) alone.relay.facts[device.pubkey] = Infinity; await rounds(alone.x, alone.relay, 24); expect(isRead(alone.x)).toBe(false);
+    });
+    it('a round costs the same however much the one device wrote', async () => {
+      const pages = async (count: number) => { const a = await family(({ dad, sam }) => ({ [dad]: 40, [sam]: count })); return (await rounds(a.x, a.relay)).at(-1)!.length; };
+      const [some, more] = [await pages(60_000), await pages(Infinity)]; expect(more).toBe(some); expect(more).toBeLessThan(2 * PAGES_PER_PASS + 10);
+    });
+  });
+  it('doesn\'t count a sweep that ended before the gap', async () => {
+    const relay = pagedRelay([10, 20]), x = await live({ paging: relay.paging }); x.catchUp.mockResolvedValue('unsupported');
+    x.lane.start(); await until(() => isRead(x)); const scope = relay.saved().facts[RELAY]!['scope']; await x.lane.close();
+    const again = pagedRelay([10, 20]), y = await live({ paging: again.paging }), swept = y.h.clock.nowSeconds() - 1_800;
+    await again.paging.progress.write({ v: 1, device: DEVICE, facts: { [RELAY]: { since: 1, scope, swept } }, wraps: {} } as never);
+    y.catchUp.mockResolvedValue('partial'); y.lane.start(); await until(() => isRead(y)); expect(again.windows.length).toBeGreaterThan(0);
+    // One that ended just now does, once the live subscription has answered with what came since; it isn't swept again.
+    const fresh = pagedRelay([10, 20]), z = await live({ paging: fresh.paging });
+    await fresh.paging.progress.write({ v: 1, device: DEVICE, facts: { [RELAY]: { since: 1, scope, swept: z.h.clock.nowSeconds() - 60 } }, wraps: {} } as never);
+    z.catchUp.mockResolvedValue('partial'); z.lane.start(); await until(() => z.caught.length === 1); await turn(); expect(isRead(z)).toBe(false);
+    factsOf(z)[0]!.callbacks.eose!(); await until(() => isRead(z)); expect([fresh.windows.length, z.catchUp.mock.calls.length]).toEqual([0, 1]);
+  });
+});
+
+it('a date in the future never moves the next question past now, for facts and for messages', async () => {
+  const x = await live(); x.lane.start(); await until(() => x.subs.length === 2); const now = x.h.clock.nowSeconds();
+  const facts = factsOf(x)[0]!, wraps = x.subs.find((sub) => sub !== facts)!, future = now + 30 * 24 * 3600;
+  expect(await wraps.callbacks.batch(1, [JSON.stringify({ kind: 1059, created_at: future })])).toBe('ack');
+  const fact = x.h.s.fx.sealWith(x.h.s.fx.devices.dadPhone, 'dad', 'family', { l: '9000', type: 'entry', item: 'ab'.repeat(16), op: 'create', set: { date: '2026-01-01', mode: 'write', text: 'later' } } as never, 50, future);
+  expect(await facts.callbacks.batch(1, [wireJson(fact)])).toBe('ack');
+  for (const sub of [wraps, facts]) sub.end(stop({ kind: 'error', code: 'connection' })); await turn(); await step(x, 1_000); await until(() => x.subs.length === 4);
+  for (const sub of x.subs.slice(2)) expect(sub.query.filter.since).toBeLessThanOrEqual(now);
+});
+
+describe('a second that holds more facts than a page (spec 05 §6)', () => {
+  const quiet = () => stop({ kind: 'eose', hints: { finish: true, more: false, auth: false } }), AT = 1_600_000_000;
+  const isRead = (x: Awaited<ReturnType<typeof live>>) => (x.read.at(-1) ?? null) !== null;
+  /** `counts` facts of each device, all in one second, those of the first named first. `answers`: which questions the relay answers. */
+  function oneSecond(saved: unknown = null) {
+    const counts: Record<string, number> = {}, asked: { all: boolean; counters: boolean; since: number; until?: number }[] = [], got = new Set<string>(), rule: { devices: boolean; counters: boolean; /** By relay: the one device it refuses counters for. */ but?: readonly string[] } = { devices: true, counters: true }; let kept = saved;
+    const paging: NonNullable<LiveLanePorts['paging']> = {
+      async page(index, { since, until = Infinity, limit, authors, counters }, observe) {
+        asked.push({ all: !authors, counters: counters !== undefined, since, ...(until === Infinity ? {} : { until }) });
+        if (authors && !rule.devices || counters && (!rule.counters || rule.but?.[index] === authors?.[0])) return null;
+        const rows = since <= AT && until >= AT ? Object.entries(counts).filter(([by]) => !authors || authors.includes(by)).flatMap(([by, count]) => Array.from({ length: count }, (_, n) => ({ by, c: n + 1 })).filter(({ c }) => !counters || counters.includes(c))) : [];
+        const given = rows.slice(0, limit); for (const { by, c } of given) got.add(`${by} ${c}`);
+        observe(given.map(({ by, c }) => JSON.stringify({ id: by.slice(0, 32) + c.toString(16).padStart(32, '0'), pubkey: by, created_at: AT, kind: 4460, tags: [['v', '0'.repeat(32)], ['c', String(c)]], content: '', sig: '' }))); return 'read';
+      },
+      progress: { read: async () => kept, write: async (value) => { kept = JSON.parse(JSON.stringify(value)); } },
+    };
+    return { paging, counts, asked, rule, has: (by: string) => [...got].filter((one) => one.startsWith(by)).length, saved: () => kept as { device: string; facts: Record<string, Record<string, unknown>> } };
+  }
+  async function world(o: { restoring?: true; saved?: unknown; relayUrls?: readonly string[] } = {}) {
+    const relay = oneSecond(o.saved), x = await live({ paging: relay.paging, receive: quiet, realDevice: true, ...(o.relayUrls ? { relayUrls: o.relayUrls } : {}) }), d = x.h.s.fx.devices, through: { through: readonly string[]; part: readonly string[]; reading: readonly string[]; more: boolean }[] = [];
+    if (o.restoring) Object.assign(x.ports, { receiveOnly: () => true, readThrough: (reading: never) => { through.push(reading); } });
+    x.catchUp.mockResolvedValue('unsupported');
+    return { relay, x, dad: d.dadPhone.pubkey, sam: d.samPhone.pubkey, through };
+  }
+  const pass = async (x: Awaited<ReturnType<typeof live>>) => { const before = x.caught.length; await x.h.clock.advance(60_500); await until(() => x.caught.length > before); };
+
+  it('what another device wrote in it is never taken for read, for keys neither, until each device was asked for by itself', async () => {
+    const { relay, x, dad, sam } = await world(); Object.assign(relay.counts, { [dad]: 45, [sam]: 3 }); relay.rule.devices = false;
+    x.lane.start(); await until(() => x.caught.length === 1); for (let n = 0; n < 3; n++) await pass(x);
+    expect([isRead(x), relay.has(sam), x.checks.every((check) => check.checkedAtSec === null)]).toEqual([false, 0, true]);
+    relay.rule.devices = true; await pass(x); await until(() => isRead(x)); expect([relay.has(sam), relay.has(dad), x.part.at(-1)]).toEqual([3, 45, []]);
+  });
+  it('a device of which the rest of it can\'t be had counts as read for keys, and is named; closing the app doesn\'t change that', async () => {
+    const a = await world(); Object.assign(a.relay.counts, { [a.dad]: 45, [a.sam]: 3, [a.x.ports.device!]: 45 }); a.relay.rule.counters = false; // what this device wrote itself is never missing
+    a.x.lane.start(); await until(() => isRead(a.x)); expect([a.x.behind.at(-1), a.x.part.at(-1), a.relay.has(a.sam)]).toEqual([[], [a.dad], 3]);
+    const b = await world({ saved: a.relay.saved() }); Object.assign(b.relay.counts, a.relay.counts); b.relay.rule.counters = false;
+    b.x.lane.start(); await until(() => isRead(b.x)); expect([b.x.behind.at(-1), b.x.part.at(-1)]).toEqual([[], [b.dad]]);
+    b.relay.rule.counters = true; await b.x.h.clock.advance(5 * 60_000 + 500); await until(() => b.x.part.at(-1)!.length === 0); expect(isRead(b.x)).toBe(true);
+  });
+  it('nothing is said to be missing any more once the relay agrees, once the devices or tiers have changed, or of a device that was removed', async () => {
+    const a = await world(); a.relay.counts[a.dad] = 45; a.relay.rule.counters = false; a.x.catchUp.mockResolvedValue('partial');
+    a.x.lane.start(); await until(() => isRead(a.x)); expect(a.x.part.at(-1)).toEqual([a.dad]);
+    a.x.catchUp.mockResolvedValue('agreed'); await a.x.h.clock.advance(5 * 60_000 + 500); await until(() => a.x.caught.at(-1) === true); expect(a.x.part.at(-1)).toEqual([]);
+    const more = { [a.dad]: [0] }, saved = (scope?: string) => ({ ...a.relay.saved(), facts: Object.fromEntries(Object.entries(a.relay.saved().facts).map(([relay, cursor]) => [relay, { ...cursor, owed: more, ...(scope ? { scope } : {}) }])) });
+    const b = await world({ saved: saved() }); b.x.lane.start(); await until(() => isRead(b.x)); expect(b.x.part.at(-1)).toEqual([b.dad]);
+    const c = await world({ saved: saved('ab'.repeat(16)) }); c.x.lane.start(); await until(() => isRead(c.x)); expect(c.x.part.at(-1)).toEqual([]);
+    const d = await world({ saved: saved() }), snap = d.x.core.snapshot()!, binding = snap.ledger.devices.get(d.dad)!;
+    vi.spyOn(d.x.core, 'snapshot').mockReturnValue({ ...snap, ledger: Object.create(snap.ledger, { devices: { value: new Map([...snap.ledger.devices, [d.dad, { ...binding, cut: 1 } as never]]) } }) });
+    d.x.lane.start(); await until(() => isRead(d.x)); expect(d.x.part.at(-1)).toEqual([]);
+  });
+  it('nor is anything said to be missing that another relay gave', async () => {
+    const { relay, x, dad } = await world({ relayUrls: ['wss://one.example', 'wss://two.example'] }); relay.counts[dad] = 45; relay.rule.counters = false; x.catchUp.mockImplementation(async (index) => (index === 0 ? 'unsupported' : 'agreed'));
+    x.lane.start(); await until(() => isRead(x)); expect(x.part.at(-1)).toEqual([]);
+    const b = await world({ relayUrls: ['wss://one.example', 'wss://two.example'] }); Object.assign(b.relay.counts, { [b.dad]: 45, [b.sam]: 45 }); b.relay.rule.but = [b.dad, b.sam];
+    b.x.lane.start(); await until(() => isRead(b.x)); expect(b.x.part.at(-1)).toEqual([]);
+  });
+  it('a restore isn\'t told that such a relay was read through, but that it gave only part; one that gave it all is', async () => {
+    const a = await world({ restoring: true }); a.relay.counts[a.dad] = 45; a.relay.rule.counters = false;
+    a.x.lane.start(); await until(() => a.through.length > 0); expect(a.through.at(-1)).toMatchObject({ through: [], part: [expect.stringContaining('wss://')], more: false });
+    const b = await world({ restoring: true }); b.relay.counts[b.dad] = 45;
+    b.x.lane.start(); await until(() => b.through.length > 0); expect([b.through.at(-1), b.relay.has(b.dad)]).toMatchObject([{ through: [expect.stringContaining('wss://')], part: [] }, 45]);
+  });
+  it('nor is it told that before such a relay was read for the devices that hold now', async () => {
+    const { relay, x, dad, through } = await world({ restoring: true }), open = x.core.openFiniteFactReceive.bind(x.core); let wider = false; relay.counts[dad] = 45; relay.rule.counters = false;
+    vi.spyOn(x.core, 'openFiniteFactReceive').mockImplementation(async (input) => {
+      const got = await open(input); if (got.kind !== 'ready' || !wider) return got;
+      const { query } = got.operation, filter = { ...query.filter, authors: [...query.filter.authors, 'cc'.repeat(32)] };
+      return { kind: 'ready', operation: { ...got.operation, query: { ...query, filter }, ingest: got.operation.ingest.bind(got.operation), cancel: got.operation.cancel.bind(got.operation) } } as never;
+    });
+    const page = relay.paging.page; relay.paging.page = async (index, window, ...rest) => { const how = await page(index, window, ...rest); if (window.counters) wider = true; return how; };
+    x.lane.start(); await until(() => through.length > 1); expect(through.slice(0, 2)).toMatchObject([{ through: [], part: [], more: true }, { through: [], part: [expect.stringContaining('wss://')], more: false }]);
+  });
+  it('a cursor an older version saved is read again from the beginning, once', async () => {
+    const first = await world(), open = first.x.core.openFiniteFactReceive.bind(first.x.core); let before = ''; first.relay.counts[first.dad] = 45;
+    // What a cursor was read under, as an older version wrote it down: the devices and the tiers alone.
+    vi.spyOn(first.x.core, 'openFiniteFactReceive').mockImplementation(async (input) => { const got = await open(input); if (got.kind === 'ready') { const { authors, '#v': tiers } = got.operation.query.filter; before = createHash('sha256').update(JSON.stringify([[...authors].sort(), [...tiers].sort()])).digest('hex').slice(0, 32); } return got; });
+    first.x.lane.start(); await until(() => isRead(first.x));
+    const saved = first.relay.saved(), old = JSON.parse(JSON.stringify(saved)) as typeof saved; for (const cursor of Object.values(old.facts)) { cursor['since'] = AT + 40 * 86_400; cursor['scope'] = before; }
+    const b = await world({ saved: old }); b.relay.counts[b.dad] = 45; b.x.lane.start(); await until(() => isRead(b.x)); expect([b.relay.asked[0]!.since, b.relay.has(b.dad)]).toEqual([0, 45]);
+    const c = await world({ saved }); c.x.lane.start(); await until(() => isRead(c.x)); expect(c.relay.asked[0]!.since).toBe(AT - 86_400);
+  });
+  it('a relay that named more than was fetched is compared again while that gets less, and counts as read only then', async () => {
+    const x = await live(), left = [300, 172, 44], seen: boolean[] = [];
+    x.catchUp.mockImplementation(async (_index, _signal, named) => { seen.push(isRead(x)); const count = left.shift(); if (count === undefined) return 'agreed'; named?.(count); return 'partial'; });
+    x.lane.start(); await until(() => isRead(x)); expect([seen, x.caught]).toEqual([[false, false, false, false], [true]]);
+  });
+  it('and where it doesn\'t get less it is read by pages; where it still does after 8 times, it isn\'t read yet', async () => {
+    const a = await world(); a.x.catchUp.mockImplementation(async (_index, _signal, named) => { named?.(200); return 'partial'; });
+    a.x.lane.start(); await until(() => isRead(a.x)); expect([a.x.catchUp.mock.calls.length, a.relay.asked.length > 0]).toEqual([2, true]);
+    const b = await world(); let count = 1_000_000; b.x.catchUp.mockImplementation(async (_index, _signal, named) => { named?.(--count); return 'partial'; });
+    b.x.lane.start(); await until(() => b.x.caught.length === 1); expect([isRead(b.x), b.x.catchUp.mock.calls.length, b.relay.asked.length]).toEqual([false, 8, 0]);
+    const c = await world({ restoring: true }); c.x.catchUp.mockImplementation(async (_index, _signal, named) => { if (c.through.length > 0) return 'agreed'; named?.(--count); return 'partial'; }); // a restore reads on at once
+    c.x.lane.start(); await until(() => c.through.length > 0); expect(c.through[0]).toMatchObject({ through: [], part: [], reading: [expect.stringContaining('wss://')], more: true });
+  });
+});
+
+describe('notices of removals (spec 05 §6)', () => {
+  const ended = { kind: 'eose', hints: { finish: false, more: false, auth: false } } as const, isNotices = (query: SyncQuery) => query.filter.kinds[0] === 4470;
+  const removalOf = (x: Awaited<ReturnType<typeof live>>, who: 'mum' | 'dad' = 'mum') => x.h.s.fx.signAs(who, { kind: 4469, created_at: x.h.clock.nowSeconds(), tags: [['p', x.h.s.fx.devices.samPhone.pubkey], ['cut', '0'], ['app', 'fathom']], content: '' });
+  const noticeOf = (x: Awaited<ReturnType<typeof live>>, at: number) => sealRemovalNotice(removalOf(x), x.h.s.fx.familyId, x.h.s.fx.devices.dadPhone, at, insecureSeededRng('lane notice'));
+
+  it('has a standing subscription for them on each relay, with no start date, by every device of the record; what comes is kept', async () => {
+    const x = await live(); x.lane.start(); await until(() => x.noticeSubs.length === 1); const [sub] = x.noticeSubs;
+    expect(sub!.query).toEqual({ endpoint: RELAY, filter: { kinds: [4470], authors: x.core.noticeAuthors(0), limit: PAGE_LIMIT } }); expect(sub!.query.filter).not.toHaveProperty('since');
+    expect(await sub!.callbacks.batch(1, [JSON.stringify({ kind: 1 }), wireJson(noticeOf(x, 5))])).toBe('ack'); expect(x.core.keptRemovals()).toMatchObject([{ device: x.h.s.fx.devices.samPhone.pubkey }]);
+    // Opened again after it stopped, it still has no start date; and what becomes of it doesn't change how the relay is shown.
+    const shown = x.relays.length; sub!.end(stop({ kind: 'refused', reason: 'restricted' })); await turn(); expect(x.relays).toHaveLength(shown); await x.h.clock.advance(1_000); await until(() => x.noticeSubs.length === 2); expect(x.noticeSubs[1]!.query.filter).not.toHaveProperty('since');
+  });
+  it('reads them on every relay before any fact, from the beginning, at every pass', async () => {
+    const order: string[] = [], x = await live({ relayUrls: ['wss://a.example/', 'wss://b.example/'], async receive(query) { order.push(`${isNotices(query) ? 'notices' : query.filter.kinds[0]} ${query.endpoint}`); if (isNotices(query)) expect(query.filter).not.toHaveProperty('since'); return stop(ended); } });
+    x.catchUp.mockImplementation(async (index) => { order.push(`facts ${index}`); return 'agreed'; }); x.lane.start(); await until(() => x.caught.length === 1);
+    expect(order.map((what) => what.split(' ')[0])).toEqual(['notices', 'notices', 'facts', 'facts']);
+    order.splice(0); x.lane.nudge!(); await until(() => x.caught.length === 2); expect(order.map((what) => what.split(' ')[0])).toEqual(['notices', 'notices', 'facts', 'facts']);
+  });
+  it('leaves a relay that gives no answer to two questions, fifteen seconds each, and asks it after the facts the next time', async () => {
+    const order: string[] = [], x = await live({ async receive(query, _callbacks, signal) { if (!isNotices(query)) return stop(ended); order.push('notices'); return await new Promise((yes) => signal.addEventListener('abort', () => yes(stop({ kind: 'unavailable', reason: 'cancelled' })), { once: true })); } });
+    x.catchUp.mockImplementation(async () => { order.push('facts'); return 'agreed'; }); x.lane.start(); await until(() => order.length === 1); await turn(); expect(order).toEqual(['notices']);
+    await x.h.clock.advance(NOTICE_PAGE_MS); await until(() => order.length === 2); await turn(); expect(order).toEqual(['notices', 'notices']);
+    await x.h.clock.advance(NOTICE_PAGE_MS); await until(() => x.caught.length === 1); expect(order).toEqual(['notices', 'notices', 'facts']);
+    x.lane.nudge!(); await until(() => order.length === 5); expect(order.slice(3)).toEqual(['facts', 'notices']); await x.h.clock.advance(NOTICE_PAGE_MS); await until(() => x.caught.length === 2);
+  });
+  it('waits for its turn where another read has the pool\'s only place', async () => {
+    let busy = 2; const x = await live({ async receive(query) { return isNotices(query) && busy-- > 0 ? stop({ kind: 'unavailable', reason: 'busy' }) : stop(ended); } });
+    x.lane.start(); for (let n = 0; n < 4 && x.caught.length === 0; n++) { await turn(); await x.h.clock.advance(500); } await until(() => x.caught.length === 1); expect(busy).toBeLessThan(0);
+  });
+  it('sends one of its own again, once, that the relay took and has lost', async () => {
+    let held: string[] = []; const x = await live({ realDevice: true, async receive(query, callbacks) { if (isNotices(query) && held.length) await callbacks.batch(1, held); return stop(ended); } }), again = vi.spyOn(x.core, 'offerNoticesAgain');
+    await x.core.keepRemovals([{ event: removalOf(x), from: x.session.profile.device }]); const own = (await x.h.stores.mum.events()).find((row) => row.kind === 4470)!; held = [own.wire];
+    x.lane.start(); await until(() => x.caught.length === 1); expect(again.mock.calls).toEqual([[RELAY, new Set([own.id])]]); x.lane.nudge!(); await until(() => x.caught.length === 2); expect(again).toHaveBeenCalledTimes(1);
+  });
+  it('offers a key message laid by here again as soon as a notice makes a removal hold (04 §5)', async () => {
+    const x = await live(); x.lane.start(); await until(() => x.subs.length === 2 && x.noticeSubs.length === 1 && x.caught.length === 1); await turn();
+    vi.spyOn(x.core, 'acceptDeviceRecordEnvelope').mockResolvedValue({ kind: 'refused', reason: 'unsupported-inner' });
+    const epoch = vi.spyOn(x.core, 'acceptDeviceEpochEnvelope').mockResolvedValue({ kind: 'held', reason: 'missing-proof' }), laidBy = vi.spyOn(x.core, 'heldKeyMessages'), original = x.core.snapshot()!, snapshot = vi.spyOn(x.core, 'snapshot');
+    await x.subs.find((sub) => sub.query.filter.kinds[0] === 1059)!.callbacks.batch(1, [JSON.stringify({ kind: 1059, created_at: 1 })]);
+    // Changes that alter nothing about who is removed: offered eight times, then no more.
+    for (let i = 0; i < 10; i++) { snapshot.mockReturnValue({ ...original }); x.lane.changed(); await turn(); await turn(); }
+    snapshot.mockRestore(); x.lane.changed(); await turn(); await turn(); expect(epoch).toHaveBeenCalledTimes(8); laidBy.mockClear();
+    expect(await x.noticeSubs[0]!.callbacks.batch(1, [wireJson(noticeOf(x, 5))])).toBe('ack'); x.lane.changed(); await until(() => epoch.mock.calls.length === 9); expect(laidBy).toHaveBeenCalled();
+  });
+  it('asks again, and subscribes again, as soon as another device is to be asked for', async () => {
+    const x = await live(), more = ['ab'.repeat(32)]; x.lane.start(); await until(() => x.noticeSubs.length === 1 && x.caught.length === 1); const before = x.core.noticeAuthors(0);
+    vi.spyOn(x.core, 'noticeAuthors').mockImplementation(() => [...before, ...more]); x.lane.changed(); await until(() => x.noticeSubs.length === 2 && x.caught.length === 2);
+    expect(x.noticeSubs[1]!.query.filter).toMatchObject({ authors: [...before, ...more] });
+  });
+});
+
+describe('whether everybody\'s notices are read, asked as things stand (spec 04 §5)', () => {
+  const ended = { kind: 'eose', hints: { finish: false, more: false, auth: false } } as const, SECOND = 'wss://second.example', T = 'ab'.repeat(32), waitingKey = (n: number) => (n + 1).toString(16).padStart(64, '0');
+  type Ask = { endpoint: string; authors: readonly string[] };
+  /** Relays that hold no notices, but answer as `how` says; what they were asked is in `asked`. */
+  async function reading(how: (ask: Ask, signal: AbortSignal) => FiniteFactReceiveSummary['stop'] | undefined | Promise<FiniteFactReceiveSummary['stop'] | undefined>, o: { relayUrls?: readonly string[]; saved?: unknown; device?: true; page?: NonNullable<LiveLanePorts['paging']>['page'] } = {}) {
+    const asked: Ask[] = []; let kept: unknown = o.saved ?? null;
+    const x = await live({ relayUrls: o.relayUrls ?? [RELAY], ...(o.device ? { realDevice: true } : {}), paging: { page: o.page ?? (async () => 'read'), progress: { read: async () => kept, write: async (value) => { kept = JSON.parse(JSON.stringify(value)); } } },
+      async receive(query, _callbacks, signal) { if (query.filter.kinds[0] !== 4470) return stop(ended); const ask = { endpoint: query.endpoint, authors: (query.filter as { authors: readonly string[] }).authors }; asked.push(ask); return stop(await how(ask, signal) ?? ended); } });
+    return { ...x, asked, saved: () => kept as { notices?: Record<string, Record<string, unknown>> }, says: () => x.lane.notices!(), isRead: () => x.lane.notices!().read };
+  }
+  const silent = (signal: AbortSignal) => new Promise<FiniteFactReceiveSummary['stop']>((yes) => signal.addEventListener('abort', () => yes({ kind: 'unavailable', reason: 'cancelled' }), { once: true }));
+  /** The next look, a minute on. */
+  const pass = async (x: Omit<Awaited<ReturnType<typeof live>>, 'read'>) => { const n = x.caught.length; await step(x, 60_500); for (let k = 0; k < 40 && x.caught.length <= n; k++) await step(x, 15_000); };
+
+  it('holds once each device\'s came to an end on each relay; a device or a relay that came since is read first', async () => {
+    let hold: ReturnType<typeof deferred<void>> | null = null; const x = await reading(async ({ endpoint }) => { if (hold && endpoint === SECOND) await hold.promise; return undefined; });
+    expect(x.isRead()).toBe(false); x.lane.start(); await until(() => x.caught.length === 1); expect(x.says()).toEqual({ read: true, behind: [] });
+    // At once, before the lane is told of anything.
+    const before = x.core.noticeAuthors(), more = vi.spyOn(x.core, 'noticeAuthors').mockImplementation(() => [...before, T]); expect(x.isRead()).toBe(false);
+    x.lane.changed(); await until(() => x.caught.length === 2); expect(x.isRead()).toBe(true); more.mockRestore();
+    hold = deferred<void>(); await x.h.relays(x.core, [RELAY, SECOND]); expect(x.isRead()).toBe(false); x.lane.changed(); await until(() => x.asked.some(({ endpoint }) => endpoint === SECOND)); await turn(); expect(x.isRead()).toBe(false);
+    hold.resolve(); await until(() => x.caught.length === 3); expect(x.isRead()).toBe(true);
+    await x.lane.close(); expect(x.isRead()).toBe(false);
+  });
+  it('starts again once every relay was lost', async () => {
+    let up = true; const x = await reading((_ask, signal) => up ? undefined : silent(signal)); x.lane.start(); await until(() => x.caught.length === 1 && factsOf(x).length === 1); expect(x.isRead()).toBe(true);
+    up = false; factsOf(x)[0]!.end(stop({ kind: 'error', code: 'connection' })); await turn(); expect(x.isRead()).toBe(false);
+  });
+  it('one device\'s notice that no page can hold keeps nobody else\'s from being read; that device is named and gets no keys', async () => {
+    let odd = ''; const x = await reading(({ authors }) => authors.includes(odd) ? { kind: 'error', code: 'protocol' } : undefined, { device: true }); odd = x.h.s.fx.devices.samPhone.pubkey;
+    x.lane.start(); await until(() => x.caught.length === 1); expect(x.says()).toEqual({ read: true, behind: [odd] }); expect(x.behind.at(-1)).toEqual([odd]);
+    expect(x.asked.slice(0, 2).map(({ authors }) => authors)).toEqual([x.core.noticeAuthors(0), [x.session.profile.device]]);
+  });
+  it('one whose notices have no end is known for that a day long, also after the app was closed before it came to any fact', async () => {
+    let odd = ''; const how = ({ authors }: Ask) => authors.includes(odd) ? { kind: 'error', code: 'protocol' } as const : undefined, first = await reading(how, { device: true }), held = deferred<CatchUpVerdict>(); odd = first.h.s.fx.devices.samPhone.pubkey;
+    first.catchUp.mockImplementation(() => held.promise); first.lane.start(); await until(() => first.catchUp.mock.calls.length === 1); expect(first.saved().notices).toEqual({ [RELAY]: { [odd]: { since: 0, rounds: 10, long: first.h.clock.nowSeconds() } } }); held.resolve('skipped'); await first.lane.close();
+    const again = await reading(how, { device: true, saved: first.saved() }); again.lane.start(); await until(() => again.caught.length === 1); expect(again.says()).toEqual({ read: true, behind: [odd] }); expect(again.asked[0]!.authors).not.toContain(odd); expect(again.asked).toHaveLength(3);
+  });
+  it('waits for a relay that gives facts but takes no question for notices, ten passes long; then it is left out and named, and for a day at once, also after the app was closed', async () => {
+    const no = () => ({ kind: 'refused', reason: 'blocked' }) as const, x = await reading(no); x.lane.start(); await until(() => x.caught.length === 1); const named = () => x.checks.at(-1) as { noNotices?: boolean };
+    for (let n = 1; n < 10; n++) { expect([n, x.isRead(), named().noNotices]).toEqual([n, false, undefined]); await pass(x); }
+    expect(x.caught).toHaveLength(10); expect(x.isRead()).toBe(true); expect(named().noNotices).toBe(true); expect(x.read.at(-1)).not.toBeNull(); await x.lane.close();
+    const again = await reading(no, { saved: x.saved() }); again.lane.start(); await until(() => again.caught.length === 1); expect(again.isRead()).toBe(true); expect(again.checks.at(-1)).toMatchObject({ noNotices: true });
+    // One that takes the question the next time counts again at once.
+    const back = await reading(() => undefined, { saved: x.saved() }); back.lane.start(); expect(back.isRead()).toBe(false); await until(() => back.caught.length === 1); expect(back.isRead()).toBe(true); expect(back.checks.at(-1)).not.toHaveProperty('noNotices');
+    // And it is waited for ten passes again, should it fail once more.
+    expect(back.saved()).not.toHaveProperty('mute'); await back.lane.close(); const later = await reading(no, { saved: back.saved() }); later.lane.start(); await until(() => later.caught.length === 1); expect(later.isRead()).toBe(false);
+  });
+  it('leaves out at once one that gives neither facts nor notices, beside one that answers; with facts and no notices it is waited for there too', async () => {
+    for (const facts of ['skipped', 'agreed'] as const) {
+      const x = await reading(({ endpoint }) => endpoint === SECOND ? { kind: 'error', code: 'connection' } : undefined, { relayUrls: [RELAY, SECOND] }); x.catchUp.mockImplementation(async (index) => index === 1 ? facts : 'agreed');
+      x.lane.start(); await until(() => x.caught.length === 1); expect(x.isRead()).toBe(facts === 'skipped'); expect(x.read.at(-1)).not.toBeNull();
+    }
+  });
+  it('waits for one that fails while it hasn\'t been asked for facts yet, or is still giving them, however long that takes', async () => {
+    const fails = ({ endpoint }: Ask) => endpoint === SECOND ? { kind: 'error', code: 'connection' } as const : undefined, o = { relayUrls: [RELAY, SECOND] };
+    // The other relay's facts take long; this one's turn comes after.
+    const held = deferred<CatchUpVerdict>(), x = await reading(fails, o), at = [RELAY, SECOND].sort().indexOf(RELAY); x.catchUp.mockImplementation((index) => index === at ? held.promise : Promise.resolve('skipped'));
+    x.lane.start(); await until(() => x.catchUp.mock.calls.length === 1); expect(x.catchUp.mock.calls[0]![0]).toBe(at); await step(x, 90_000); expect(x.isRead()).toBe(false);
+    held.resolve('agreed'); await until(() => x.caught.length === 1); expect(x.isRead()).toBe(true);
+    // A page of facts came, and the next takes long.
+    const next = deferred<null>(), y = await reading(fails, { ...o, page: async (_index, _span, observe) => { if (y.pages++ > 0) return next.promise; observe([JSON.stringify({ id: 'ab'.repeat(32), created_at: y.h.clock.nowSeconds() - 5 })]); return 'read'; } }).then((made) => Object.assign(made, { pages: 0 }));
+    y.catchUp.mockImplementation(async (index) => index === at ? 'agreed' : 'unsupported'); y.lane.start(); await until(() => y.pages === 2); await step(y, 90_000); expect(y.isRead()).toBe(false); next.resolve(null); await until(() => y.caught.length === 1); expect(y.isRead()).toBe(false);
+  });
+  it('the rounds of one without an end add up over openings too short for ten of them', async () => {
+    let saved: unknown = null, openings = 0, first = 0; const day = async (): Promise<boolean> => {
+      let odd = ''; const x = await reading(async ({ authors }) => { if (!authors.includes(odd)) return undefined; await x.h.clock.advance(14_000); return { kind: 'error', code: 'protocol' }; }, { device: true, ...(saved ? { saved } : {}) }); odd = x.h.s.fx.devices.samPhone.pubkey;
+      x.lane.start(); await until(() => x.caught.length === 1); saved = x.saved(); openings++; if (openings === 1) first = (x.saved().notices![RELAY]![odd] as { rounds: number }).rounds; const { read, behind } = x.says(); await x.lane.close(); return read && behind[0] === odd;
+    };
+    expect(await day()).toBe(false); expect(first).toBeGreaterThan(0); expect(first).toBeLessThan(10); while (openings < 5 && !(await day())); expect(openings).toBeGreaterThan(1); expect(openings).toBeLessThan(5);
+  });
+  it('one that is down for long isn\'t taken for one that gives no notices', async () => {
+    const x = await reading(({ endpoint }) => endpoint === SECOND ? { kind: 'error', code: 'connection' } : undefined, { relayUrls: [RELAY, SECOND] }), at = [RELAY, SECOND].sort().indexOf(SECOND); x.catchUp.mockImplementation(async (index) => index === at ? 'skipped' : 'agreed');
+    x.lane.start(); await until(() => x.caught.length === 1); for (let n = 0; n < 11; n++) await pass(x);
+    expect(x.asked.filter(({ endpoint }) => endpoint === SECOND).length).toBeGreaterThan(10); expect(x.checks.some((check) => (check as { noNotices?: boolean }).noNotices)).toBe(false); expect(x.saved()).not.toHaveProperty('mute');
+  });
+  it('a relay the family dropped and took back is read again first', async () => {
+    let hold: ReturnType<typeof deferred<void>> | null = null; const x = await reading(async ({ endpoint }) => { if (hold && endpoint === SECOND) await hold.promise; return undefined; }, { relayUrls: [RELAY, SECOND] });
+    x.lane.start(); await until(() => x.caught.length === 1); expect(x.isRead()).toBe(true); await x.h.relays(x.core, [RELAY]); x.lane.changed(); await until(() => x.caught.length === 2); expect(x.isRead()).toBe(true);
+    hold = deferred<void>(); const n = x.asked.length; await x.h.relays(x.core, [RELAY, SECOND]); x.lane.changed(); await until(() => x.asked.slice(n).some(({ endpoint }) => endpoint === SECOND)); await turn(); expect(x.isRead()).toBe(false);
+    hold.resolve(); await until(() => x.caught.length === 3); expect(x.isRead()).toBe(true);
+  });
+  it('what a question brings that was put before every relay was lost doesn\'t count after', async () => {
+    const later: ReturnType<typeof deferred<void>>[] = []; let first = true; const x = await reading(async () => { if (first) return undefined; const answer = deferred<void>(); later.push(answer); await answer.promise; return undefined; });
+    x.lane.start(); await until(() => x.caught.length === 1 && factsOf(x).length === 1); expect(x.isRead()).toBe(true); first = false; x.lane.nudge!(); await until(() => later.length === 1);
+    factsOf(x)[0]!.end(stop({ kind: 'error', code: 'connection' })); await until(() => !x.isRead()); later[0]!.resolve(); for (let n = 0; n < 5; n++) await turn(); expect(x.isRead()).toBe(false); for (const answer of later) answer.resolve(); first = true;
+  });
+  it('this device\'s own notices never hold it up', async () => {
+    const x = await reading(() => undefined, { device: true }), all = x.core.noticeAuthors(), some = vi.spyOn(x.core, 'noticeAuthors').mockImplementation(() => all.filter((author) => author !== x.session.profile.device));
+    x.lane.start(); await until(() => x.caught.length === 1); some.mockRestore(); expect(x.core.noticeAuthors()).toContain(x.session.profile.device); expect(x.says()).toEqual({ read: true, behind: [] });
+  });
+  it('one failed question lets nothing out: a pass later the notice is there, read before anything counts as read', async () => {
+    let up = false; const x = await reading(() => up ? undefined : { kind: 'error', code: 'connection' }); x.lane.start(); await until(() => x.caught.length === 1); expect(x.isRead()).toBe(false); expect(x.read.at(-1)).not.toBeNull();
+    up = true; await pass(x); expect(x.isRead()).toBe(true); expect(x.saved()).not.toHaveProperty('mute');
+  });
+  it('a relay not asked for want of a free place is still to be asked', async () => {
+    const x = await reading(() => ({ kind: 'unavailable', reason: 'busy' })); x.lane.start(); for (let n = 0; n < 40 && x.caught.length === 0; n++) await step(x, 500);
+    expect(x.caught).toHaveLength(1); expect(x.isRead()).toBe(false); for (let n = 0; n < 2; n++) await pass(x); expect(x.isRead()).toBe(false);
+  });
+  it('one that stops midway is asked again: what it hadn\'t given yet isn\'t taken for read', async () => {
+    let n = 0; const x = await reading(({ authors }) => authors.length > 1 || n++ > 0 ? { kind: 'error', code: 'connection' } : undefined); x.lane.start(); await until(() => x.caught.length === 1);
+    expect(x.isRead()).toBe(false); expect(x.asked.length).toBeGreaterThan(2);
+  });
+  it('the keys of waiting hellos are all read once since the opening, then a few in each pass', async () => {
+    const x = await reading(() => undefined), base = x.core.noticeAuthors(), many = Array.from({ length: 40 }, (_, n) => waitingKey(n));
+    vi.spyOn(x.core, 'noticeAuthors').mockImplementation((turn) => turn === undefined ? [...base, ...many] : [...base, ...many.slice(turn % 3 * 16, turn % 3 * 16 + 16)]);
+    x.lane.start(); await until(() => x.caught.length === 1); expect(x.isRead()).toBe(true); const first = x.asked.splice(0); expect(new Set(first.flatMap(({ authors }) => authors)).size).toBe(base.length + 40); expect(first.map(({ authors }) => authors.length)).toEqual([base.length + 16, 16, 8]);
+    x.lane.nudge!(); await until(() => x.caught.length === 2); expect(x.asked.map(({ authors }) => authors.length)).toEqual([base.length + 16]);
+  });
+  it('looks again after a minute, not after five, while they are not read', async () => {
+    const x = await reading(() => ({ kind: 'unavailable', reason: 'busy' })); x.lane.start(); for (let n = 0; n < 40 && x.caught.length === 0; n++) await step(x, 500);
+    expect(x.ports.factsRead).toBeTypeOf('function'); expect(x.isRead()).toBe(false); const before = x.asked.length; await step(x, 60_500); expect(x.asked.length).toBeGreaterThan(before);
+  });
 });

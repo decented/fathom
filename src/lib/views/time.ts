@@ -25,11 +25,16 @@ function formatterFor(tz: string): Intl.DateTimeFormat | null {
   }
 }
 
-/** Wall date `YYYY-MM-DD` and time `HH:MM` of an instant in `tz`; an unknown zone name falls back to `fallbackTz`, then UTC. */
+// 0001-01-02 and 9999-12-30, both 00:00 UTC: a day inside the years 0001..9999, so no zone's offset carries a wall date out of them.
+const MIN_SEC = -62_135_510_400;
+const MAX_SEC = 253_402_128_000;
+
+/** Wall date `YYYY-MM-DD` and time `HH:MM` of an instant in `tz`; an unknown zone name falls back to `fallbackTz`, then UTC. Never throws: a signed
+ * `created_at` can be any whole number (spec 05 §3), so an instant outside the years 0001..9999 shows as the nearest one inside (NaN as 0). */
 export function localParts(sec: number, tz: string, fallbackTz = 'UTC'): { date: string; time: string } {
   const f = formatterFor(tz) ?? formatterFor(fallbackTz) ?? formatterFor('UTC')!;
   const get: Record<string, string> = {};
-  for (const p of f.formatToParts(new Date(sec * 1000))) get[p.type] = p.value;
+  for (const p of f.formatToParts(new Date(Math.min(MAX_SEC, Math.max(MIN_SEC, sec || 0)) * 1000))) get[p.type] = p.value;
   return { date: `${get.year!.padStart(4, '0')}-${get.month}-${get.day}`, time: `${get.hour}:${get.minute}` };
 }
 

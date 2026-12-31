@@ -51,6 +51,23 @@ it.each(['null', 'array', 'missing', 'false', 'truthy', 'inherited', 'extra', 's
   expect(f.h.attachments).toEqual([]); expect(f.h.sends).toEqual([]);
 });
 
+it('an upload slot another upload has is no answer from the server: not an error, no receipt and no back-off', async () => {
+  const f = await runtimeMediaFixture(cleanup), core = f.session.fathom(), before = await f.h.stores.mum.outbox(), configuration = (await core.outbox().read()).configuration;
+  f.h.setSend(async () => ({ kind: 'error', code: 'upload-slot-busy' }));
+  const operation = f.session.repairMedia({ expectedRecord: core.snapshot()!.ledger.record.eventId, configurationRevision: configuration.revision,
+    endpoint: MEDIA, sha256: f.media.sha256Hex, publishHeldMediaCiphertext: true });
+  expect(await operation.result).toMatchObject({ kind: 'finished', progress: { attempted: 1, errors: 0, unavailable: 1, ignored: 1 } }); await operation.settled;
+  expect(await f.h.stores.mum.outbox()).toEqual(before);
+});
+
+it('says which status a server refused an upload with', async () => {
+  const f = await runtimeMediaFixture(cleanup), core = f.session.fathom(), configuration = (await core.outbox().read()).configuration;
+  f.h.setSend(async () => ({ kind: 'refused', note: 'Upload refused (HTTP 413)' }));
+  const operation = f.session.repairMedia({ expectedRecord: core.snapshot()!.ledger.record.eventId, configurationRevision: configuration.revision,
+    endpoint: MEDIA, sha256: f.media.sha256Hex, publishHeldMediaCiphertext: true });
+  expect(await operation.result).toMatchObject({ kind: 'finished', httpStatus: 413, progress: { refused: 1, applied: 1 } }); await operation.settled;
+});
+
 it('does not let explicit repair permission replace the media consent', async () => {
   const f = await runtimeMediaFixture(cleanup, 'mum', { recordMediaConsent: false }), core = f.session.fathom(), configuration = (await core.outbox().read()).configuration;
   const bytes = vi.spyOn(f.h.stores.mum, 'blob'), sign = vi.spyOn(core, 'authenticateBlobUpload');

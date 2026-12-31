@@ -5,7 +5,9 @@
   import type { Clock } from '../../core/ports';
   import { t } from '../t';
   import { focusOnMount } from './focus';
+  import { createCodeClock } from './code-clock';
   import { watchHidden } from './hidden-pause';
+  import { screenAwake } from './screen-awake.svelte';
   import { holdSecureScreen } from './secure-screen';
   import type { createDeviceSetupCameraTarget, createDeviceSetupTargetContinuation } from './device-setup-target.svelte';
   import { helloFailureMessage, helloThrew, latchedMessage, targetHeldMessage } from './device-setup-held';
@@ -40,10 +42,12 @@
   // leaves `held` a tick after the press. Once the scan runs its own phase keeps the preview, and the sign-in and words screens must not show it.
   let starting = $state(false);
   $effect(() => { if (starting && view.phase !== 'idle' && view.phase !== 'held') starting = false; });
+  // The preview is shown from the moment the camera plays, and only while it scans.
+  let playing = $state(false);
   let hint = $state<ScanHintStage>('none'), scanHint: ScanHint | null = null;
   // A QR the scan cannot use (someone else's, the other kind's) is said once, plainly, and the scan carries on; it clears by itself and when the scan ends.
   let unusable = $state(false), scanNotice: ScanNotice | null = null;
-  $effect(() => { if (view.phase !== 'camera') { scanHint?.reset(); scanNotice?.clear(); } });
+  $effect(() => { if (view.phase !== 'camera') { playing = false; scanHint?.reset(); scanNotice?.clear(); } });
   // A code that read but is dead (past its ten minutes) ends the scan and says so, not that setup has paused.
   const expired = $derived(view.error === 'expired' || view.pending?.held === 'expired');
   // Any other reason the core held for says its own cause and whether starting again can help; a failure with no reason says the general pause.
@@ -53,12 +57,15 @@
   // works, Back included, until the page is loaded again. The frame draws Reload in place of Back; this screen says so and draws nothing that cannot work. `view` is read so a change of state re-reads it.
   const stuck = $derived.by(() => { void view; return controller.stuck; });
   // Spec 02 §3: while the page is hidden no words or code are drawn and the set-up goes on; past the limit it ends. The camera stops by itself (its frame owner).
-  let paused = $state(false), timedOut = $state(false), hiddenWatch: ReturnType<typeof watchHidden> | null = null;
+  let paused = $state(false), timedOut = $state(false), ranOut = $state(false), hiddenWatch: ReturnType<typeof watchHidden> | null = null;
   // The sign-in step is not limited (02 §3): the 2 minutes start when the words or the input first exist while hidden.
   $effect(() => { if (view.dialogue || view.input) hiddenWatch?.arm(); });
   // Spec 05 §6 busy (M4 task 6): the hello's send waits while another tab or window is syncing.
   let waiting = $state(setupNetworkWaiting());
   const busy = $derived(['camera', 'sign-in', 'receiving', 'closing'].includes(view.phase));
+  // Spec 02 §3: while a step runs the display stays on, so a wait longer than the phone's screen time-out does not hide the page and end it. Where it can't be kept on, the person is asked to.
+  const awake = screenAwake(), running = $derived(starting || !!view.dialogue || ['camera', 'sign-in', 'receiving'].includes(view.phase));
+  $effect(() => { if (!running) return; return awake.hold(); });
   async function run(): Promise<void> {
     starting = true; cameraRefused = false;
     try {
@@ -108,18 +115,15 @@
     const owned = controller;
     scanHint = createScanHint(timers, stage => { hint = stage; });
     scanNotice = createScanNotice(timers, visible => { unusable = visible; });
-    let alive = true, cancel = (): void => {}, highWater: number | null = null;
+    let alive = true, cancel = (): void => {}; const codeClock = createCodeClock(clock);
     const unwait = onSetupNetworkWaiting(value => { if (alive) waiting = value; });
     const stop = (): void => { void owned.close().catch(() => { if (alive) failed = true; }); };
     const poll = (): void => {
       if (!alive) return;
       const dialogue = owned.state.dialogue;
       if (dialogue) {
-        try {
-          const now = clock.nowSeconds();
-          if (!Number.isSafeInteger(now) || highWater !== null && now < highWater || now >= dialogue.expiresAt) stop();
-          else highWater = now;
-        } catch { stop(); }
+        const time = codeClock.read(dialogue.expiresAt);
+        if (time !== 'live') { ranOut = time === 'ran-out'; stop(); }
       }
       cancel = timers.schedule(1000, poll);
     };
@@ -138,17 +142,18 @@
 
 <section class="setup-page" aria-labelledby="device-setup-target-title">
   <h1 id="device-setup-target-title" tabindex="-1" use:focusOnMount>{t('setup.device.target.title')}</h1>
+  {#if running && awake.unavailable}<p role="status">{t('setup.device.keepScreenOn')}</p>{/if}
   {#if stuck}
-    <p class="problem" role="alert">{t(latchedMessage(view.error))}</p>
+    <p class="problem" role="alert">{t(latchedMessage(view.error, 'target'))}</p>
   {:else}
   {#if scanPreviewShown(view.phase, cameraRefused, starting)}
     <p>{t(entry.kind === 'camera' ? 'setup.device.target.scanBody' : 'setup.device.target.continueBody')}</p>
     {#if entry.kind === 'camera'}
       <!-- svelte-ignore a11y_media_has_caption (silent live camera preview has no audio) -->
-      <video class="camera-preview" bind:this={video} muted playsinline aria-label={t('setup.device.target.cameraLabel')} onplaying={() => { if (view.phase === 'camera') scanHint?.playing(); }}></video>
+      <video class="camera-preview" class:waiting={!playing} bind:this={video} muted playsinline aria-label={t('setup.device.target.cameraLabel')} onplaying={() => { if (view.phase === 'camera') { playing = true; scanHint?.playing(); } }}></video>
     {/if}
     {#if !busy && !starting}
-      <button type="button" class="primary" onclick={() => void run()}>{t(cameraRefused ? 'common.retry' : entry.kind === 'camera' ? 'setup.device.target.scan' : 'common.continue')}</button>
+      <div class="actions"><button type="button" class="primary" onclick={() => void run()}>{t(cameraRefused ? 'common.retry' : entry.kind === 'camera' ? 'setup.device.target.scan' : 'common.continue')}</button></div>
     {/if}
   {/if}
   {#if view.uri && !paused}
@@ -182,20 +187,23 @@
   {:else if pauseShown(view.phase, !!view.pending?.held, failed, starting)}
     <p class="problem" role="alert">{t(heldKey ?? 'setup.device.held')}</p>
   {:else if view.phase === 'closed'}
-    <p role="status">{t('setup.device.target.closed')}</p>
+    <p role="status">{t(ranOut ? 'setup.device.target.ranOut' : 'setup.device.target.closed')}</p>
   {/if}
   {#if view.input?.result?.kind === 'stored'}<p id="device-setup-target-input" role="status">{t('setup.device.input.saved')}</p>
     <!-- Where setup data is saved, before Continue, and nowhere later (02 §3): nothing on this device sees when the other one has finished, so it is said once, here. Not once the step has held or is closing. -->
     {#if view.phase !== 'held' && view.phase !== 'closing' && view.phase !== 'closed' && !view.pending?.held}<p id="device-setup-more-on-the-way">{t('setup.device.moreOnTheWay')}</p>{/if}
   {:else if view.input?.result?.kind === 'waiting'}<p id="device-setup-target-input" role="status">{t('setup.device.input.waiting')}</p>{/if}
-  {#if view.input?.result?.kind === 'stored' && view.phase === 'pending' && view.pending && oncontinue}
-    <button type="button" class="primary" onclick={() => void carryOn()}>{t('common.continue')}</button>
-  {/if}
-  {#if controller.inputAvailable && view.phase === 'pending' && view.pending?.hello === 'staged' && view.pending.held === null}
-    <button type="button" disabled={busy || helloBusy} onclick={() => void receive()}>{t('setup.device.input.receive')}</button>
-  {/if}
-  {#if view.phase !== 'closed'}
-    <button type="button" disabled={view.phase === 'closing'} onclick={() => void close()}>{t('common.cancel')}</button>
+  <!-- Before anything has begun there is nothing to cancel: the frame's Back is the one way to leave. -->
+  {#if view.phase !== 'idle' && view.phase !== 'closed'}
+    <div class="actions">
+      {#if view.input?.result?.kind === 'stored' && view.phase === 'pending' && view.pending && oncontinue}
+        <button type="button" class="primary" onclick={() => void carryOn()}>{t('common.continue')}</button>
+      {/if}
+      {#if controller.inputAvailable && view.phase === 'pending' && view.pending?.hello === 'staged' && view.pending.held === null}
+        <button type="button" disabled={busy || helloBusy} onclick={() => void receive()}>{t('setup.device.input.receive')}</button>
+      {/if}
+      <button type="button" disabled={view.phase === 'closing'} onclick={() => void close()}>{t('common.cancel')}</button>
+    </div>
   {/if}
   {/if}
 </section>

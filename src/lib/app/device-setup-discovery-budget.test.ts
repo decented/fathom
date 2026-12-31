@@ -62,7 +62,7 @@ async function phase(h: Awaited<ReturnType<typeof harness>>, target: 'installing
     } finally { scope.cancel(); await reads.drain(); vault.wipe(); for (const item of loaded) for (const entry of item.journals) for (const bytes of entry.proofs.values()) bytes.fill(0); }
   } }); h.get.mockClear();
 }
-it('charges cold discovery hint parsing and completed raw floors to the SAME exact image budget', async () => {
+it('charges cold discovery hint parsing and completed raw floors to the SAME exact budget as the keys and journals', async () => {
   const h = await harness(); await phase(h, 'completed'); const image = await h.capture(), actual = metadataModule.createDeviceSetupMetadata; let opened = 0;
   vi.spyOn(metadataModule, 'createDeviceSetupMetadata').mockImplementation(args => {
     const codec = actual(args), meter = (charge?: (bytes: number) => void) => (bytes: number) => { opened += bytes; charge?.(bytes); };
@@ -73,11 +73,14 @@ it('charges cold discovery hint parsing and completed raw floors to the SAME exa
   const floorBytes = image.stores.meta!.filter(cell => cell.key !== META.schema && !(cell.key as string).startsWith(DEVICE_SETUP_META_PREFIX)).reduce((sum, cell) => sum + wireBytes(cell.key as string) + wireBytes(cell.value as string), 0);
   expect(floorBytes).toBeGreaterThan(0);
   const { reservation: original, ...expected } = h.expected; expect(original).toHaveLength(32);
-  await expect(withDiscoveredDeviceSetupRemovalCapture({ image, source: h.source, names: [...h.values.keys()].sort(), expected, check() {}, async work(value) {
-    expect(value.phase.phase).toBe('completed'); expect(opened).toBeGreaterThan(0);
-    value.charge(8 * 1024 * 1024 - sourceBytes - nameBytes - opened - floorBytes - h.values.get(DEVICE_SETUP_TARGET_BOOTSTRAP_KEY)!.byteLength);
-    expect(() => value.charge(1)).toThrow();
-  } })).rejects.toMatchObject({ reason: 'scope-too-large' });
+  const run = (work: () => void) => withDiscoveredDeviceSetupRemovalCapture({ image, source: h.source, names: [...h.values.keys()].sort(), expected, check() {}, async work(value) {
+    expect(value.phase.phase).toBe('completed'); expect(opened).toBeGreaterThan(0); work();
+  } });
+  await expect(run(() => {})).resolves.toBeUndefined();
+  const room = 8 * 1024 * 1024 - sourceBytes - nameBytes - opened - floorBytes - h.values.get(DEVICE_SETUP_TARGET_BOOTSTRAP_KEY)!.byteLength, signer = h.values.get('signer')!;
+  const padded = (extra: number) => utf8('bunker://' + 'a'.repeat(signer.byteLength + extra - 9));
+  h.values.set('signer', padded(room)); await expect(run(() => {})).resolves.toBeUndefined();
+  h.values.set('signer', padded(room + 1)); const work = vi.fn(); await expect(run(work)).rejects.toMatchObject({ reason: 'scope-too-large' }); expect(work).not.toHaveBeenCalled();
 });
 
 it('cold discovery opens each original protected value once and wipes every handed-out copy', async () => {

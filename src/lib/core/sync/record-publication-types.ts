@@ -13,6 +13,8 @@ export type RecordPublicationRefusal = RecordFanoutRefusal
   | 'authority-unavailable' | 'unsupported-purpose' | 'recipient-not-ready' | 'invalid-configuration'
   /** An epoch wrap's proof is held by what this device has not caught up with (04 §6, 02 §3): nothing is wrong with the wrap. */
   | 'state-not-ready'
+  /** This device holds more than an epoch wrap's proof takes in: no epoch wrap can be proved here until it holds less. */
+  | 'scope-too-large'
   /** Never this wrap's to publish again: staged for an older record version, a re-root's root a later one replaced, or a re-root wrap whose recipient is gone for
    * good. `retireSuperseded` drops its queue row. */
   | 'superseded';

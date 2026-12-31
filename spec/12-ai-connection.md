@@ -28,9 +28,11 @@ A connection is a person's setting, stored as a fact in their own vault (06, `co
 
 **Assigning a connection to a child.** A guardian picks one of their own connections for a child. Fathom writes a copy of that connection as a fact in the child's vault, so the child's devices can read it. A guardian may change or remove it at any time; removal writes a tombstone and the child's AI turns off.
 
-**The key reaches the child's device**, and a determined child could extract it. Mitigations, both shown during set-up:
+**A change to the guardian's own connection reaches the copies.** Removing a connection also removes every copy made from it in a child's vault and turns off the features that used those copies, in the same save; the confirmation names the children it affects. Changing its key, service or name gives each copy the same. If this device can't write a child's vault, the guardian's own change is still saved and the screen names that child.
+
+**The key reaches the child's devices and the family's other guardians**: the copy lies in the child's `own` tier, which they all read, and the question before it is made says so (decided 26 December 2026). A determined child could extract it. Mitigations, both shown during set-up:
 - Setup tells the guardian, in plain steps for the chosen preset, how to set a monthly spend limit at the provider.
-- A soft **daily budget** per person in Fathom (decided here: counted in tokens from the response's `usage` field, or estimated as characters ÷ 4, rounded up and at least 1, when `usage` is missing; a child with no usage yet today has used nothing; default 50,000 tokens a day for a child, unlimited for adults; a guardian can change a child's budget). When the budget is reached, AI pauses until local midnight and the question tree carries on. The person sees "AI is resting until tomorrow", not an error.
+- A soft **daily budget** per person in Fathom (decided here: counted in tokens from the response's `usage` field, or estimated as characters ÷ 4, rounded up and at least 1, when `usage` is missing; a child with no usage yet today has used nothing; default 50,000 tokens a day for a child, unlimited for adults; a guardian can change a child's budget). When the budget is reached, AI pauses until local midnight and the question tree carries on. The person sees "AI is resting until tomorrow", not an error. A request counts once it has left the device, even if its reply is dropped, fails or times out: then the estimate is made from the characters sent.
 
 ## 3. Provider presets
 
@@ -82,8 +84,8 @@ The shipped presets file also withholds, for the same family and child cases, Gr
 - The device calls the provider directly with plain `fetch`, on every platform. Not CapacitorHttp: it breaks streaming and has had multipart bugs.
 - One adapter: OpenAI-compatible `POST {base_url}/chat/completions` and `POST {base_url}/audio/transcriptions` (multipart). Preset `extra_headers` are added (Anthropic needs `anthropic-dangerous-direct-browser-access: true`).
 - Replies stream (SSE) on web and desktop. On Android, non-streaming is acceptable.
-- Timeout: 30 s for chat, 120 s for transcription (decided here). A timeout, network error, 4xx or 5xx shows a plain message and hands the session to the question tree at the same point. Nothing the person wrote is lost.
-- Structured outputs are requested with `response_format` where the preset supports it, but Fathom never relies on it: every structured reply is parsed and validated against the schema in §6; anything malformed is dropped silently (logged locally for debugging, never shown as an error).
+- Timeout: 30 s for chat, 120 s for transcription (decided here). A timeout, network error, 4xx or 5xx shows a plain message and hands the session to the question tree at the same point. Nothing the person wrote is lost. A reply that arrives while the person is recording, or while a file is being made ready, waits until that is over, so the question doesn't change under them; what they typed is then kept as their answer to the question they saw.
+- Structured outputs are requested with `response_format` where the preset supports it, but Fathom never relies on it: every structured reply is parsed and validated against the schema in §6; anything malformed is dropped silently (logged locally for debugging, never shown as an error). Where a fallback model is set, it is then offered, as after a failure.
 
 ## 5. Prompt layers
 

@@ -90,18 +90,18 @@ describe('private accepted epoch knowledge snapshot', () => {
       expect(actual.keyFor(tier, selected)).toEqual(old);
     } finally { old.fill(0); actual.close(); await h.close(); }
   });
-  it.each(['utf8', 'object', 'member', '257', '65537'] as const)('refuses malformed or oversized indices before tolerant canonical loading (%s)', async fault => {
+  it.each(['utf8', 'object', 'member', '4097', '65537'] as const)('refuses malformed or oversized indices before tolerant canonical loading (%s)', async fault => {
     const h = await setup(), name = epochIndexName(tier);
-    const raw = fault === 'utf8' ? new Uint8Array([91, 255, 93]) : utf8(fault === 'object' ? '{}' : fault === 'member' ? JSON.stringify([epoch, 'bad']) : fault === '257' ? JSON.stringify(Array(257).fill(epoch)) : JSON.stringify([epoch]) + ' '.repeat(65537 - JSON.stringify([epoch]).length));
+    const raw = fault === 'utf8' ? new Uint8Array([91, 255, 93]) : utf8(fault === 'object' ? '{}' : fault === 'member' ? JSON.stringify([epoch, 'bad']) : fault === '4097' ? JSON.stringify(Array(4097).fill('e1-1')) : JSON.stringify([epoch]) + ' '.repeat(65537 - JSON.stringify([epoch]).length));
     await h.store.put(name, raw); const get = vi.spyOn(h.store, 'get'), put = vi.spyOn(h.store, 'put');
     try {
-      await expect(h.load()).rejects.toMatchObject({ reason: ['257', '65537'].includes(fault) ? 'scope-too-large' : 'invalid-local-state' });
+      await expect(h.load()).rejects.toMatchObject({ reason: ['4097', '65537'].includes(fault) ? 'scope-too-large' : 'invalid-local-state' });
       const count = get.mock.calls.length; await expect(h.reads.get('later')).rejects.toThrow(); expect(get.mock.calls.length).toBe(count); expect(put).not.toHaveBeenCalled();
       expect(await h.store.get(name)).toEqual(raw);
     } finally { raw.fill(0); await h.close(); }
   });
-  it('accepts exactly 256 decoded index occurrences and 65536 bytes, including duplicates', async () => {
-    const h = await setup(), text = JSON.stringify(Array(256).fill(epoch)); await h.store.put(epochIndexName(tier), utf8(text + ' '.repeat(65536 - text.length)));
+  it('accepts more than 256 index entries, duplicates too, up to 65536 bytes', async () => {
+    const h = await setup(), text = JSON.stringify(Array(1000).fill(epoch)); await h.store.put(epochIndexName(tier), utf8(text + ' '.repeat(65536 - text.length)));
     await h.store.put(epochKeyName(tier, epoch), tierKey(vault.root, epoch, tier)); const get = vi.spyOn(h.store, 'get');
     try { const baseline = await h.load(); expect(baseline.keyFor(tier, epoch)).toEqual(tierKey(vault.root, epoch, tier)); expect(get.mock.calls.filter(([name]) => name === epochKeyName(tier, epoch))).toHaveLength(1); }
     finally { await h.close(); }

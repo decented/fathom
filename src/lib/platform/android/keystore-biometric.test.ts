@@ -297,6 +297,9 @@ describe('Android biometrics: turning it on', () => {
     expect(await plain.enableBiometric(PIN)).toEqual({ ok: false, reason: 'unavailable' });
     expect(await plain.unlockBiometric()).toBe(false);
     expect(await plain.unlockPin(PIN)).toBe(true);
+    // Putting a row right tries the PIN again on the open store (15 §4).
+    expect(await plain.unlockPin(PIN)).toBe(true);
+    expect(plain.isLocked()).toBe(false);
   });
 });
 

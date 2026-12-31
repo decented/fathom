@@ -8,7 +8,7 @@ import type { CommunityEvent } from '../../../core/calendar/community';
 import { calendarEventDetail } from '../../../views/calendar';
 import { copyHash, contentOf, copyItemId, followAddress, sourceAddress, sourceContentHash, sourceKey } from './share';
 import type { SharePort } from './share-port';
-import { runShare, shareWaiting, skipWaiting, stopSharing, tagSource, type ShareContext } from './share-run';
+import { keepMine, runShare, sharePlan, shareWaiting, skipWaiting, stopSharing, tagSource, type ShareContext } from './share-run';
 
 const PUB = 'ab'.repeat(32);
 const NOW = Date.UTC(2026, 11, 10, 9, 0) / 1000;
@@ -119,6 +119,19 @@ describe('keeping copies in step (C.4)', () => {
     expect(h.state.saves).toBe(saves);
   });
 
+  it('one event whose save is refused doesn\'t stop the others: they are brought in step, the run says that one was refused, and the next run tries it again', async () => {
+    const first = dated('a'), second = dated('b', { startDate: '2026-12-21' }, 2), third = dated('c', { startDate: '2026-12-22' }, 3), { ctx, current } = await setup(h, 'auto');
+    await runShare(ctx, await current(), view([first, second])); const { save } = h.port, bad = idOf(h, first); let tried = 0;
+    h.port.save = async (requests, options) => { if (requests.some((r) => r.content.item === bad)) { tried++; return { ok: false, reason: 'refused', detail: 'not-present-tier' }; } return save(requests, options); };
+    const next = view([{ ...first, id: hex(11), title: 'a two' }, { ...second, id: hex(12), title: 'b two' }, third]), titles = () => liveEvents(h).map((i) => i.result.state!.fields.summary).sort();
+    expect(await runShare(ctx, await current(), next)).toEqual({ ok: false, reason: 'refused', done: 2 }); expect(titles()).toEqual(['a', 'b two', 'c']);
+    expect(await runShare(ctx, await current(), next)).toEqual({ ok: false, reason: 'refused', done: 0 }); expect(tried).toBe(2);
+    h.port.save = save; expect(await runShare(ctx, await current(), next)).toEqual({ ok: true, done: 1 }); expect(titles()).toEqual(['a two', 'b two', 'c']);
+    // A device that can't write at all isn't asked again for each event.
+    let asked = 0; h.port.save = async () => { asked++; return { ok: false, reason: 'not-writer' }; };
+    expect(await runShare(ctx, await current(), view([{ ...first, id: hex(21), title: 'a three' }, { ...second, id: hex(22), title: 'b three' }, third]))).toEqual({ ok: false, reason: 'refused', done: 0 }); expect(asked).toBe(1);
+  });
+
   it('a source change marks an edited copy for review instead of overwriting it, and it stays unedited-by-nobody', async () => {
     const swim = dated('swim');
     const { ctx, current, links } = await setup(h, 'auto');
@@ -162,6 +175,88 @@ describe('keeping copies in step (C.4)', () => {
     const saves = h.state.saves;
     expect(await runShare(ctx, await current(), view([swim]))).toEqual({ ok: true, done: 0 });
     expect(h.state.saves).toBe(saves);
+  });
+});
+
+describe('what the guardian kept or skipped is compared with that version only', () => {
+  const V0 = dated('swim'), V1 = dated('swim', { location: 'Tuesday pool', createdAt: 6 }, 11), V2 = dated('swim', { location: 'Wednesday pool', createdAt: 7 }, 12);
+  const again = (event: CommunityEvent, createdAt: number): CommunityEvent => ({ ...event, createdAt, id: hex(createdAt) });
+  const shared = async (mode: ShareRule['mode'] = 'check') => {
+    const made = await setup(h, mode);
+    const waiting = async (event: CommunityEvent) => sharePlan(made.ctx.port, await made.current(), view([event]), await made.links(), NOW).waiting;
+    const share = async (event: CommunityEvent) => shareWaiting(made.ctx, await made.current(), view([event]), (await waiting(event))[0]!);
+    const place = () => calendarEventDetail(h.snap(), h.mum, h.mum, idOf(h, V0), h.access)!.event.location;
+    if (mode === 'check') await share(V0); else await runShare(made.ctx, await made.current(), view([V0]));
+    return { ...made, waiting, share, place };
+  };
+
+  it.each(['Keep mine', 'Skip'])('%s on one version does not hide a later return to it, once another was taken in between', async (how) => {
+    const { ctx, db, current, links, waiting, share, place } = await shared();
+    if (how === 'Skip') await skipWaiting(ctx, await current(), (await waiting(V1))[0]!);
+    else await keepMine(db, 'p', (await links())[0]!, V1, NOW);
+    expect(await waiting(V1)).toEqual([]);
+    expect(await share(V2)).toEqual({ ok: true, done: 1 });
+    expect(place()).toBe('Wednesday pool');
+    const back = again(V1, 8);
+    expect(await waiting(back)).toMatchObject([{ kind: 'update', address: sourceAddress(V1) }]);
+    // Switched to automatic, it is put right without asking.
+    await setShare(db, 'p', FID, { ...(await current()).share!, mode: 'auto' });
+    expect(await runShare(ctx, await current(), view([back]))).toEqual({ ok: true, done: 1 });
+    expect(place()).toBe('Tuesday pool');
+  });
+
+  it('Keep mine compares with the version it was pressed on: a return to the one the copy was made from is offered again', async () => {
+    const { db, links, waiting } = await shared();
+    h.add(h.mum, 'mumPhone', 'cal.event', idOf(h, V0), 'edit', { summary: 'Swim (bring goggles)' });
+    await keepMine(db, 'p', (await links())[0]!, V1, NOW);
+    expect(await waiting(V1)).toEqual([]);
+    expect(await waiting(again(V0, 8))).toMatchObject([{ kind: 'review' }]);
+    expect(await waiting(V2)).toMatchObject([{ kind: 'review' }]);
+  });
+
+  it('only the last version skipped counts: a second skip takes the first one\'s place', async () => {
+    const { ctx, current, waiting } = await shared();
+    for (const version of [V1, V2]) {
+      await skipWaiting(ctx, await current(), (await waiting(version))[0]!);
+      expect(await waiting(version)).toEqual([]);
+    }
+    expect(await waiting(again(V1, 8))).toMatchObject([{ kind: 'update' }]);
+  });
+
+  it('what is offered after a skip can be taken, also when it is the version the link says the copy was made from', async () => {
+    const { ctx, db, current, links, waiting, share, place } = await shared();
+    // A copy an earlier version of the app left behind: its link names the organiser's version, and what the copy says is something else.
+    h.add(h.mum, 'mumPhone', 'cal.event', idOf(h, V0), 'edit', { location: 'Old pool' });
+    const copied = copyHash(contentOf(calendarEventDetail(h.snap(), h.mum, h.mum, idOf(h, V0), h.access)!.event));
+    await setCopyLink(db, 'p', { ...(await links())[0]!, copiedHash: copied }, NOW);
+    await skipWaiting(ctx, await current(), (await waiting(V1))[0]!);
+    expect(await waiting(again(V0, 8))).toMatchObject([{ kind: 'update' }]);
+    expect(await share(again(V0, 8))).toEqual({ ok: true, done: 1 });
+    expect(place()).toBeUndefined();
+    expect(await waiting(again(V0, 8))).toEqual([]);
+  });
+
+  it('a copy left as it was says the same as the organiser again, so nothing is offered', async () => {
+    const { db, links, waiting } = await shared();
+    await keepMine(db, 'p', (await links())[0]!, V1, NOW);
+    expect(await waiting(again(V0, 8))).toEqual([]);
+  });
+});
+
+describe('one guardian with two devices, each with links of its own', () => {
+  it.each(['auto', 'check'] as const)('a change the other device already made is taken as read here (%s), so the next one is still applied or offered as an unedited copy’s', async (mode) => {
+    const V0 = dated('swim'), V1 = dated('swim', { location: 'New pool', createdAt: 6 }, 11), V2 = dated('swim', { location: 'Newer pool', createdAt: 7 }, 12);
+    const one = await setup(h, 'auto'), two = await setup(h, mode);
+    for (const device of [one, two]) await runShare(device.ctx, await device.current(), view([V0]));
+    expect((await two.links())[0]).toMatchObject({ auto: true, event: idOf(h, V0), sourceHash: sourceContentHash(V0) });
+    await runShare(one.ctx, await one.current(), view([V1]));
+    const saves = h.state.saves;
+    expect(sharePlan(two.ctx.port, await two.current(), view([V1]), await two.links(), NOW).waiting).toEqual([]);
+    await runShare(two.ctx, await two.current(), view([V1]));
+    expect(h.state.saves).toBe(saves);
+    expect((await two.links())[0]).toMatchObject({ auto: true, seenId: V1.id, sourceHash: sourceContentHash(V1), copiedHash: sourceContentHash(V1) });
+    const plan = sharePlan(two.ctx.port, await two.current(), view([V2]), await two.links(), NOW);
+    expect([...plan.actions, ...plan.waiting].map((a) => a.kind)).toEqual(['update']);
   });
 });
 

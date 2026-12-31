@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PartFailed from '../shell/PartFailed.svelte';
   import PersonCounter from '../PersonCounter.svelte';
   import type { DraftSummary } from '../../app/drafts';
   import { copyLinks } from './copy-links.svelte';
@@ -11,13 +12,16 @@
   import { canCreateCalendarEvents } from '../../app/calendar-audience';
   import { dateNumber, type CalendarExport } from '../../core/calendar';
   import { saveCalendarView } from './export';
+  import { fileProblem } from '../file-problem';
   import { calendarView, namedCalendars, type CalendarDay, type CalendarRowType } from '../../views/calendar';
   import { exportOmissions, hiddenCalendars, setCalendarShown, withoutHidden } from '../../app/calendar-layers';
   import { dateIn } from '../../views';
   import { liveSnapshot } from '../log/live.svelte';
   import { liveClock } from '../plan/clock.svelte';
   import { focusOnMount } from '../setup/focus';
-  import { FAMILY_VIEW } from '../shell/controller';
+  import { personNames } from '../person-names';
+  import { shownOnly, startingPeople } from './people-filter';
+  import { capRows, weekTitle } from './period';
   import { familyHost } from '../settings/family-host.svelte';
   import { shell } from '../shell/shell.svelte';
   import { t, type MessageId } from '../t';
@@ -46,7 +50,7 @@
   let selectedPeople = $state<string[] | null>(null);
   let selectedTypes = $state<CalendarRowType[]>(['event', 'deadline', 'log']);
   let exporting = $state(false);
-  let exportFailed = $state(false);
+  let exportFailed = $state<MessageId | null>(null);
   let exportLeftOut = $state.raw<CalendarExport['skipped']>([]);
   let drafts = $state<DraftSummary[]>([]), discarding = $state<DraftSummary|null>(null);
   let stopTier = $state<string | null>(null);
@@ -65,12 +69,16 @@
   let draftLoadFailed = $state(false);
   let discardFailed = $state(false);
   const rowTypes: readonly CalendarRowType[] = ['event','deadline','log'];
+  // Every state and commit replaces `shell.snap`: effects follow these parts of it, so they run again only when a part itself changes.
+  const openSession = $derived(shell.snap.session);
+  const editsHeld = $derived(shell.editsHeld);
+  const viewing = $derived(shell.snap.viewing);
   $effect(() => {
-    const session = shell.snap.session;
+    const session = openSession;
     let active = true;
     drafts = [];
     draftLoadFailed = false;
-    if (!session || shell.editsHeld) return;
+    if (!session || editsHeld) return;
     void session.drafts.list().then(
       (rows) => { if (active && !session.closed) drafts = rows.filter((d) => d.kind === 'calendar-new' || d.kind === 'calendar-edit'); },
       () => { if (active && !session.closed) draftLoadFailed = true; },
@@ -93,6 +101,8 @@
   // and never opens the connection. The host reads each layer that is on and due once, when the screen opens; leaving the screen ends every read.
   const profileId = $derived(shell.snap.profile?.id), profileRole = $derived(shell.snap.profile?.role);
   let community = $state.raw<CommunityHost | null>(null);
+  // Read when the host asks, never while the effect that makes the host runs.
+  const communityPort = (id: string) => lazyPort(id, () => ({ session: shell.snap.session, person: shell.snap.profile?.person ?? '', profileId: shell.snap.profile?.id ?? null }), () => shell.editsHeld);
   $effect(() => {
     const db = shell.db, id = profileId, role = profileRole;
     if (!db || !id || !role || role === 'child') return;
@@ -100,7 +110,7 @@
     void import('./community/host.svelte').then(({ CommunityHost }) => {
       if (!active) return;
       // The family calendar the host copies into for a calendar shared with children (C.3): the open profile's own session, and not while edits are held.
-      made = new CommunityHost({ db, profileId: id, role, keys: sessionKeys(id), port: lazyPort(id, () => ({ session: shell.snap.session, person: shell.snap.profile?.person ?? '', profileId: shell.snap.profile?.id ?? null }), () => shell.editsHeld) });
+      made = new CommunityHost({ db, profileId: id, role, keys: sessionKeys(id), port: communityPort(id) });
       community = made;
       void made.open();
     });
@@ -109,10 +119,10 @@
   // Calendars shared with children: copies are made from what the last complete read kept, once the family calendar is open and edits are not held (C.3). Idempotent, so a changed snapshot or a released hold is
   // all it needs; the host decides what, if anything, is left to do.
   $effect(() => {
-    const host = community, snap = live.value, held = shell.editsHeld;
+    const host = community, snap = live.value, held = editsHeld;
     if (host && snap) untrack(() => { void (held ? host.refreshPlans() : host.runShares()); });
   });
-  $effect(() => { const scope = shell.snap.viewing; selectedPeople = scope && scope !== FAMILY_VIEW ? [scope] : null; });
+  $effect(() => { selectedPeople = startingPeople(viewing, viewer, profileRole === 'guardian'); });
   const access = $derived(live.value && shell.snap.session ? calendarAccess(live.value, shell.snap.session.fathom(), shell.snap.session.profile.id) : undefined);
   const view = $derived.by(() => {
     if (!live.value) return null;
@@ -120,7 +130,7 @@
     try { return calendarView(live.value, viewer, { ...route, tz: clock.tz, weekStartsOn: shell.weekStart, filters: { ...(selectedPeople ? { people: selectedPeople } : {}), types: selectedTypes } }, access); }
     catch { return null; }
   });
-  const title = $derived(new Intl.DateTimeFormat(getLocale(), route.view === 'month' ? { month: 'long', year: 'numeric', timeZone: 'UTC' } : { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }).format(dateNumber(route.date)));
+  const title = $derived(route.view === 'week' ? weekTitle(route.date, shell.weekStart) : new Intl.DateTimeFormat(getLocale(), route.view === 'month' ? { month: 'long', year: 'numeric', timeZone: 'UTC' } : { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }).format(dateNumber(route.date)));
   const dayLabel = (date: string) => new Intl.DateTimeFormat(getLocale(), { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' }).format(dateNumber(date));
   const dayNumber = (date: string) => String(Number(date.slice(8)));
   const weekdays = $derived(Array.from({ length:7 }, (_, i) => new Intl.DateTimeFormat(getLocale(), { weekday:'short', timeZone:'UTC' }).format(dateNumber('2026-10-18') + ((shell.weekStart + i) % 7) * 86400000)));
@@ -175,17 +185,18 @@
   const layerRows = $derived(layer.rows);
   const layerOn = (date: string) => layerRows.filter((row) => row.date <= date && row.endDate >= date);
   const days = $derived(view ? route.view === 'agenda' ? view.days.filter((day) => shownRows(day).length > 0 || layerOn(day.date).length > 0) : view.days : []);
+  const only = $derived(shell.snap.profile?.role === 'adult' ? null : shownOnly(people, selectedPeople));
   const togglePerson = (id: string) => { const current = selectedPeople ?? people.map((p) => p.pubkey); selectedPeople = current.includes(id) ? current.filter((p) => p !== id) : [...current, id]; };
   const toggleType = (kind: CalendarRowType) => { selectedTypes = selectedTypes.includes(kind) ? selectedTypes.filter((v) => v !== kind) : [...selectedTypes, kind]; };
 
   async function download(): Promise<void> {
     if (!view || waitingForLayers || exporting) return;
     exporting = true;
-    exportFailed = false;
+    exportFailed = null;
     exportLeftOut = [];
     try {
       exportLeftOut = await saveCalendarView(window, view.exportView, route.date);
-    } catch { exportFailed = true; }
+    } catch (e) { exportFailed = fileProblem(e, 'calendar.exportFailed'); }
     finally { exporting = false; }
   }
 </script>
@@ -200,7 +211,7 @@
       <button type="button" onclick={download} aria-describedby={exportingHidden ? 'export-hidden' : undefined} aria-busy={exporting} disabled={view === null || waitingForLayers || exporting}>{t('calendar.export')}</button>
     </div>
   </header>
-  {#if exportFailed}<p role="alert">{t('calendar.exportFailed')}</p>{/if}
+  {#if exportFailed}<p role="alert">{t(exportFailed)}</p>{/if}
   {#if omissions}
     {#each omissions.titles as title, i (i)}<p class="export-report" role="status">{t('calendar.exportLeftOut', { title })}</p>{/each}
     {#if omissions.unnamed}<p class="export-report" role="status">{t('calendar.exportLeftOutUnnamed')}</p>{/if}
@@ -241,7 +252,7 @@
   </div>
 
   <details class="filters">
-    <summary>{t('calendar.filters')}</summary>
+    <summary>{only === null ? t('calendar.filters') : only.length ? t('calendar.filtersOnly', { names: personNames(only) }) : t('calendar.filtersNobody')}</summary>
     {#if shell.snap.profile?.role !== 'adult'}<fieldset><legend>{t('calendar.people')}</legend>
       <button type="button" onclick={() => (selectedPeople = null)}>{t('calendar.allPeople')}</button>
       {#each people as person (person.pubkey)}<label data-colour={person.colour}><input type="checkbox" checked={selectedPeople === null || selectedPeople.includes(person.pubkey)} onchange={() => togglePerson(person.pubkey)} /><PersonCounter colour={person.colour} />{person.name}</label>{/each}
@@ -261,10 +272,12 @@
   {:else if calendars.length > 0}
     {#await import('./CalendarLayers.svelte') then layers}
       <layers.default {calendars} {hidden} manage={guardian} ontoggle={(id, shown) => void toggleCalendar(id, shown)} />
+    {:catch}
+      <PartFailed />
     {/await}
   {/if}
   {#snippet communityControls()}
-    {#if community}{@const host = community}{#await import('./community/CommunityLayerControls.svelte') then controls}<controls.default {host} />{/await}{/if}
+    {#if community}{@const host = community}{#await import('./community/CommunityLayerControls.svelte') then controls}<controls.default {host} />{:catch}<PartFailed />{/await}{/if}
   {/snippet}
   {#if community?.follows.length}{@render communityControls()}{/if}
   {#if view === null}
@@ -272,15 +285,16 @@
   {:else}
     {#if view.issues.length > 0}<p role="status">{t('calendar.someUnavailable')}</p>{/if}
     {#each withoutHidden(view.cutShort, displayHidden) as series (`${series.owner}:${series.id}`)}<p role="note">{t('calendar.lastDatesHidden', { title: series.summary })}</p>{/each}
-    {#each layer.tooLong as series (series.key)}<p role="note">{t('calendar.lastDatesHidden', { title: series.summary })}</p>{/each}
+    {#each layer.tooLong as series (series.key)}<p role="note">{t(series.long ? 'calendar.longDatesHidden' : 'calendar.lastDatesHidden', { title: series.summary })}</p>{/each}
     {#if !waitingForLayers && withoutHidden(view.rows, hidden).length === 0 && layerRows.length === 0}<p class="empty" role="status">{t('calendar.empty')}</p>{/if}
     <div class:grid-scroll={route.view === 'month' || route.view === 'week'}>
     {#if route.view === 'month' || route.view === 'week'}<div class="weekdays" aria-hidden="true">{#each weekdays as day}<span>{day}</span>{/each}</div>{/if}
     <ol class="days" class:month={route.view === 'month'} class:week={route.view === 'week'} class:agenda={route.view === 'agenda'}>
       {#each days as day (day.date)}
+        {@const capped = route.view === 'month' ? capRows(shownRows(day), layerOn(day.date)) : null}
         <li class="day" class:outside={!day.inPeriod} class:today={day.date === today}>
           <h3><a href={calendarHref('day', day.date)} aria-label={dayLabel(day.date)} aria-current={day.date === today ? 'date' : undefined}><time datetime={day.date}>{route.view === 'month' || route.view === 'week' ? dayNumber(day.date) : dayLabel(day.date)}</time></a></h3>
-          <ul class="rows">{#each shownRows(day) as row (row.key)}<CalendarRowItem {row} back={calendarHref(route.view, route.date)} deadlineTo={row.kind === 'deadline' && live.value ? deadlineLink(live.value, viewer, row, clock, shell.weekStart, calendarHref(route.view, route.date)) : undefined} />{/each}{#each layerOn(day.date) as row (row.key)}<CommunityRowItem {row} back={calendarHref(route.view, route.date)} />{/each}</ul>
+          <ul class="rows">{#each capped?.rows ?? shownRows(day) as row (row.key)}<CalendarRowItem {row} ownerName={people.find((p) => row.kind !== 'event' && p.pubkey === row.owner)?.name} back={calendarHref(route.view, route.date)} deadlineTo={row.kind === 'deadline' && live.value ? deadlineLink(live.value, viewer, row, clock, shell.weekStart, calendarHref(route.view, route.date)) : undefined} />{/each}{#each capped?.layer ?? layerOn(day.date) as row (row.key)}<CommunityRowItem {row} back={calendarHref(route.view, route.date)} />{/each}{#if capped?.more}<li><a class="more" href={calendarHref('day', day.date)} aria-label={t('calendar.moreOn', { count: String(capped.more), date: dayLabel(day.date) })}>{t('calendar.more', { count: String(capped.more) })}</a></li>{/if}</ul>
         </li>
       {/each}
     </ol>
@@ -318,13 +332,17 @@
   .day h3 a { display:inline-flex; align-items:center; justify-content:center; min-width:var(--target); min-height:var(--target); color:var(--text); border-radius:999px; }
   .day.today h3 a { background:var(--accent); color:var(--on-accent); }
   .month .day { min-height:8rem; }
+  .days:not(.month, .week) .day h3 a { padding-inline:.75rem; }
   .outside { background:var(--surface-2); }
+  .month :global(.row-title) { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-clamp:2; overflow:hidden; }
+  .more { display:flex; align-items:center; min-height:var(--target); padding-inline:.5rem; color:var(--text); }
   .rows { display:grid; gap:.35rem; }
   .agenda .day { margin-bottom:1rem; border:1px solid var(--border); border-radius:var(--radius); padding:.75rem; }
   .empty { padding:1rem; background:var(--surface-2); border-radius:var(--radius); }
   input[type='date'] { color:var(--text); background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:.5rem; }
   h1:focus { outline:none; }
-  .grid-scroll { overflow-x:auto; }
+  /* Positioned, so the hidden names in the marks scroll with the grid instead of widening the page. */
+  .grid-scroll { position:relative; overflow-x:auto; }
   @media (max-width:40rem) {
     .calendar-header h1 { margin:0; }
     .calendar-header .actions > :is(a, button) { padding-inline:.45rem; line-height:1.2; }

@@ -1,7 +1,7 @@
 import type { Fathom } from '../core';
 import type { Held } from '../core/ports';
 import type { BlobUploadAuthResult } from '../core/sync/blob-upload-auth-types';
-import type { AttemptOutcome, AttemptToken, OutboxConfiguration, OutboxSessionPort, PreparedAttempt } from '../core/sync/outbox';
+import { uploadRefusalStatus, type AttemptOutcome, type AttemptToken, type OutboxConfiguration, type OutboxSessionPort, type PreparedAttempt } from '../core/sync/outbox';
 import { MIN_UPLOAD_CIPHERTEXT_BYTES, MAX_UPLOAD_CIPHERTEXT_BYTES } from '../core/sync/upload-limits';
 import { captureMediaRepairPermission, emptyMediaRepairProgress, type ExplicitMediaRepairResult, type MediaRepairOptions } from './media-repair';
 import { captureOwnedOperationPromises } from './owned-operation-promises';
@@ -163,12 +163,15 @@ export function createRuntimeMediaRepair(ports: RuntimeMediaRepairPorts, options
       finally { sending = false; }
       if (!live()) { refuse('cancelled'); return; }
       const kind = outcome.kind; if (!live()) { refuse('cancelled'); return; }
-      progress = Object.freeze({ ...progress, ...(kind === 'accepted' ? { accepted: 1 } : kind === 'refused' ? { refused: 1 } : kind === 'error' ? { errors: 1 } : { unavailable: 1 }) });
+      // The publish lane has the one upload slot: no server was asked.
+      const status = outcome.kind === 'refused' ? uploadRefusalStatus(outcome.note) : null;
+      const slotBusy = outcome.kind === 'error' && outcome.code === 'upload-slot-busy';
+      progress = Object.freeze({ ...progress, ...(kind === 'accepted' ? { accepted: 1 } : kind === 'refused' ? { refused: 1 } : kind === 'error' && !slotBusy ? { errors: 1 } : { unavailable: 1 }) });
       const complete = outbox.complete; if (!live()) { refuse('cancelled'); return; }
       const completed = await complete.call(outbox, token!, outcome); if (!live()) { refuse('cancelled'); return; }
       if (completed.kind === 'storage-error') { progress = Object.freeze({ ...progress, receiptErrors: 1 }); refuse('storage-error'); return; }
       progress = Object.freeze({ ...progress, ...(completed.kind === 'applied' ? { applied: 1 } : { ignored: 1 }) });
-      respond({ kind: 'finished', progress, remotePossession: 'unverified' });
+      respond({ kind: 'finished', progress, remotePossession: 'unverified', ...(status === null ? {} : { httpStatus: status }), ...(slotBusy ? { slotBusy } : {}) });
     } catch (cause) {
       if (!(closed && cause instanceof Error && cause.name === 'AbortError')) hold(cause);
       refuse('storage-error');

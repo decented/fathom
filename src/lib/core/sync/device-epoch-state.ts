@@ -14,13 +14,16 @@ import { captureEpochHistory, historicalEpochKnowledge } from './device-epoch-hi
 export const EPOCH_STATE_MAX_READS = 8192;
 export const EPOCH_STATE_MAX_BYTES = 8 * 1024 * 1024;
 export const EPOCH_INDEX_MAX_BYTES = 65536;
-export const EPOCH_INDEX_MAX_OCCURRENCES = 256;
+/** More than a tier's 256 (04 §5): a device may know epochs that a sender then leaves out, and one that refused its own list would never send or take anything again. */
+export const EPOCH_INDEX_MAX_OCCURRENCES = 4096;
 
 export interface EpochBaseline {
   /** Preserve every already known cut, including actual keys absent from protected storage. */
   keyFor: KeyLookup;
   /** Fresh protected read knowledge only; historical material still grants no current authority. */
   freshKeyFor: KeyLookup;
+  /** Exactly the keys an ordinary rebuild would load from protected storage now: no live-only key, no historical knowledge. */
+  ordinaryKeyFor: KeyLookup;
   freshWriteTier: KeyRing['writeTier'];
   rootFrontier(tier: string): readonly string[];
   hasDurable(tier: string, epoch: string): boolean;
@@ -170,6 +173,7 @@ export async function freshEpochBaseline(args: {
       try { key = freshLookup(tier, epoch); check(); const result = key; key = null; return result; }
       finally { key?.fill(0); }
     },
+    ordinaryKeyFor(tier, epoch) { reads.check(); return fresh.keyFor(tier, epoch); },
     freshWriteTier(...input) {
       check(); let selected: ReturnType<KeyRing['writeTier']> = null;
       try { selected = fresh.writeTier(...input); check(); const result = selected; selected = null; return result; }

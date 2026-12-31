@@ -12,5 +12,9 @@ export type FamilyEpochFanoutResult =
     /** `children` shape only, present when not empty: the refusal of each child or audience scope that staged nothing this round while the others went on
      * (M4 task 10). A `storage-error` is retried on the same basis; `state-not-ready` and `missing-keys` wait for a binding or keys, which change the basis;
      * the others are reported. */
-    failed?: readonly FamilyEpochFanoutRefusal[] }
+    failed?: readonly FamilyEpochFanoutRefusal[];
+    /** Present when above 0: how many epochs the tiers sent leave out, because a receiver takes 256 of a tier (04 §5). */
+    leftOut?: number;
+    /** Present when above 0: how many epochs the tiers sent name without a key here (04 §5). What is here went, so it isn't all there is; one that comes later changes the basis, and is sent then. */
+    lacking?: number }
   | { kind: 'refused'; reason: FamilyEpochFanoutRefusal };

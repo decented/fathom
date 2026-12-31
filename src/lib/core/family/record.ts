@@ -1,4 +1,5 @@
 import { HEX32, HEX64 } from '../bytes';
+import { MAX_LISTED_DEVICES } from './device-room';
 import { type VerifiedEvent, type VerifyCache, verifySignedEvent } from '../events/event';
 import type { FamilyView } from '../facts/authority';
 import { isPlainObject } from '../facts/content';
@@ -59,6 +60,19 @@ export function farewellRecord(records: readonly { storage: Storage }[]): boolea
   return records.at(-1)?.storage.mode === 1 && records.at(-2)?.storage.mode === 2;
 }
 
+/** spec 05 §1: the servers of the last accepted version with sync on, where the newest has it off. Null while sync is on, and where it never was. */
+export function syncBefore(records: readonly { storage: Storage }[]): Extract<Storage, { mode: 2 }> | null {
+  if (records.at(-1)?.storage.mode !== 1) return null;
+  const last = [...records].reverse().find((record) => record.storage.mode === 2)?.storage;
+  return last?.mode === 2 ? last : null;
+}
+
+/** spec 05 §1: the version that turned sync on again after it had been on and off; null when sync is off, or was never off since it was first turned on. */
+export function syncAgain(records: readonly { eventId: string; storage: Storage }[]): string | null {
+  const off = records.map((record) => record.storage.mode).lastIndexOf(1);
+  return off >= 0 && off < records.length - 1 && records.slice(0, off).some((record) => record.storage.mode === 2) ? records[off + 1]!.eventId : null;
+}
+
 const isKey = (x: unknown): x is string => typeof x === 'string' && HEX64.test(x);
 const isName = (x: unknown): x is string => typeof x === 'string' && x.length >= 1 && x.length <= 40;
 const isColour = (x: unknown): x is string => typeof x === 'string' && (PALETTE as readonly string[]).includes(x);
@@ -97,10 +111,10 @@ function parseMember(x: unknown): FamilyMember | null {
   return { pubkey: x.pubkey, name: x.name, colour: x.colour };
 }
 
-function parseKeyList(x: unknown): string[] | null {
+function parseKeyList(x: unknown, most = 32): string[] | null {
   if (x === undefined) return [];
-  // at most 32 keys per list (decided here).
-  return Array.isArray(x) && x.length <= 32 && x.every(isKey) ? [...x] : null;
+  // at most 32 keys per list (decided here), and 64 devices a person.
+  return Array.isArray(x) && x.length <= most && x.every(isKey) ? [...x] : null;
 }
 
 /** Parse a kind-4464 family record (spec 01 §3). Returns null on any malformed field; invalid guardian links are dropped. */
@@ -176,7 +190,7 @@ export function parseFamilyRecord(ev: VerifiedEvent, cache?: VerifyCache): Famil
   if (c.devices !== undefined) {
     if (!isPlainObject(c.devices)) return null;
     for (const [member, list] of Object.entries(c.devices)) {
-      const keys = parseKeyList(list);
+      const keys = parseKeyList(list, MAX_LISTED_DEVICES);
       if (!members.has(member) || !keys) return null;
       devices[member] = keys;
     }

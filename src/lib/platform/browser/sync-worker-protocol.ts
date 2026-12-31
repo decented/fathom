@@ -3,7 +3,8 @@ import { captureHostNegentropyMessage,captureWorkerNegentropyMessage,type HostNe
 export type { WorkerScope } from './sync-worker-scope';
 export { sameWorkerScope } from './sync-worker-scope';
 import type { FiniteFactBatchReply, FiniteFactReceiveSummary } from '../../app/finite-receive';
-import { FACT_IDS_MAX, IDENTITY_WRAP_MAX_IDS, type FactIdsFilter, type FiniteFactQuery, type SyncQuery } from '../../core/sync/finite-receive-types';
+import { KIND_REMOVAL_NOTICE } from '../../core/events/notice-shape';
+import { FACT_IDS_MAX, FINITE_RECEIVE_COUNTER, FINITE_RECEIVE_MAX_COUNTERS, IDENTITY_WRAP_MAX_IDS, type FactIdsFilter, type FiniteFactQuery, type SyncQuery } from '../../core/sync/finite-receive-types';
 import { utf8 } from '../../core/bytes';
 import { EVENT_PUBLISH_MAX_BYTES } from '../../core/sync/publish-limit';
 import { isAttemptErrorCode, type AttemptOutcome } from '../../core/sync/outbox';
@@ -61,6 +62,8 @@ export type WorkerSyncMessage = WorkerNegentropyMessage
   | { type: 'ready'; scope: WorkerScope }
   | { type: 'pool-retired' | 'pool-retirement-failed'; scope: WorkerScope; request: string }
   | { type: 'connected'; scope: WorkerScope; request: string; endpoint: string; connectionId: string }
+  /** A device socket opened with no publication to report it with: the live subscription's, a read's, or a gift wrap's once that has settled. */
+  | { type: 'opened'; scope: WorkerScope; endpoint: string; connectionId: string }
   | { type: 'authenticate'; scope: WorkerScope; request: string; authId: string; endpoint: string; challenge: string }
   | { type: 'authorize-upload'; scope: WorkerScope; request: string; authId: string }
   | { type: 'result'; scope: WorkerScope; request: string; outcome: AttemptOutcome }
@@ -142,12 +145,22 @@ export function validFactIdsFilter(value: unknown): value is FactIdsFilter {
   } catch { return false; }
 }
 /** Any closed sync filter. */
-export const validSyncFilter = (value: unknown): value is SyncQuery['filter'] => validFiniteFactFilter(value) || validDeviceWrapFilter(value) || validFactIdsFilter(value);
+export const validSyncFilter = (value: unknown): value is SyncQuery['filter'] => validFiniteFactFilter(value) || validDeviceWrapFilter(value) || validFactIdsFilter(value) || validNoticeFilter(value);
+/** Notices of removals by author (spec 05 §6). */
+function validNoticeFilter(value: unknown): boolean {
+  try {
+    if (!object(value) || !keys(value, ['kinds', 'authors', 'limit', ...(Object.hasOwn(value, 'since') ? ['since'] : []), ...(Object.hasOwn(value, 'until') ? ['until'] : [])])) return false;
+    if (!Array.isArray(value.kinds) || value.kinds.length !== 1 || value.kinds[0] !== KIND_REMOVAL_NOTICE) return false;
+    if (!Array.isArray(value.authors) || !value.authors.length || value.authors.length > 2048 || ![...value.authors].every(hex) || new Set(value.authors).size !== value.authors.length) return false;
+    if (!positive(value.limit) || value.limit > 256 || Object.hasOwn(value, 'since') && !nonnegative(value.since) || Object.hasOwn(value, 'until') && !nonnegative(value.until)) return false;
+    return !(typeof value.since === 'number' && typeof value.until === 'number' && value.since > value.until) && utf8(JSON.stringify(['REQ', 'x'.repeat(64), value])).byteLength <= 262144;
+  } catch { return false; }
+}
 /** Closed fixed filter; no arbitrary OR clauses or caller endpoints. */
 export function validFiniteFactFilter(value: unknown): value is FiniteFactQuery['filter'] {
   try {
     if (!object(value)) return false;
-    const expected = ['kinds', 'authors', '#v', 'limit', ...(Object.hasOwn(value, 'ids') ? ['ids'] : []), ...(Object.hasOwn(value, 'since') ? ['since'] : []), ...(Object.hasOwn(value, 'until') ? ['until'] : [])];
+    const expected = ['kinds', 'authors', '#v', 'limit', ...(Object.hasOwn(value, '#c') ? ['#c'] : []), ...(Object.hasOwn(value, 'ids') ? ['ids'] : []), ...(Object.hasOwn(value, 'since') ? ['since'] : []), ...(Object.hasOwn(value, 'until') ? ['until'] : [])];
     if (!keys(value, expected) || !Array.isArray(value.kinds) || value.kinds.length !== 1 || value.kinds[0] !== 4460) return false;
     if (!Array.isArray(value.authors) || !value.authors.length || value.authors.length > 2048 || ![...value.authors].every(hex) || new Set(value.authors).size !== value.authors.length) return false;
     const tiers = value['#v'];
@@ -155,6 +168,8 @@ export function validFiniteFactFilter(value: unknown): value is FiniteFactQuery[
     if (!positive(value.limit) || value.limit > 256 || Object.hasOwn(value, 'since') && !nonnegative(value.since) || Object.hasOwn(value, 'until') && !nonnegative(value.until)) return false;
     if (typeof value.since === 'number' && typeof value.until === 'number' && value.since > value.until) return false;
     if (Object.hasOwn(value, 'ids') && captureRequestedFactIds(value.ids, true) === undefined) return false;
+    const counters = value['#c'];
+    if (Object.hasOwn(value, '#c') && (!Array.isArray(counters) || !counters.length || counters.length > FINITE_RECEIVE_MAX_COUNTERS || ![...counters].every((c) => typeof c === 'string' && FINITE_RECEIVE_COUNTER.test(c)) || new Set(counters).size !== counters.length)) return false;
     return utf8(JSON.stringify(['REQ', 'x'.repeat(64), value])).byteLength <= 262144;
   } catch { return false; }
 }
@@ -270,6 +285,7 @@ export function parseWorkerSyncMessage(value: unknown): WorkerSyncMessage | null
     const neg=captureWorkerNegentropyMessage(value);if(neg)return neg;
     if (!object(value) || !scopeOf(value.scope)) return null;
     if (value.type === 'ready' && keys(value, ['type', 'scope'])) return value as unknown as WorkerSyncMessage;
+    if (value.type === 'opened' && keys(value, ['type', 'scope', 'endpoint', 'connectionId']) && endpoint(value.endpoint) && text(value.connectionId, 256)) return value as unknown as WorkerSyncMessage;
     if (!request(value.request)) return null;
     if ((value.type === 'pool-retired' || value.type === 'pool-retirement-failed') && keys(value, ['type', 'scope', 'request'])) return value as unknown as WorkerSyncMessage;
     if (value.type === 'query-batch' && keys(value, ['type', 'scope', 'request', 'sequence', 'wires']) && positive(value.sequence) && batchWires(value.wires)) return value as unknown as WorkerSyncMessage;

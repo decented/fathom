@@ -11,8 +11,8 @@ are git-ignored). The build marker records it (`"joinTrace"` in
 `.fathom-build.json`). `npm run check:bundle` (and so `check:build`,
 `desktop:web` and `build:android`) fails a build with it on unless
 `FATHOM_TEST_BUILD=1` says the build is a test build that is never released,
-and an Android release (`assembleRelease`, `bundleRelease`) refuses it whatever
-the npm side was told. An engineering APK with the diagnostics on is therefore
+and an Android release (`assembleRelease`, `bundleRelease`) and a desktop release
+(`src-tauri/build_marker.rs`) refuse it whatever the npm side was told. An engineering APK with the diagnostics on is therefore
 built with `FATHOM_TEST_BUILD=1 VITE_FATHOM_JOIN_TRACE=1 npm run build:android`
 and a non-release Gradle build type (debug or `fathomFixture`).
 

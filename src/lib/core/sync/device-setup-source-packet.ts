@@ -1,6 +1,7 @@
 import { equalBytes, HEX64, toHex } from '../bytes';
 import { trustStored, verifySignedEvent, type VerifiedEvent } from '../events/event';
 import { readFactTags } from '../events/fact-event';
+import { KIND_REMOVAL_NOTICE } from '../events/notice-shape';
 import { openFact, type KeyLookup } from '../events/seal';
 import { parseWire, wireJson } from '../events/wire';
 import { parseFamilyRecord } from '../family/record';
@@ -11,6 +12,7 @@ import { openDeviceWrapSender } from './device-wrap-sender';
 import { openDeviceSetupMessage } from './device-setup-message';
 import { prepareDeviceSetupSourceDeliveryBasis } from './device-setup-source-delivery-basis';
 import { captureDeviceSetupSourceBarriers, captureDeviceSetupSourceHeld, deviceSetupSourceHeldUnchanged, inspectDeviceSetupSourceHeld } from './device-setup-source-held';
+import { PACKET_FACT_TYPES } from './device-setup-history-closure';
 import { proveDeviceSetupSource, DeviceSetupSourceProofError } from './device-setup-source-proof';
 import { failSourceState, refuseErasureHistory, withDeviceSetupSourceWork, type DeviceSetupSourceInput } from './device-setup-source-work';
 import { outboxQuorum, type EndpointCodec } from './outbox';
@@ -36,7 +38,6 @@ export function setupRelayIds(endpoints: EndpointCodec | undefined, relays: read
 }
 
 /** The fact types a setup packet names (02 §3). */
-const PACKET_FACT_TYPES: ReadonlySet<string> = new Set(['device', 'batch', 'vault.config']);
 
 /** Data-only local read. The original retained fact selects a journal, never
  * authority. Reprove source, target and complete root/delivery basis, all bound
@@ -96,6 +97,7 @@ export function readDeviceSetupSourcePacket(args: DeviceSetupSourceInput, fact: 
     const queuedEvents = new Map(rows.outbox.filter(row => row.type === 'event').map(row => [row.ref, row]));
     const qrRelayIds = setupRelayIds(args.endpoints, selected.source.qr.relays);
     const taken = (row: typeof rows.outbox[number]): boolean => outboxQuorum(row.relays ?? {}, qrRelayIds).sent;
+    let factBytes = 0;
     const seen = new Map<string, string>(), facts = new Map<string, string>(), barred = new Set(fresh.barriers.filter(row => row.type === 'event').map(row => row.id));
     /** A received wrap to this device that carries no knowledge this proof lacks. Anyone may publish a wrap to a device key and it stays in the store (02 §3), so what holds
      * the packet is who sent it, never only what it is: one stranger's event must not stop this device adding devices. Only a sender with authority can carry knowledge.
@@ -154,6 +156,8 @@ export function readDeviceSetupSourcePacket(args: DeviceSetupSourceInput, fact: 
         const stored = row as typeof rows.events[number];
         if (stored.kind !== event.kind || stored.v !== (tags?.tierId ?? null) || stored.c !== (tags?.counter ?? null)) failSourceState('invalid-local-state');
       }
+      // This device's own notices of removals (02 §4) go to the relays; the new device asks for them there.
+      if (event.kind === KIND_REMOVAL_NOTICE) continue;
       if (event.kind === 4464) { if (!knownRecords.has(row.wire)) failSourceState('state-not-ready'); continue; }
       // The ceremony's own wraps are added from its inventory and directory below; no other wrap is the new device's to install (M4 task 6). A wrap this
       // device made to send (it has a queue row: a mode-2 device's record envelopes, epoch deliveries, root locks and hellos) holds nothing it does not
@@ -176,9 +180,10 @@ export function readDeviceSetupSourcePacket(args: DeviceSetupSourceInput, fact: 
       if (!allowed.has(place.vault)) continue;
       if (eventProof(row as typeof rows.events[number] as never, args.snapshot, barred).kind !== 'fact') continue;
       const opened = openFact(event, keyFor); current(); if (!opened.ok) failSourceState('state-not-ready');
-      if (!PACKET_FACT_TYPES.has(opened.fact.content.type)) continue;
+      // What the new device couldn't attribute stays out (02 §3), exactly as the proof left it out; it comes by ordinary catch-up.
+      if (!PACKET_FACT_TYPES.has(opened.fact.content.type) || fresh.leftOut.has(event.id)) continue;
       // Only what the packet names counts against its budget: a large family's ordinary entries are not sent.
-      work.reads.charge(wireBytes(row.wire)); current();
+      const size = wireBytes(row.wire); work.reads.charge(size); current(); factBytes += size;
       if (!verifySignedEvent(event)) failSourceState('invalid-local-state');
       // The outbox's root hold (05 §5 "Gift-wrap publication"): a fact this device wrote that names a root it re-rooted to is not published before every
       // queued lock and delivery of that root has reached quorum; a packet that would name one holds instead (sent again once the outbox has sent them).
@@ -194,7 +199,8 @@ export function readDeviceSetupSourcePacket(args: DeviceSetupSourceInput, fact: 
     let batch: ReturnType<typeof captureDeviceSetupIngressBatch>;
     try { batch = captureDeviceSetupIngressBatch(wires, current); }
     catch (error) { if (error instanceof DeviceSetupIngressBatchHeld) failSourceState(error.reason === 'scope-too-large' ? 'scope-too-large' : 'invalid-local-state'); throw error; }
-    work.reads.charge(batch.bytes); current();
+    // The facts were charged one by one as they were named, so that a store with too many stops early: here only the deliveries are left. Charged twice they would halve the packet.
+    work.reads.charge(batch.bytes - factBytes); current();
     const beforeBarriers = captureDeviceSetupSourceBarriers(fresh.barriers, current);
     const after = captureDeviceSetupSourceHeld(await work.reads.read(() => { const read = args.rawStore.readAll; current(); return read.call(args.rawStore); }), current, work.reads.charge);
     const afterBarriers = captureDeviceSetupSourceBarriers(await work.reads.read(() => { const read = args.rawStore.deletedRows; current(); return read.call(args.rawStore); }), current);

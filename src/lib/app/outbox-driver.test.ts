@@ -12,7 +12,7 @@ function queued(n: number, type: 'event' | 'blob' = 'event'): PlanRow {
   const key = { type, ref: hash(n) };
   return { row: { ...key, id: outboxKeyOf(key), createdAt: n, relays: {} }, source: { kind: 'fact', proof: 'folded' }, dependencies: new Map(), ...(type === 'blob' ? { media: { kind: 'uploadable' as const, localBytes: true, accepted: [] } } : {}) };
 }
-function world(rows: PlanRow[] = [queued(1)], authenticateBlobUpload?: OutboxDriverPorts['authenticateBlobUpload']) {
+function world(rows: PlanRow[] = [queued(1)], authenticateBlobUpload?: OutboxDriverPorts['authenticateBlobUpload'], carry?: OutboxDriverPorts['carry']) {
   const clock = fakeClock(100_000), env = fakeEnv(); let active = true, revision = 1, tokenId = 0;
   const timerSchedules: number[] = []; let timerLimit = Infinity, reads = 0;
   const timers = { schedule(ms:number,fn:() => void) { timerSchedules.push(ms); if(timerSchedules.length > timerLimit) throw new Error('unbounded timer rearm'); return clock.schedule(ms,fn); } };
@@ -40,7 +40,7 @@ function world(rows: PlanRow[] = [queued(1)], authenticateBlobUpload?: OutboxDri
       if (!planned || configuration.revision !== attempt.configurationRevision) return { kind: 'ignored' };
       completed.push(outcome);
       // An unavailable operation leaves durable state and its revision untouched, and the real session answers it `ignored` (outbox-session.test.ts).
-      if (outcome.kind === 'unavailable') return { kind: 'ignored' };
+      if (outcome.kind === 'unavailable' || outcome.kind === 'error' && outcome.code === 'upload-slot-busy') return { kind: 'ignored' };
       planned.row.relays[attempt.endpoint.id] = reduceEndpoint(planned.row.relays[attempt.endpoint.id], { kind: 'result', outcome, nowSec: clock.nowSeconds() }); changed();
       return { kind: 'applied' };
     },
@@ -58,8 +58,9 @@ function world(rows: PlanRow[] = [queued(1)], authenticateBlobUpload?: OutboxDri
     send(input, signal) { sends.push({ input, signal, at: clock.nowSeconds() }); return send(input, signal); }, pause() { paused++; }, async close() {},
     subscribeConnection(fn) { connectionListeners.add(fn); return () => connectionListeners.delete(fn); },
   };
-  const driver = createOutboxDriver({ session, clock, timers, env, ...(authenticateBlobUpload ? { authenticateBlobUpload } : {}), cancellation: () => cancellation(), transport, active: () => active, onError: (error) => errors.push(error) });
-  return { clock, env, rows, session, driver, sends, completed, released, resets, errors, changed, transport, timerSchedules,
+  const another = () => createOutboxDriver({ session, clock, timers, env, ...(authenticateBlobUpload ? { authenticateBlobUpload } : {}), ...(carry ? { carry } : {}), cancellation: () => cancellation(), transport, active: () => active, onError: (error) => errors.push(error) });
+  const driver = another();
+  return { clock, env, rows, session, driver, another, sends, completed, released, resets, errors, changed, transport, timerSchedules,
     prepared: () => [...tokens.values()], reads: () => reads, timerLimit: (limit:number) => { timerLimit = limit; },
     subscriptions: () => ({ environment:env.listeners(),session:listeners.size,connection:connectionListeners.size,tokens:tokens.size }),
     cancellation: (factory: () => AbortController) => { cancellation = factory; },
@@ -469,4 +470,94 @@ describe('cancellable outbox driver', () => {
     expect(w.rows[0]!.row.relays).toEqual({}); w.driver.stop(); await w.driver.settled();
   });
 
+
+  it('idle waits for the sends in flight when it is asked, not for the facts still due after them (spec 05 §5)', async () => {
+    const w = world([queued(1), queued(2), queued(3)]), answers: (() => void)[] = [];
+    w.send(() => new Promise(resolve => { answers.push(() => resolve({ kind: 'accepted' })); }));
+    w.driver.trigger('open');
+    let idle = false, settled = false; void w.driver.idle().then(() => { idle = true; }); void w.driver.settled().then(() => { settled = true; });
+    await flush(); expect(w.sends).toHaveLength(1); expect(idle).toBe(false);
+    answers[0]!(); await flush();
+    expect(w.sends).toHaveLength(2); expect(idle).toBe(true); expect(settled).toBe(false);
+    answers[1]!(); await flush(); answers[2]!(); await flush(); expect(settled).toBe(true);
+    w.driver.stop(); await w.driver.settled();
+  });
+
+  it('idle does not wait for an upload in flight; settled does', async () => {
+    const w = world([queued(1, 'blob'), queued(2)]), answers: (() => void)[] = [];
+    w.send(input => input.payload.kind === 'blob' ? new Promise(resolve => { answers.push(() => resolve({ kind: 'accepted' })); }) : Promise.resolve({ kind: 'accepted' }));
+    w.driver.trigger('open'); await flush(); expect(answers).toHaveLength(1);
+    let idle = false, settled = false; void w.driver.idle().then(() => { idle = true; }); void w.driver.settled().then(() => { settled = true; });
+    await flush(); expect(idle).toBe(true); expect(settled).toBe(false);
+    answers[0]!(); await flush(); expect(settled).toBe(true);
+    w.driver.stop(); await w.driver.settled();
+  });
+
+  it('an upload the busy slot turned away stops the uploads, not the facts, until the queue changes or 30 s have passed', async () => {
+    const w = world([queued(1, 'blob'), queued(2, 'blob'), queued(3)]), uploads = () => w.sends.filter(value => value.input.payload.kind === 'blob').map(value => value.at);
+    let busy = true;
+    w.send(async input => input.payload.kind === 'blob' && busy ? { kind: 'error', code: 'upload-slot-busy' } : { kind: 'accepted' });
+    w.rows.splice(2, 1); w.driver.trigger('open'); await w.driver.settled(); expect(uploads()).toEqual([100]);
+    w.driver.trigger('change'); await w.driver.settled(); expect(uploads()).toEqual([100]);
+    await w.clock.advance(30_000); await w.driver.settled(); expect(uploads()).toEqual([100, 130]);
+    // The other upload ended: its receipt changes the queue, and a fact saved meanwhile goes too.
+    busy = false; w.rows.push(queued(3)); w.changed(); await w.driver.settled();
+    expect(uploads()).toEqual([100, 130, 130, 130]); expect(w.sends.filter(value => value.input.payload.kind === 'event')).toHaveLength(1);
+    w.driver.stop(); await w.driver.settled();
+  });
+
+  it.each(['blob', 'event'] as const)('a waiting %s refused because a repair has that server goes within 30 s, though the end of the repair changes nothing in the queue', async type => {
+    const w = world([queued(1, type)]), prepare = w.session.prepare.bind(w.session);
+    let repairing = true;
+    w.session.prepare = async (candidate, revision) => repairing ? { kind: 'blocked', reason: 'attempt-in-flight' } : prepare(candidate, revision);
+    w.driver.trigger('open'); await w.driver.settled(); expect(w.sends).toEqual([]);
+    // Said as a wait, not as an upload that could not be prepared.
+    expect(w.driver.mediaHolds?.('1')).toEqual([]);
+    repairing = false; await w.clock.advance(30_000); await w.driver.settled(); expect(w.sends).toHaveLength(1);
+    w.driver.stop(); await w.driver.settled();
+  });
+
+  it('asks a taken server once each 30 s, however many uploads wait for it, and goes on with facts and the other server', async () => {
+    const w = world([...Array.from({ length: 20 }, (_, i) => queued(i + 1, 'blob')), queued(50)]), prepare = w.session.prepare.bind(w.session);
+    let tries = 0;
+    w.session.prepare = async (candidate, revision) => { if (candidate.key.type === 'blob') { tries++; return { kind: 'blocked', reason: 'attempt-in-flight' }; } return prepare(candidate, revision); };
+    w.rows.splice(20, 1); w.driver.trigger('open'); await w.driver.settled(); expect(tries).toBe(1);
+    await w.clock.advance(30_000); await w.driver.settled(); expect(tries).toBe(2);
+    w.rows.push(queued(50)); w.send(async () => ({ kind: 'accepted' })); w.driver.trigger('foreground'); await w.driver.settled();
+    expect(w.sends.map(value => value.input.payload.kind)).toEqual(['event']);
+    w.driver.stop(); await w.driver.settled();
+  });
+
+  it('goes on at once with what waited for a taken relay when its socket opens anew', async () => {
+    const w = world([queued(1), queued(2)]), prepare = w.session.prepare.bind(w.session);
+    let busy = true;
+    w.session.prepare = async (candidate, revision) => busy ? { kind: 'blocked', reason: 'attempt-in-flight' } : prepare(candidate, revision);
+    w.send(async () => ({ kind: 'accepted' })); w.driver.trigger('open'); await w.driver.settled(); expect(w.sends).toEqual([]);
+    busy = false; w.connected('wss://a', 'socket2'); await w.driver.settled();
+    expect(new Set(w.sends.map(value => value.input.endpoint.id))).toEqual(new Set(['wss://a']));
+    w.driver.stop(); await w.driver.settled();
+  });
+
+  it('Sync now asks the session for a reset of its own, once, and it is made before the queue is read again', async () => {
+    const w = world(); w.driver.trigger('open'); await w.driver.settled();
+    expect(w.sends).toHaveLength(1);
+    w.driver.trigger('manual'); await w.driver.settled();
+    expect(w.resets).toEqual([{ kind: 'foreground', generation: 1 }, { kind: 'manual' }]); expect(w.sends.map(value => value.at)).toEqual([100, 100]);
+    w.driver.trigger('change'); await w.driver.settled(); expect(w.resets).toHaveLength(2);
+    w.driver.stop(); await w.driver.settled();
+  });
+  it('starts with the media server after the one an earlier driver over the same session stopped at (spec 05 §5)', async () => {
+    const w = world([queued(1, 'blob')], undefined, { foreground: 0, blob: null }); w.configure({ media: [target('https://a'), target('https://b')] });
+    w.send(() => new Promise(() => {})); w.driver.trigger('open'); await flush();
+    expect(w.sends.map(value => value.input.endpoint.id)).toEqual(['https://a']);
+    // Hidden mid-upload: no receipt. The next driver is another one.
+    w.driver.stop(); const next = w.another(); next.trigger('open'); await flush();
+    expect(w.sends.map(value => value.input.endpoint.id)).toEqual(['https://a', 'https://b']);
+    next.stop();
+  });
+  it('counts foregrounds on from the driver before it over the same session', async () => {
+    const carry = { foreground: 4, blob: null }, w = world([queued(1)], undefined, carry); w.driver.trigger('open'); await w.driver.settled();
+    expect(w.resets).toEqual([{ kind: 'foreground', generation: 5 }]); expect(carry.foreground).toBe(5);
+    w.driver.stop(); await w.driver.settled();
+  });
 });

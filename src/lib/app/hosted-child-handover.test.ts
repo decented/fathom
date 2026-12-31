@@ -9,6 +9,7 @@ import { parseChildDeviceSetupQr } from '../core/sync/device-setup-qr';
 import { removalNamedDevices } from '../core/bindings/signer-only';
 import { deviceItemId } from '../core/facts/fields';
 import { epochIndexName, epochKeyName, rootKeyName, storeEpochKey, tierKey, type Fathom } from '../core';
+import { epochBringersName, readBringers } from '../core/keys/epoch-bringers';
 import { itemKey } from '../core/model/context';
 import { toHex } from '../core/bytes';
 import type { Store, Write } from '../core/store/store';
@@ -142,10 +143,11 @@ async function nameOnCurrent(f: Fathom, owner: string, vaultId: string, tierName
 
 describe('a guardian\'s device records what a hosted child profile holds (ruling F8, G2)', () => {
   it('4: the records for D name exactly the epochs D holds; when a winning rival e2 names D, P moves the tier on to e3 and does not loop', async () => {
-    const h = await hostWithSam(), { w, s, sam, row, f, samVault, mine, ownTier, familyTier, e, held, index, ownEpochs, familyEpochs, childPass, delivered } = h;
+    const h = await hostWithSam(), { w, s, sam, row, f, samVault, mine, ownTier, familyTier, e, held, index, ownEpochs, familyEpochs, childPass, delivered, handoverNames } = h;
     const remote = await rotateAwayRemote(h);
-    // Precondition: P's own fan-out staged no e2 to D, so the evidence below is the pass's own.
-    expect(await held(2)).toEqual({ own: false, family: false });
+    // Precondition: P's own fan-out staged no e2 to D, so the evidence below is the pass's own. The pass may have run by now, since a removal looks again by itself whenever something comes in (spec 04 §6),
+    // so what it recorded is made unreadable first, as in 5a: what is left is what the fan-out proves.
+    await w.stores.get(row.device)!.commit({ meta: Object.fromEntries((await handoverNames()).map((name) => [name, 'm1:AAAA'])) });
     expect(await delivered(ownTier), 'no fan-out proof of own e2 to D').not.toContain(e(2).own);
     expect(await delivered(familyTier), 'no fan-out proof of family e2 to D').not.toContain(e(2).family);
     await childPass();
@@ -154,6 +156,8 @@ describe('a guardian\'s device records what a hosted child profile holds (ruling
     expect(await delivered(ownTier), 'own epochs recorded for D').toEqual(await index(ownTier));
     expect(await delivered(familyTier), 'family epochs recorded for D').toEqual(await index(familyTier));
     expect(await index(ownTier)).toEqual([e(1).own, e(2).own]);
+    // Spec 04 §5: they count as long as the guardian's device that gave them does.
+    for (const tier of [ownTier, familyTier]) for (const epoch of await index(tier)) expect(readBringers(await h.inner.get(epochBringersName(tier))).from[epoch]).toMatchObject({ devices: [row.device], setUp: true });
     // A rival e2 naming D wins (the same id, so the same key D already holds), and then D's removal takes effect.
     await s.withHost(async (host) => {
       await nameOnCurrent(host.fathom(), sam.person, samVault.vaultId, 'keepers', ownTier, sam.device);
@@ -305,6 +309,19 @@ describe('a guardian\'s device records what a hosted child profile holds (ruling
     expect(w.errors).toEqual([]);
     await s.close();
   });
+
+  it('a tier with more epochs than a device takes: the profile gets 256 of them, the newest and the first among them, and can still be written in', async () => {
+    const h = await hostWithSam(), { f, sam, samVault, ownTier, e, childPass, index, delivered } = h;
+    const state = f.snapshot()!.model.items.get(itemKey(sam.person, samVault.vaultId, 'vault.config'))!.result.state!, tiers = structuredClone(state.fields['tiers'] as Record<string, { epochs: Epochs }>);
+    tiers[ownTier]!.epochs = [...tiers[ownTier]!.epochs, ...Array.from({ length: 299 }, (_, n) => ({ id: e(n + 2).own, root_fp: samVault.rootFp }))] as Epochs;
+    const saved = await f.saveMany([{ vaultOwner: sam.person, tierName: 'keepers', content: { type: 'vault.config', item: samVault.vaultId, op: 'edit', set: { tiers } } }],
+      { expectedItems: [{ vaultOwner: sam.person, item: samVault.vaultId, type: 'vault.config', factIds: state.factIds }] });
+    if (!saved.ok) throw new Error('config refused: ' + saved.reason);
+    await childPass(); const got = await index(ownTier);
+    expect(got).toHaveLength(256); expect([1, 2, 45, 46, 300].map((n) => got.includes(e(n).own))).toEqual([true, false, false, true, true]);
+    expect(await delivered(ownTier)).toEqual(got); expect(h.w.errors).toEqual([]);
+    await h.s.close();
+  }, 120_000);
 
   it('6 (cost pin): a second pass with no new epoch commits nothing, raises no generation, keeps the names, and causes no extra evidence read', async () => {
     const h = await hostWithSam(), { w, s, f, probe, childPass, handoverNames } = h;

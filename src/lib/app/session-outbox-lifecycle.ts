@@ -5,7 +5,7 @@ import type { BlobUploadAuthResult } from '../core/sync/blob-upload-auth-types';
 import type { AttemptToken } from '../core/sync/outbox';
 import type { RelayAuthResult } from '../core/sync/device-auth';
 import type { AttemptOutcome, OutboxConfiguration, OutboxSessionPort } from '../core/sync/outbox';
-import type { OutboxDriver, OutboxTransport, OutboxTransportAttachment } from './outbox-driver';
+import type { OutboxCarry, OutboxDriver, OutboxTransport, OutboxTransportAttachment } from './outbox-driver';
 import { loadOutboxDriver } from './outbox-driver-loader';
 import type { Environment, Timers } from './runtime-ports';
 import type { WrapPublisher, WrapTransport } from './wrap-publisher';
@@ -28,6 +28,11 @@ export interface SessionOutboxLifecyclePorts {
   /** Spec 05 §5: the gift-wrap half could not stage the family record (its envelope is over the publish limit), or can again (null). */
   wrapBlocked?(reason: 'record-too-large' | null): void;
   keysWaiting?(why: KeysWaiting | null): void;
+  /** Whether the family's facts have been read since this device opened or was cut off (wrap-publisher.ts). */
+  factsRead?(): boolean;
+  readingStill?(device: string): boolean;
+  ownKeysWait?(waits: boolean): void;
+  keysLeftOut?(some: boolean): void;
   /** Spec 05 §5–6: every configured relay asks for AUTH before it takes an identity-addressed wrap (true), or one took one again (false). */
   identityRefused?(refused: boolean): void;
   /** spec 05 §1 (2 -> 1, M4 task 11b): the accepted record has just switched back to mode 1 here and its farewell to the relays it left is still owed. The lane
@@ -42,6 +47,8 @@ export interface SessionOutboxLifecycle {
   /** The composition owner calls this when current Core or writer ownership changes. */
   changed(): void;
   mediaHolds(revision: string): readonly MediaQueueHold[];
+  /** Weekly repair's part here (`WrapPublisher.repairLocks`); false too while the gift-wrap half is not running. */
+  repairLocks(answered: Set<string>): Promise<boolean>;
   /** Actual admitted reads, factory, sends, authentication and retirement; excludes future retry timers. */
   settled(): Promise<void>;
   /** Permanent, shared physical completion, including a late transport from a revoked factory. */
@@ -73,6 +80,18 @@ function deferred<T>() {
 }
 
 const owners = new WeakMap<Fathom, object>();
+/** One queue session per Core, over many drivers and owners. */
+const carries = new WeakMap<Fathom, OutboxCarry>();
+function carryOf(core: Fathom): OutboxCarry {
+  let carry = carries.get(core);
+  if (!carry) { carry = { foreground: 0, blob: null }; carries.set(core, carry); }
+  return carry;
+}
+
+/** The Cores whose next driver opens with nobody having come back to the app since the last one opened. Any other starts every wait again (spec 05 §5). */
+const seen = new WeakSet<Fathom>();
+/** The app went off the screen: its return counts for this Core, also when nothing was sending meanwhile. */
+export function appHidden(core: Fathom): void { seen.delete(core); }
 
 /**
  * The publish lane's transport pause (spec 05 §6). The outbox driver pauses on hide, offline or a configuration change; while a gift wrap is in flight (an owned
@@ -107,6 +126,9 @@ export function createSessionOutboxLifecycle(ports: SessionOutboxLifecyclePorts)
   const ownership = {};
   let claimed = false;
   let enabled = false, closed = false, restart = false, occupied: Generation | null = null;
+  /** What the next driver is opened for, unless the app was away (`seen`), which starts every wait again (spec 05 §5). After Sync now, a start or a lost connection the
+   * ordinary back-off starts again, but not a wait the relay asked for; when only the family record moved, neither does. */
+  let opening: 'manual' | 'change' = 'change';
   let held = false, failure: unknown, closing: Promise<void> | null = null;
   let offCore = () => {}, offEnv = () => {};
   const report = (error: unknown): void => { try { onError?.call(undefined, error); } catch { /* Reporting grants no authority. */ } };
@@ -122,6 +144,7 @@ export function createSessionOutboxLifecycle(ports: SessionOutboxLifecyclePorts)
       return enabled && !closed && !held && selected === core && current.call(undefined) === core && writable && (mode === 2 || farewell) && visible && online;
     } catch (error) { report(error); return false; }
   };
+  const onScreen = (): boolean => { try { return env.visible(); } catch (error) { report(error); return true; } };
   const live = (g: Generation): boolean => {
     if (!g.live || occupied !== g || !eligible()) return false;
     const actualRecord = record();
@@ -167,7 +190,7 @@ export function createSessionOutboxLifecycle(ports: SessionOutboxLifecyclePorts)
         g.configuration = null; g.record = null;
         if (occupied === g) occupied = null;
         done.resolve();
-        if (restart && eligible()) { restart = false; request('open'); }
+        if (restart && eligible()) { restart = false; request('change'); }
       }
     })();
   }
@@ -294,18 +317,19 @@ export function createSessionOutboxLifecycle(ports: SessionOutboxLifecyclePorts)
           release: token => outbox.release(token), invalidate: () => outbox.invalidate(), subscribe: fn => outbox.subscribe(fn) };
         constructingDriver = true;
         g.driver = createOutboxDriver({ session, clock, timers, env, transport, active: () => live(g), cancellation: () => new AbortController(),
-          authenticateBlobUpload: (token, signal) => observeUpload(g, token, signal), onError: report });
+          authenticateBlobUpload: (token, signal) => observeUpload(g, token, signal), onError: report, carry: carryOf(core) });
         constructingDriver = false;
         if (!live(g)) { revoke(g); return; }
-        g.driver.trigger('open');
+        const reason = seen.has(core) ? opening : 'open'; opening = 'change'; seen.add(core);
+        g.driver.trigger(reason);
         // The gift-wrap half of the lane needs the pool's owned publication channel; it loads on first use, so it stays out of the initial chunk.
         const wrapTransport = g.transport as OutboxTransport & Partial<WrapTransport>;
         if (typeof wrapTransport.beginFactPublication === 'function') {
           const { createWrapPublisher } = await import('./wrap-publisher');
           if (!live(g)) { revoke(g); return; }
           g.wraps = createWrapPublisher({ core, live: () => live(g), transport: wrapTransport as WrapTransport, clock, timers, onError: report,
-            idle: () => g.driver?.settled() ?? Promise.resolve(), deferred: revision => g.driver?.deferred?.(revision) ?? [],
-            ...(ports.wrapBlocked ? { blocked: ports.wrapBlocked } : {}), ...(ports.keysWaiting ? { keysWaiting: ports.keysWaiting } : {}), ...(ports.identityRefused ? { identityRefused: ports.identityRefused } : {}),
+            idle: () => g.driver?.idle() ?? Promise.resolve(), deferred: revision => g.driver?.deferred?.(revision) ?? [],
+            ...(ports.wrapBlocked ? { blocked: ports.wrapBlocked } : {}), ...(ports.keysWaiting ? { keysWaiting: ports.keysWaiting } : {}), ...(ports.factsRead ? { factsRead: ports.factsRead } : {}), ...(ports.readingStill ? { readingStill: ports.readingStill } : {}), ...(ports.ownKeysWait ? { ownKeysWait: ports.ownKeysWait } : {}), ...(ports.keysLeftOut ? { keysLeftOut: ports.keysLeftOut } : {}), ...(ports.identityRefused ? { identityRefused: ports.identityRefused } : {}),
             ...(ports.farewellDone ? { farewellDone: ports.farewellDone } : {}) });
           g.wraps.trigger();
         }
@@ -337,7 +361,9 @@ export function createSessionOutboxLifecycle(ports: SessionOutboxLifecyclePorts)
     });
   }
   function request(reason: Parameters<OutboxDriver['trigger']>[0]): void {
-    if (!eligible()) { if (occupied) revoke(occupied); return; }
+    if (!eligible()) { opening = 'manual'; if (!onScreen()) appHidden(core); if (occupied) revoke(occupied); return; }
+    // Sync now with no driver to take it: the one that opens next does.
+    if (reason === 'manual' && opening === 'change' && !(occupied?.live && occupied.driver)) opening = 'manual';
     if (occupied) {
       if (!occupied.live) restart = true;
       else if (occupied.record !== null && occupied.record !== record()) { restart = true; revoke(occupied); }
@@ -374,6 +400,7 @@ export function createSessionOutboxLifecycle(ports: SessionOutboxLifecyclePorts)
     },
     changed: () => request('change'), settled,
     mediaHolds(revision) { return occupied && live(occupied) ? occupied.driver?.mediaHolds?.(revision) ?? [] : []; },
+    repairLocks(answered) { return occupied && live(occupied) && occupied.wraps ? occupied.wraps.repairLocks(answered) : Promise.resolve(false); },
     close() {
       if (closing) return closing;
       const done = deferred<void>(); closing = done.promise;

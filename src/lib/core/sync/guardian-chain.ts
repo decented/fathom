@@ -18,7 +18,7 @@ import { buildRecordWrap, wireDigest } from './record-wrap';
 // record lists a device for the guardian, the guardian leaves, or this person no longer manages (hello-publication.ts `helloSuperseded`); its marker stays, so
 // each version goes to each guardian identity once from this device (a guardian whose devices are all removed later is not sent the chain again). There is no
 // cap on the chain: at most `GUARDIAN_CHAIN_PER_CALL` copies are stored a call, and the publish lane calls again before each staging round until none is owed.
-// The one way a version goes again is the invitee's retry (spec 01 §6, `planGuardianChainRewrap`).
+// A version goes again in two cases (spec 01 §6): the invitee's retry (`planGuardianChainRewrap`), and a new invitation to the same guardian.
 
 export type EnsureGuardianChainsResult =
   | { kind: 'stored'; count: number }

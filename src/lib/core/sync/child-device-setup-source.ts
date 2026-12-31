@@ -207,8 +207,7 @@ export function childDeviceSetupPacket(deps: ChildSetupDeps, id: string): Promis
           binding: ceremony.binding, chain: raw.events, facts, rng: deps.rng, clock: deps.clock, scope, check: () => { if (!deps.open()) throw new ChildDeviceSetupError('invalid-packet'); } });
       } catch (error) { return { kind: 'refused', reason: refusal(error) }; }
       // Record before release (ruling F7, H2): the build refused a device a removal names, a signer-only one or one with no live binding, against `snapshot`;
-      // the commit happens only while the session is still the writer on that very snapshot. Every failure is a refusal with an existing reason, never a
-      // throw: the screen's `send` does not catch one (ui/setup/child-device-setup-source.svelte.ts).
+      // the commit happens only while the session is still the writer on that very snapshot. Every failure is a refusal with an existing reason, never a throw.
       let recorded: Awaited<ReturnType<ChildSetupDeps['handOver']>>;
       try { recorded = await deps.handOver(snapshot, target, built.carried); } catch { recorded = 'failed'; }
       if (recorded === 'closed') return { kind: 'refused', reason: 'closed' };

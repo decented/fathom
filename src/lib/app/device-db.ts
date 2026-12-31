@@ -39,7 +39,7 @@ export const replayKey = (target: string): string => `replay:${target}`;
 
 /**
  * The export settings of one profile (spec 05 §4, 15 §2; read by the export reminder, Task 18, written by the export, Task 20): when it last exported (decimal seconds),
- * '1' when it turned the reminder off, and when it last said "not now" (decimal seconds). A re-key carries them to the new profile id (spec 15 §4 "The per-profile device
+ * '1' when it turned the reminder off, when it last said "not now" (decimal seconds), and the browser download nobody has answered for yet (JSON, `ui/backup/export-made.ts`). A re-key carries them to the new profile id (spec 15 §4 "The per-profile device
  * settings are carried over").
  */
 export const lastExportKey = (profileId: string): string => `last-export-at:${profileId}`;
@@ -53,6 +53,8 @@ export const RESTORE_RECOVER_ID = 'restore-recover';
  * so a reload or a sleeping signer never loses it. JSON: `{ from, label, platform }`.
  */
 export const restoreRecoverKey = (profileId: string): string => `restore-recover:${profileId}`;
+/** The children's devices a finished restore removed on the person's word, until they have seen that nothing tells the device itself (spec 02 §2): a JSON list of device keys. */
+export const restoreTellKey = (profileId: string): string => `restore-tell:${profileId}`;
 /**
  * A guardian's allowance for one child profile to change their own lock (spec 15 §3, 05 §4): '1' when allowed, no setting when not. `removeProfile` deletes it with the
  * child's profile, so a profile id that is gone leaves nothing behind.
@@ -77,13 +79,14 @@ export const communityCacheKey = (profileId: string): string => `community-cache
  * Named calendars hidden on the Calendar screen of one profile (spec 09 §14, app/calendar-layers.ts): JSON `{ v: 1, hidden: [<calendar item id>, ...] }`, absent when every calendar
  * is shown. A view choice only, device-local, never synced or exported. A re-key carries it to the new profile id; `removeProfile` and device removal delete it.
  */
+export const exportAskedKey = (profileId: string): string => `export-asked:${profileId}`;
 export const calendarLayersKey = (profileId: string): string => `calendar-layers:${profileId}`;
 /**
  * Timestamping (M7 finish, D1/D4): an adult profile's opt-in and its local queue of batches waiting for a Bitcoin attestation, one JSON value (app/stamp.ts); absent
  * means off. Device-local, never synced; turning it off deletes it. A re-key carries it to the new profile id; `removeProfile` deletes it.
  */
 export const timestampsKey = (profileId: string): string => `timestamps:${profileId}`;
-export const exportSettingKeys: ReadonlyArray<(profileId: string) => string> = [lastExportKey, reminderOffKey, reminderDismissedKey];
+export const exportSettingKeys: ReadonlyArray<(profileId: string) => string> = [lastExportKey, reminderOffKey, reminderDismissedKey, exportAskedKey];
 /**
  * A guardian profile's family flows under way (spec 05 §4, 15 §3 "Family flows under way"): a plain device setting, JSON `{ v: 1, flows: [...] }` with each flow's kind, step and ids,
  * never names (family-making.ts). It is plain because a re-key of a profile whose lock is forgotten has no keys to read the sealed progress with, and reads this instead.
@@ -96,7 +99,7 @@ export const familyMakingKey = (guardianProfileId: string): string => `family-ma
  * new id by the re-key's family step (rekey.ts), not copied. All of them are deleted for the old id. `child-lock-self` belongs to a child profile, whose id a guardian's re-key does
  * not change; `held-judged` and `replay` are the exchange's bookkeeping, per source and target.
  */
-export const carriedSettingKeys: ReadonlyArray<(profileId: string) => string> = [...exportSettingKeys, ...notificationSettingKeys, holesDoneKey, communitiesKey, calendarLayersKey, timestampsKey];
+export const carriedSettingKeys: ReadonlyArray<(profileId: string) => string> = [...exportSettingKeys, ...notificationSettingKeys, holesDoneKey, communitiesKey, calendarLayersKey, timestampsKey, restoreTellKey];
 export const profileSettingKeys: ReadonlyArray<(profileId: string) => string> = [...carriedSettingKeys, restoreRecoverKey, familyMakingKey, communityCacheKey];
 /** The per-profile settings `removeProfile` deletes with the profile (spec 05 §4: profile ids are never reused, so they would only linger); both adapters loop over this list. */
 export const removedWithProfileKeys: ReadonlyArray<(profileId: string) => string> = [heldJudgedKey, replayKey, childLockSelfKey, ...profileSettingKeys];
@@ -140,7 +143,7 @@ export interface ProfileAdvance {
  * What a profile may change after creation. `cursor` and `published` move only through `advance`, which never goes backwards; `setup` only
  * through `updateSetup` (spec 01 §4 "Resuming, in detail": first-run progress is compare-and-set, and a plain patch must not bypass it).
  */
-export type ProfilePatch = Partial<Pick<ProfileRow, 'role' | 'name' | 'colour' | 'lock' | 'lockRequired' | 'familyId' | 'anchor'>>;
+export type ProfilePatch = Partial<Pick<ProfileRow, 'role' | 'name' | 'colour' | 'lock' | 'lockRequired' | 'unlisted' | 'inFamily' | 'vault' | 'vaultVersion' | 'familyId' | 'anchor' | 'replaced'>>;
 
 /** A compare-and-set write of first-run progress (spec 01 §4 "Resuming, in detail"): the new `setup` is required, the rest of the patch is optional. */
 export type SetupPatch = ProfilePatch & { setup: NonNullable<ProfileRow['setup']> };
@@ -206,6 +209,7 @@ export interface DeviceDb {
   /**
    * Adds a profile. Its `cursor` is the exchange head read in the same transaction (spec 05 §4: history comes from a
    * replay, and rows already past every other cursor may be gone), `published` is 0. Throws `DuplicateProfile`.
+   * The profiles `row.replaced` names leave the list in the same write, with what `removeProfile` deletes, so no stop leaves both or neither (spec 01 §7).
    */
   addProfile(row: ProfileInsert): Promise<ProfileRow>;
   /** Atomically exclude every current same-person row and add this row WITH its opaque target

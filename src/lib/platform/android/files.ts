@@ -1,6 +1,6 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { toBase64 } from '../../core/bytes';
-import type { SavedFile } from '../saved-file';
+import { FileNameTaken, FilePlaceUnknown, type SavedFile } from '../saved-file';
 
 export interface AndroidFiles {
   beginSave(args: { name: string; mime: string; size: number }): Promise<{ cancelled: true } | { cancelled: false; ticket: string; name?: string | null }>;
@@ -17,7 +17,11 @@ export async function saveAndroidFile(files: AndroidFiles, name: string, mime: s
 
 /** The same, reading the file a part at a time. */
 export async function saveAndroidSource(files: AndroidFiles, name: string, mime: string, source: { size: number; read(offset: number, length: number): Promise<Uint8Array> }): Promise<SavedFile | null> {
-  const selected = await files.beginSave({ name, mime, size: source.size });
+  const selected = await files.beginSave({ name, mime, size: source.size }).catch((error: unknown) => {
+    // FathomFilesPlugin.kt: the chosen document already holds something, or may, and was left as it was.
+    const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
+    throw code === 'NameTaken' ? new FileNameTaken() : code === 'PlaceUnknown' ? new FilePlaceUnknown() : error;
+  });
   if (selected.cancelled) return null;
   const ticket = selected.ticket;
   if (typeof ticket !== 'string' || !/^[a-f0-9-]{36}$/.test(ticket)) throw new TypeError('Invalid native file selection');

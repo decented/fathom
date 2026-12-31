@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure';
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import { wireJson } from '../../core/events/wire';
 import { DEVICE_SETUP_ENVELOPE_MAX_BYTES } from '../../core/sync/device-setup-message';
 
@@ -14,7 +14,13 @@ const view = vi.hoisted(() => ({ calls: [] as Call[], identity: 'accepted' as st
   pool: null as null | { jobs: number; peak: number; sockets: string[]; by: Record<string, string> },
   /** A relay that answers each read from its store (newest first, `until`/`since` inclusive), at most `cap` a page, and whose read the Worker's queue cuts at `cut`
    * events (`bounded: queue-limit`); set, it replaces the scripted `pages`. */
-  relay: null as null | { wires: string[]; cap?: number; cut?: number; deaf?: boolean } }));
+  relay: null as null | { wires: string[]; cap?: number; cut?: number; deaf?: boolean },
+  /** The next page of a read per endpoint, `null` for one that ends empty; set, it replaces the scripted `pages`. */
+  page: null as null | ((endpoint: string, filter: Record<string, unknown>) => string[]),
+  /** How long a relay takes to answer each read. */
+  readMs: null as null | ((endpoint: string) => number),
+  /** What a device-authenticated publication ends with, per endpoint and wire, and when; set, it replaces `deviceOutcomes`. */
+  publish: null as null | ((endpoint: string, wire: string) => Promise<unknown>) }));
 vi.mock('./sync-transport', () => ({
   createBrowserSyncPool: () => ({
     attach(attachment: { authenticate(input: { endpoint: string; challenge: string }, signal: AbortSignal): Promise<unknown> }) {
@@ -42,13 +48,14 @@ vi.mock('./sync-transport', () => ({
         },
         beginFactPublication(input: { endpoint: { id: string }; payload: { wire: string } }) {
           view.calls.push({ method: 'device', endpoint: input.endpoint.id, wire: input.payload.wire });
+          if (view.publish) { const result = view.publish(input.endpoint.id, input.payload.wire); return { result, settled: result.then(() => {}), cancel() {} }; }
           return settle(view.deviceOutcomes.length ? view.deviceOutcomes.shift() : { kind: view.device });
         },
         receive(query: { endpoint: string; filter: Record<string, unknown> }, callbacks: { batch(sequence: number, wires: readonly string[]): Promise<unknown> }) {
           // As the Worker: one finite query pool-wide, a second is refused busy.
           if (view.outstanding) { const busy = Promise.resolve({ stop: { kind: 'unavailable', reason: 'busy' } }); return { result: busy, settled: Promise.resolve(), cancel() {} }; }
           view.calls.push({ method: 'receive', endpoint: query.endpoint, filter: query.filter });
-          let page = view.pages.shift() ?? [], stop = view.stops.shift() ?? view.receiveStop;
+          let page = view.page?.(query.endpoint, query.filter) ?? view.pages.shift() ?? [], stop = view.stops.shift() ?? view.receiveStop;
           if (view.relay) {
             const relay = view.relay, { since, limit } = query.filter as { since?: number; limit: number }, until = relay.deaf ? undefined : (query.filter as { until?: number }).until;
             const at = (wire: string) => (JSON.parse(wire) as { created_at: number }).created_at;
@@ -59,7 +66,8 @@ vi.mock('./sync-transport', () => ({
           }
           view.outstanding++;
           const [kind, reason] = stop.split(':');
-          const result = (async () => { await Promise.resolve(); if (page.length) await callbacks.batch(1, page); return { stop: { kind, ...(reason ? { reason } : {}) }, receivedEvents: page.length, receivedBytes: 0, deliveredEvents: page.length, relayComplete: 'unverified' }; })();
+          const wait = view.readMs?.(query.endpoint);
+          const result = (async () => { await (wait ? new Promise(resolve => setTimeout(resolve, wait)) : Promise.resolve()); if (page.length) await callbacks.batch(1, page); return { stop: { kind, ...(reason ? { reason } : {}) }, receivedEvents: page.length, receivedBytes: 0, deliveredEvents: page.length, relayComplete: 'unverified' }; })();
           const settled = result.then(() => { view.outstanding--; });
           return { result: settled.then(() => result), settled, cancel() {} };
         },
@@ -93,10 +101,10 @@ const manyRelays = (count: number) => Array.from({ length: count }, (_, n) => `w
 const signed = { kind: 'signed', eventId: 'e'.repeat(64), eventWire: '{}' } as const;
 
 beforeEach(() => {
-  view.calls = []; view.identity = 'accepted'; view.device = 'accepted'; view.deviceOutcomes = []; view.stops = []; view.pages = []; view.liveWires = []; view.receiveStop = 'eose'; view.attached = null; view.lockWaitMs = 0; view.outstanding = 0; view.relay = null; view.pool = null;
+  view.calls = []; view.identity = 'accepted'; view.device = 'accepted'; view.deviceOutcomes = []; view.stops = []; view.pages = []; view.liveWires = []; view.receiveStop = 'eose'; view.attached = null; view.lockWaitMs = 0; view.outstanding = 0; view.relay = null; view.pool = null; view.page = null; view.readMs = null; view.publish = null;
   vi.stubGlobal('window', globalThis);
 });
-afterEach(() => { vi.unstubAllGlobals(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('hello send (target)', () => {
   it('sends on the unauthenticated identity connection to every QR relay, never answering AUTH there', async () => {
@@ -306,6 +314,148 @@ describe('setup data send (source)', () => {
       .rejects.toMatchObject({ name: 'NetworkError' });
     expect(view.calls).toHaveLength(2);
   });
+  describe('with a relay that does not answer', () => {
+    const relayC = 'wss://c.relay.example', TIMEOUT = 10_000, healthy = () => new Promise(resolve => setTimeout(() => resolve({ kind: 'accepted' }), 50));
+    const dead = () => new Promise(resolve => setTimeout(() => resolve({ kind: 'error', code: 'timeout' }), TIMEOUT));
+    const facts = (count: number) => Array.from({ length: count }, (_, n) => stand(n + 1, 4460)), wraps = (count: number) => Array.from({ length: count }, (_, n) => stand(n + 1001, 1059)), index = stand(9999, 1059);
+    /** Runs a send on fake time to its end: how it ended, and how long after its start each wire was first sent. */
+    async function run(wires: string[], relays: string[]) {
+      const { sendDeviceSetupData } = await import('./device-setup-relays'), sentAt = new Map<string, number>(), taken = new Map<string, Set<string>>(), publish = view.publish!;
+      vi.useFakeTimers();
+      const from = Date.now();
+      view.publish = (endpoint, wire) => { if (!sentAt.has(wire)) sentAt.set(wire, Date.now() - from); return publish(endpoint, wire); };
+      let ended: 'sent' | Error | null = null;
+      void sendDeviceSetupData({ wires, index: [index], relays, signal: new AbortController().signal, authenticate: async () => signed, delivered: taken }).then(() => { ended = 'sent'; }, (error: Error) => { ended = error; });
+      for (let at = 0; !ended && at < 4_000; at++) await vi.advanceTimersByTimeAsync(250);
+      return { ended: ended as 'sent' | Error | null, took: Date.now() - from, sentAt, holds: (relay: string) => [...taken.values()].filter(set => set.has(relay)).length };
+    }
+    it.each([relayA, relayC])('is given up on after two failures in a row, so the others\' quorum is not kept waiting (%s dead)', async (gone) => {
+      const relays = [relayA, relayB, relayC], wires = [...facts(60), ...wraps(20)];
+      view.publish = endpoint => endpoint === gone ? dead() : healthy();
+      const send = await run(wires, relays);
+      expect(send.ended).toBe('sent');
+      // Two failures one after the other, and the attempts already under way at the second: three timeouts at most, whatever the number of wires.
+      expect(send.sentAt.get(index)).toBeLessThanOrEqual(3 * TIMEOUT); expect(send.took).toBeLessThanOrEqual(3 * TIMEOUT + 1_000);
+      for (const relay of relays) expect(send.holds(relay), relay).toBe(relay === gone ? 0 : wires.length + 1);
+    });
+    it('is not given up on for one dropped connection, however many sends were on it', async () => {
+      // Relay C is slower than the others, so several sends are on its one connection when that drops, three seconds in.
+      let dropped = 0, from = 0;
+      view.publish = endpoint => {
+        if (endpoint !== relayC) return healthy();
+        from ||= Date.now();
+        const left = from + 3_000 - Date.now(), lost = left > 0 && left < 400;
+        if (lost) dropped++;
+        return new Promise(resolve => setTimeout(() => resolve(lost ? { kind: 'error', code: 'connection' } : { kind: 'accepted' }), lost ? left : 400));
+      };
+      const send = await run(facts(30), [relayA, relayB, relayC]);
+      expect(send.ended).toBe('sent');
+      expect(dropped).toBeGreaterThanOrEqual(2);
+      // Every wire but, at most, those that were on the dropped connection.
+      expect(send.holds(relayC)).toBeGreaterThanOrEqual(31 - dropped);
+    });
+    it('is still asked for every wire that lacks quorum without it, and the stage still needs its quorum', async () => {
+      const wires = facts(4);
+      view.publish = endpoint => endpoint === relayB ? dead() : healthy();
+      const send = await run(wires, [relayA, relayB]);
+      expect(send.ended).toMatchObject({ name: 'NetworkError' });
+      expect(send.sentAt.has(index)).toBe(false);
+      for (const wire of wires) expect(view.calls.some(call => call.endpoint === relayB && call.wire === wire)).toBe(true);
+    });
+    it('brings the quorum itself when it answers again, for wires another relay refuses', async () => {
+      const wires = facts(6);
+      let failed = 0;
+      view.publish = endpoint => endpoint === relayA ? Promise.resolve({ kind: 'refused', note: 'blocked: no' }) : endpoint === relayC && failed < 6 ? (failed++, dead()) : healthy();
+      const send = await run(wires, [relayA, relayB, relayC]);
+      expect(send.ended).toBe('sent'); expect(send.holds(relayC)).toBe(7);
+    });
+    it('is asked nothing more once the stage\'s time is up, so a send that cannot reach its quorum is held soon after', async () => {
+      const wires = facts(60);
+      view.publish = endpoint => endpoint === relayB ? dead() : healthy();
+      const send = await run(wires, [relayA, relayB]);
+      expect(send.ended).toMatchObject({ name: 'NetworkError' });
+      // The stage's 120 s, and the attempts under way at its end.
+      expect(send.took).toBeLessThanOrEqual(120_000 + TIMEOUT + 1_000);
+      expect(send.holds(relayA)).toBe(60); expect(send.sentAt.has(index)).toBe(false);
+    });
+    it('is told from one that is only slow, which gets every first attempt however long they take', async () => {
+      view.publish = endpoint => endpoint === relayB ? new Promise(resolve => setTimeout(() => resolve({ kind: 'accepted' }), 9_000)) : healthy();
+      const send = await run(facts(60), [relayA, relayB]);
+      expect(send.ended).toBe('sent'); expect(send.took).toBeGreaterThan(150_000); expect(send.holds(relayB)).toBe(61);
+    });
+    it('has what is left for it dropped in one go, not one search of the queue for each wire', async () => {
+      const { sendDeviceSetupData } = await import('./device-setup-relays'), count = 600, wires = facts(count);
+      // Every look at a queued wire reads how many relays have it.
+      let looks = 0, before = 0, after = 0;
+      class Counted extends Set<string> { override get size(): number { looks++; return super.size; } }
+      const taken = new Map<string, Set<string>>(wires.map(wire => [idOfWire(wire), new Counted()]));
+      view.publish = (endpoint, wire) => { if (wire !== index) before = looks; else after ||= looks; return endpoint === relayC ? dead() : healthy(); };
+      vi.useFakeTimers();
+      let ended = false;
+      void sendDeviceSetupData({ wires, index: [index], relays: [relayA, relayB, relayC], signal: new AbortController().signal, authenticate: async () => signed, delivered: taken }).then(() => { ended = true; });
+      for (let at = 0; !ended && at < 1_000; at++) await vi.advanceTimersByTimeAsync(250);
+      expect(ended).toBe(true);
+      // Between the last fact's send and the index: a few passes over the queue.
+      expect(after - before).toBeLessThan(30 * count);
+    });
+  });
+  describe('when the pool has no connection free (`cancelled`)', () => {
+    const facts = Array.from({ length: 40 }, (_, n) => stand(n + 1, 4460)), index = stand(9999, 1059), cancelled = { kind: 'unavailable', reason: 'cancelled' };
+    async function run(wires: string[], relays: string[], signal = new AbortController().signal) {
+      const { sendDeviceSetupData } = await import('./device-setup-relays');
+      vi.useFakeTimers();
+      let ended: 'sent' | Error | null = null;
+      void sendDeviceSetupData({ wires, index: [index], relays, signal, authenticate: async () => signed }).then(() => { ended = 'sent'; }, (error: Error) => { ended = error; });
+      for (let at = 0; !ended && at < 4_000; at++) await vi.advanceTimersByTimeAsync(250);
+      return ended as 'sent' | Error | null;
+    }
+    it('tries the wire again, so five relays of which three refuse still carry a set-up on the other two', async () => {
+      // Four sockets, as in the pool: a publication to a relay without one closes the socket least recently used, and is refused while that closes.
+      const relays = manyRelays(5), sockets = new Map<string, number>();
+      let closing = false, use = 0;
+      view.publish = async endpoint => {
+        if (!sockets.has(endpoint)) {
+          if (closing) return cancelled;
+          if (sockets.size >= 4) { closing = true; const [oldest] = [...sockets].sort((a, b) => a[1] - b[1])[0]!; setTimeout(() => { sockets.delete(oldest); closing = false; }, 100); return cancelled; }
+        }
+        sockets.set(endpoint, ++use);
+        await new Promise(resolve => setTimeout(resolve, 50));
+        return relays.indexOf(endpoint) < 3 ? { kind: 'refused', note: 'blocked: no' } : { kind: 'accepted' };
+      };
+      expect(await run(facts, relays)).toBe('sent');
+    });
+    it('gives up after the same five retries as for any other reason', async () => {
+      view.publish = async endpoint => endpoint === relayB ? cancelled : { kind: 'accepted' };
+      expect(await run(facts.slice(0, 1), [relayA, relayB])).toMatchObject({ name: 'NetworkError' });
+      expect(view.calls.filter(call => call.endpoint === relayB)).toHaveLength(6);
+    });
+    it('tries the wire again past the stage\'s time too, within the same five retries, since the relay was never asked', async () => {
+      // Both relays are healthy and slow: the packet needs more than two minutes. Past them, each wire's first offers to relay B meet a socket that is still closing.
+      const from = Date.now(), refused = new Map<string, number>(), slow = () => new Promise(resolve => setTimeout(() => resolve({ kind: 'accepted' }), 9_000));
+      let refusals = 5;
+      view.publish = async (endpoint, wire) => {
+        const count = refused.get(wire) ?? 0;
+        if (endpoint !== relayB || wire === index || Date.now() - from < 125_000 || count >= refusals) return slow();
+        refused.set(wire, count + 1); return cancelled;
+      };
+      expect(await run(facts, [relayA, relayB])).toBe('sent');
+      expect(refused.size).toBeGreaterThan(0);
+      vi.useRealTimers(); refused.clear(); refusals = Infinity;
+      const again = Date.now(), calls = view.calls.length;
+      view.publish = async (endpoint, wire) => {
+        if (endpoint !== relayB || Date.now() - again < 125_000) return slow();
+        refused.set(wire, (refused.get(wire) ?? 0) + 1); return cancelled;
+      };
+      expect(await run(facts, [relayA, relayB])).toMatchObject({ name: 'NetworkError' });
+      expect(view.calls.length).toBeGreaterThan(calls); expect(new Set(refused.values())).toEqual(new Set([6]));
+    });
+    it('asks no more once the caller has cancelled', async () => {
+      const stop = new AbortController();
+      view.publish = async () => { stop.abort(); return cancelled; };
+      expect(await run(facts.slice(0, 1), [relayA], stop.signal)).toMatchObject({ name: 'AbortError' });
+      expect(view.calls).toHaveLength(1);
+    });
+  });
   it('refuses a packet without its index or with a wire of another kind', async () => {
     const { sendDeviceSetupData } = await import('./device-setup-relays'), input = { relays: [relayA], signal: new AbortController().signal, authenticate: async () => signed };
     await expect(sendDeviceSetupData({ ...input, wires: [stand(1, 4460)], index: [] })).rejects.toThrow();
@@ -370,6 +520,68 @@ describe('setup data collect (target)', () => {
     const byId = view.calls.filter(call => call.method === 'receive' && (call.filter!.kinds as number[])[0] === 4460).map(call => call.endpoint);
     expect(byId).toEqual([relayA, relayB, relayB]);
     expect(accepted).toEqual(facts);
+  });
+  it('stops reading a relay that serves junk wraps without end once the bytes kept from it pass the bound, and takes the packet from another', async () => {
+    const { collectDeviceSetupData } = await import('./device-setup-relays'), { deviceSetupPacketDigest } = await import('../../core/sync/device-setup-index');
+    const accepted: string[] = [], indexWire = wrapAt(9), wrapWire = wrapAt(2), fact = factWire(1), ids = [idOfWire(fact), idOfWire(wrapWire)];
+    const honest: Record<string, string[][]> = { [relayB]: [[wrapWire, indexWire], [], [fact]] };
+    // Validly signed wraps to the new device, each page a second older than the last, 32 KiB each.
+    let served = 0;
+    view.page = endpoint => endpoint === relayA ? [wrap(now - 10 - served++, 'x'.repeat(32 * 1024), key)] : honest[endpoint]!.shift() ?? [];
+    await collectDeviceSetupData({ relays: [relayA, relayB], device, signal: new AbortController().signal, authenticate: async () => signed,
+      open: wire => wire === indexWire ? { packet: deviceSetupPacketDigest(ids), part: 0, parts: 1, ids, at: 1 } : null, accept: wire => { accepted.push(wire); } }, 256 * 1024);
+    expect(accepted).toEqual([fact, wrapWire]);
+    // Eight wraps of a little over 32 KiB pass 256 KiB.
+    expect(view.calls.filter(call => call.method === 'receive' && call.endpoint === relayA && (call.filter!.kinds as number[])[0] === 1059)).toHaveLength(8);
+  });
+  /** Runs a collect on fake time to its end: what it handed over, and how long it took. */
+  async function collected(relays: string[], indexWire: string, ids: string[]) {
+    const { collectDeviceSetupData } = await import('./device-setup-relays'), { deviceSetupPacketDigest } = await import('../../core/sync/device-setup-index');
+    vi.useFakeTimers();
+    const accepted: string[] = [], from = Date.now();
+    let ended = false;
+    void collectDeviceSetupData({ relays, device, signal: new AbortController().signal, authenticate: async () => signed,
+      open: wire => wire === indexWire ? { packet: deviceSetupPacketDigest(ids), part: 0, parts: 1, ids, at: 1 } : null, accept: wire => { accepted.push(wire); } }).then(() => { ended = true; });
+    for (let at = 0; !ended && at < 4_000; at++) await vi.advanceTimersByTimeAsync(1_000);
+    return { accepted, took: Date.now() - from };
+  }
+  it('gives one relay ten minutes of reading in all, so one that answers each page late with one more wrap can\'t hold the packet back', async () => {
+    const indexWire = wrapAt(9), wrapWire = wrapAt(2), fact = factWire(1), honest = [[wrapWire, indexWire], [], [fact]];
+    let served = 0;
+    view.readMs = endpoint => endpoint === relayA ? 14_000 : 0;
+    view.page = (endpoint, filter) => endpoint === relayB ? honest.shift() ?? [] : (filter.kinds as number[])[0] === 1059 ? [wrapAt(10 + served++)] : [];
+    const read = await collected([relayA, relayB], indexWire, [idOfWire(fact), idOfWire(wrapWire)]);
+    expect(read.accepted).toEqual([fact, wrapWire]);
+    expect(read.took).toBeLessThanOrEqual(600_000 + 15_000 + 1_000);
+    // Its time is spent: it is asked for no fact either.
+    expect(view.calls.filter(call => call.endpoint === relayA && (call.filter!.kinds as number[])[0] === 4460)).toHaveLength(0);
+  });
+  it('charges a relay only for its own reads, so a slow honest one still brings a large packet beside a slower one', async () => {
+    // 100 pages at 5 s each, over 8 minutes of its own, beside a relay that spends its ten minutes.
+    const wires = Array.from({ length: 100 }, (_, n) => wrapAt(n + 1)), indexWire = wrapAt(0);
+    let served = 0, page = 0;
+    view.readMs = endpoint => endpoint === relayA ? 14_000 : 5_000;
+    view.page = endpoint => endpoint === relayA ? [wrapAt(1_000 + served++)] : page++ === 0 ? [indexWire] : wires.slice(page - 2, page - 1);
+    const read = await collected([relayA, relayB], indexWire, wires.map(idOfWire));
+    expect(read.accepted).toEqual(wires);
+    expect(read.took).toBeGreaterThan(600_000);
+  });
+  it('the bound holds the largest set-up one relay can honestly hold: the whole record chain in envelopes, the epoch keys and the index', async () => {
+    const { PACKET_RELAY_MAX_BYTES } = await import('./device-setup-relays'), { DEVICE_SETUP_CHAIN_MAX_BYTES, DEVICE_SETUP_CHAIN_MAX_RECORDS } = await import('../../core/sync/device-setup-chain');
+    const { DEVICE_SETUP_INDEX_MAX_PARTS } = await import('../../core/sync/device-setup-message'), { EPOCH_DELIVERY_MAX_KEYS, EPOCH_ENVELOPE_MAX_BYTES } = await import('../../core/sync/device-epoch-envelope');
+    const { DEVICE_SETUP_OPEN_MAX_BYTES } = await import('../../core/sync/device-setup-metadata');
+    const index = DEVICE_SETUP_INDEX_MAX_PARTS * DEVICE_SETUP_ENVELOPE_MAX_BYTES;
+    // A child's packet has no bound of its own past the chain's. An envelope is two layers of NIP-44: each pads by at most a quarter and base64 adds a third, and the two
+    // events around them are under 1.5 KiB. Two tiers of at most 256 epochs each.
+    const envelope = (source: number) => source * 25 / 9 + 1536;
+    const child = DEVICE_SETUP_CHAIN_MAX_BYTES * 25 / 9 + DEVICE_SETUP_CHAIN_MAX_RECORDS * 1536 + index + 2 * Math.ceil(255 / (EPOCH_DELIVERY_MAX_KEYS - 1)) * EPOCH_ENVELOPE_MAX_BYTES;
+    expect(PACKET_RELAY_MAX_BYTES).toBeGreaterThanOrEqual(child);
+    // An adult's packet is refused past 8 MiB on both sides.
+    expect(PACKET_RELAY_MAX_BYTES).toBeGreaterThanOrEqual(DEVICE_SETUP_OPEN_MAX_BYTES + index);
+    // The growth taken above, on real envelopes at the worst sizes for the padding (just past a power of two).
+    const nip44 = await import('nostr-tools/nip44'), peer = getPublicKey(generateSecretKey());
+    const sealed = (kind: number, content: string) => { const own = generateSecretKey(); return wireJson(finalizeEvent({ kind, created_at: now, tags: kind === 1059 ? [['p', peer]] : [], content: nip44.encrypt(content, nip44.getConversationKey(own, peer)) }, own)); };
+    for (const size of [1, 257, 1025, 4097, 8193, 16_385]) expect(sealed(1059, sealed(13, 'r'.repeat(size))).length, String(size)).toBeLessThanOrEqual(envelope(size));
   });
 });
 

@@ -15,11 +15,13 @@ const frees = (fn: string): boolean => /finally \{[^}]*busy = false/.test(fn);
 
 describe('sign-in presses free the screen when the work throws', () => {
   const src = read('./setup/SignIn.svelte');
-  it('Try again', () => { const fn = body(src, 'async function retry()'); expect(frees(fn)).toBe(true); expect(fn).toContain("kind: 'failed'"); });
-  it('Cancel', () => { const fn = body(src, 'async function cancel()'); expect(frees(fn)).toBe(true); expect(fn).toContain("kind: 'failed'"); });
+  // `lost` puts the message up: from what the device still holds, and also when the device cannot be read.
+  it('Try again never holds the buttons, and a throw ends in the message', () => { const fn = body(src, 'async function retry()'); expect(fn).not.toContain('busy = true'); expect(fn).toMatch(/catch \{ if \(mine === attempt\) await lost\(\); \}/); });
+  it('Cancel', () => { const fn = body(src, 'async function cancel('); expect(frees(fn)).toBe(true); expect(fn).toMatch(/catch \{ await lost\(\); \}/); });
   it('a sign-in that throws leaves a message and Try again, never the old code', () => {
-    const fn = body(src, 'async function run(');
-    expect(fn).toMatch(/try \{ await work; \} catch/);
+    expect(body(src, 'async function run(')).toMatch(/try \{ await follow\(work\); \} catch \{ if \(mine === attempt\) await lost\(\); \}/);
+    const fn = body(src, 'async function lost(');
+    expect(fn).toMatch(/await shell\.refreshSetups\(\)\.catch\(/);
     expect(fn).toContain("kind: 'failed'");
   });
 });
@@ -27,6 +29,7 @@ describe('sign-in presses free the screen when the work throws', () => {
 describe('family and lock forms free the form when the begin throws', () => {
   it.each([
     ['./settings/AddGuardian.svelte', 'async function onsubmit(', 'family.begin.generic'],
+    ['./settings/InviteAgain.svelte', 'async function invite(', 'family.begin.generic'],
     ['./settings/AddChildForm.svelte', 'async function go(', 'family.begin.generic'],
     ['./settings/AddChildToDevice.svelte', 'async function start(', 'family.begin.generic'],
     ['./settings/RemoveChildProfile.svelte', 'async function start(', 'family.begin.generic'],
@@ -39,7 +42,7 @@ describe('family and lock forms free the form when the begin throws', () => {
 });
 
 describe('the give-up press on the restore banner frees itself when the core throws', () => {
-  it('AppFrame', () => expect(body(read('./shell/AppFrame.svelte'), 'async function giveUp()')).toMatch(/try \{ const \{ familyHost \} = await import\('[^']+'\); r = await familyHost\.giveUpFinishingRestore\(\); \} catch/));
+  it('RestoreBanner', () => expect(body(read('./backup/RestoreBanner.svelte'), 'async function giveUp()')).toMatch(/try \{ const \{ familyHost \} = await import\('[^']+'\); r = await familyHost\.giveUpFinishingRestore\(\); \} catch/));
 });
 
 describe('Me → Save takes one press at a time (review R8-09: a double press made two settings items)', () => {
@@ -50,4 +53,12 @@ describe('Me → Save takes one press at a time (review R8-09: a double press ma
     expect(fn).toMatch(/finally \{[^}]*saving = false/);
   });
   it('the button is disabled while saving', () => expect(src).toMatch(/<button type="submit" class="primary" disabled=\{saving \|\|/));
+});
+
+describe('a part of the entry editor that cannot load is reported, never left as an unhandled rejection', () => {
+  it('every lazy import in the markup goes through the frame’s `part`', () => {
+    const awaits = [...read('./log/EntryEditor.svelte').matchAll(/\{#await ([^}]*)\}/g)].map((m) => m[1]!);
+    expect(awaits.length).toBeGreaterThan(0);
+    for (const loading of awaits) expect(loading).toMatch(/^part\(import\('[^']+'\)\) then /);
+  });
 });

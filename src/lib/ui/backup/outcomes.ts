@@ -34,15 +34,15 @@ export function restoreProblem(o: RestoreFailure): MessageId {
     case 'family-mismatch':
       return 'setup.restore.problem.familyMismatch';
     case 'cannot-open':
-      return 'setup.restore.problem.cannotOpen';
+      return o.detail === 'newer' ? 'setup.restore.problem.newer' : 'setup.restore.problem.cannotOpen';
     case 'no-family-record':
       return 'setup.restore.problem.noRecord';
     case 'not-a-member':
       return 'setup.restore.problem.notMember';
+    case 'stopped':
+      return 'setup.restore.problem.stopped';
     case 'declined':
       return 'setup.restore.problem.declined';
-    case 'other-device':
-      return 'setup.restore.problem.otherDevice';
     case 'waiting':
       return 'setup.restore.problem.waiting';
     case 'different-identity':
@@ -62,12 +62,11 @@ export function restoreProblem(o: RestoreFailure): MessageId {
 }
 
 /**
- * Whether a restore that stopped can never go on (spec 01 §4 "Resuming, in detail"): another live device of the person, a file that cannot be opened or is damaged, a family that does not
+ * Whether a restore that stopped can never go on (spec 01 §4 "Resuming, in detail"): a file that cannot be opened or is damaged, a family that does not
  * match, a record that does not name the person or no trusted record, and root locks that stay shut. The screen then offers to give the restore up (`abandonRestore`).
  */
 export function stopsForGood(f: RestoreFailure): boolean {
   switch (f.reason) {
-    case 'other-device':
     case 'cannot-open':
     case 'family-mismatch':
     case 'not-a-member':
@@ -112,6 +111,12 @@ export function rekeyProblem(r: RekeyFailure): { id: MessageId; anyway: boolean;
     case 'needs-lock':
       return plain('lock.rekey.needsLock');
     // These two say how many, so the screen writes them itself. Neither has deleted anything: the first can still be given up; the second can't, because the old key has gone.
+    // Nothing is signed yet: the screen names what stays removed.
+    case 'stay-removed':
+    case 'child-device':
+    case 'own-device':
+    case 'relays':
+      return plain('lock.rekey.stay', true);
     case 'many-damaged':
       return plain('lock.rekey.stopped', true);
     case 'too-many-damaged':
@@ -121,8 +126,10 @@ export function rekeyProblem(r: RekeyFailure): { id: MessageId; anyway: boolean;
         case 'old-changed':
           // At the last step the person may finish anyway, after the warning; earlier, the attempt is cancelled and begun again.
           return r.step === 'cleaning' ? { id: 'lock.rekey.changed', anyway: true, cancellable: false } : plain('lock.rekey.changedEarly', true);
-        case 'other-device':
-          return plain('lock.rekey.otherDevice', true);
+        case 'removed-here':
+          return plain('lock.rekey.removedHere', true);
+        case 'other-unread':
+          return plain('lock.rekey.otherUnread', true);
         case 'signer-refused':
           return plain('lock.rekey.signerRefused');
         default: {

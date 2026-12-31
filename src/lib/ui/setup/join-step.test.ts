@@ -39,6 +39,10 @@ describe('the join screen', () => {
       expect(buttons(html)).toEqual(['Try again', 'Remove this set-up']);
     } finally { state.screen = 'open'; }
   });
+  it('waiting for the parent who invited, it says how long an invitation lasts and on which phone it works', () => {
+    state.waiting = [{ what: 'first-run', reason: 'signer-refused', detail: 'waiting-for-managing' }];
+    expect(render(JoinStep).body).toContain('this page checks again on its own. An invitation lasts 7 days and works only with the phone it was made on.');
+  });
   it('waiting on the network, it does not', () => {
     state.waiting = [{ what: 'first-run', reason: 'offline' }];
     expect(buttons(render(JoinStep).body)).toEqual([]);

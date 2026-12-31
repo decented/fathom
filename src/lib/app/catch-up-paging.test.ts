@@ -143,3 +143,16 @@ describe('paged catch-up without NIP-77 (spec 05 §6, M4 task 12a)', () => {
     expect(page).toEqual({ ids: [id(1)], oldest: 7, newest: 7 });
   });
 });
+
+describe('who had no end among the notices of removals (spec 05 §6)', () => {
+  const A = 'aa'.repeat(32), DEVICE_KEY = 'ee'.repeat(32), saved = (notices: unknown) => ({ v: 1, device: DEVICE_KEY, facts: {}, wraps: {}, notices });
+  it('is saved per relay and device: the pages and the time, never how far it was read; only for the relays the family has', () => {
+    const read = readPagingProgress(saved({ 'wss://a': { [A]: { since: 7, until: 9, top: 9, rounds: 3, long: 50 }, junk: { since: 0 } }, 'wss://b': { [A]: { since: 0 } } }), DEVICE_KEY);
+    expect(read.notices).toEqual({ 'wss://a': { [A]: { since: 0, rounds: 3, long: 50 } }, 'wss://b': { [A]: { since: 0 } } });
+    expect(keepRelays(read, ['wss://b']).notices).toEqual({ 'wss://b': { [A]: { since: 0 } } });
+    for (const wrong of [null, [], 'x', 5]) expect(readPagingProgress(saved(wrong), DEVICE_KEY).notices).toEqual({});
+    // And the relays that gave facts and no notices, for as many passes.
+    const mute = readPagingProgress({ ...saved({}), mute: { 'wss://a': { since: 0, rounds: 10, long: 50 }, 'wss://b': { since: 0, rounds: 2 } } }, DEVICE_KEY); expect(mute.mute).toEqual({ 'wss://a': { since: 0, rounds: 10, long: 50 }, 'wss://b': { since: 0, rounds: 2 } }); expect(keepRelays(mute, ['wss://b']).mute).toEqual({ 'wss://b': { since: 0, rounds: 2 } });
+    expect(readPagingProgress(saved({ 'wss://a': 3 }), DEVICE_KEY).notices).toEqual({ 'wss://a': {} }); expect(readPagingProgress(saved({}), 'cc'.repeat(32)).notices).toBeUndefined();
+  });
+});

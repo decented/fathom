@@ -24,13 +24,21 @@ type Scenario = ReturnType<typeof scenario>;
  * meanwhile make the next batch, never overrunning the queue, so a page comes as `[e1]`, then the rest. 'trickle' sends one frame a task (batches of one). 'burst' sends a whole
  * answer in one task (one batch, and past 64 rows the Worker's queue limit).
  */
-export interface FakeRelayOptions { delivery?: 'steady' | 'trickle' | 'burst'; negentropy?: 'answers' | 'refuses' }
+export interface FakeRelayOptions { delivery?: 'steady' | 'trickle' | 'burst'; negentropy?: 'answers' | 'refuses';
+  /** A question by counter (`#c`): answered unless this says that the relay turns it down, or overlooks that part of it. */
+  counters?: 'refuses' | 'overlooks';
+  /** The most events a page of this relay holds, whatever is asked for. */
+  cap?: number;
+  /** The ids of those it gives after all others of their second; without this the order in a second is by id. */
+  late?: ReadonlySet<string> }
 export function fakeRelay(events: VerifiedEvent[], nowMs: () => number, options: FakeRelayOptions = {}) {
-  const log = { reqs: [] as Record<string, unknown>[], batches: [] as number[], comparisons: 0 };
+  /** `notices`: the questions for notices of removals, kept apart from those a test of the catch-up counts. */
+  const log = { notices: [] as Record<string, unknown>[], reqs: [] as Record<string, unknown>[], batches: [] as number[], comparisons: 0 };
   const matches = (event: VerifiedEvent, filter: Record<string, unknown>): boolean => {
     const has = (name: string, value: string): boolean => { const list = filter[name] as readonly string[] | undefined; return list === undefined || list.includes(value); };
     return has('ids', event.id) && has('authors', event.pubkey) && (filter['kinds'] as readonly number[]).includes(event.kind)
       && (filter['#v'] === undefined || event.tags.some(tag => tag[0] === 'v' && has('#v', tag[1]!)))
+      && (filter['#c'] === undefined || options.counters === 'overlooks' || event.tags.some(tag => tag[0] === 'c' && has('#c', tag[1]!)))
       && (filter['#p'] === undefined || event.tags.some(tag => tag[0] === 'p' && has('#p', tag[1]!)))
       && (filter['since'] === undefined || event.created_at >= (filter['since'] as number)) && (filter['until'] === undefined || event.created_at <= (filter['until'] as number));
   };
@@ -42,11 +50,12 @@ export function fakeRelay(events: VerifiedEvent[], nowMs: () => number, options:
         const [verb, subscription, filter] = JSON.parse(frame) as [string, string, Record<string, unknown>];
         if (verb === 'CLOSE') { open = false; return; }
         if (verb !== 'REQ') return;
-        log.reqs.push(filter);
-        const rows = events.filter(event => matches(event, filter)).sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : 1)).slice(0, filter['limit'] as number);
+        ((filter['kinds'] as number[])[0] === 4470 ? log.notices : log.reqs).push(filter);
+        const rows = events.filter(event => matches(event, filter)).sort((a, b) => b.created_at - a.created_at || Number(options.late?.has(a.id) ?? false) - Number(options.late?.has(b.id) ?? false) || (a.id < b.id ? -1 : 1)).slice(0, Math.min(options.cap ?? Infinity, filter['limit'] as number)), closed = filter['#c'] !== undefined && options.counters === 'refuses';
         // The answer goes out after the REQ's own send has returned, as a socket's frames do.
         void (async () => {
           await setImmediate();
+          if (closed) { if (open) operation.receive(JSON.stringify(['CLOSED', subscription, 'unsupported: filter'])); return; }
           for (const event of rows) {
             if (!open) return;
             if (delivery !== 'burst') { while (outstanding >= 48 && open) await setImmediate(); if (!open) return; }
@@ -107,7 +116,7 @@ export async function catchUpRig(cleanup: (() => Promise<unknown>)[], relayEvent
   const tab = h.tab(), core = options.own?.core ?? (await tab.open()).fathom(), store = options.own?.store ?? h.stores.mum, slot = createRuntimeOutboxCoordinator();
   const relay = fakeRelay(relayEvents(h), () => h.clock.nowMs(), options);
   let saved: unknown = null, lane: LiveLane | null = null, body: LiveLanePorts | null = null, started = 0;
-  const passes: boolean[] = [], checks: { endpoint: string; checkedAtSec: number | null; paged: boolean }[] = [], verdicts: CatchUpVerdict[] = [];
+  const reads: (number | null)[] = [], passes: boolean[] = [], checks: { endpoint: string; checkedAtSec: number | null; paged: boolean }[] = [], verdicts: CatchUpVerdict[] = [];
   const lease = slot.lease({ current: () => core, clock: h.clock, timers: h.clock, env: tab.env, automatic: true, device: options.own?.device ?? h.s.fx.devices.mumPhone.pubkey,
     pagingProgress: { read: async () => { started++; return saved; }, write: async value => { saved = JSON.parse(JSON.stringify(value)); } },
     load: async () => ({ ...h.transport(), ...relay.transport }) as never,
@@ -115,6 +124,7 @@ export async function catchUpRig(cleanup: (() => Promise<unknown>)[], relayEvent
       body = ports;
       if (options.idle) return { start() {}, changed() {}, close: async () => {} };
       lane = createRuntimeLive({ ...ports, catchUp: (index, signal) => ports.catchUp(index, signal).then(verdict => { verdicts.push(verdict); return verdict; }),
+        factsRead: at => { reads.push(at); ports.factsRead?.(at); },
         caughtUp: (complete, relays) => { passes.push(complete); ports.caughtUp(complete, relays); },
         checked: (endpoint, check, targets) => { checks.push({ endpoint, ...check }); ports.checked?.(endpoint, check, targets); } });
       return lane;
@@ -126,5 +136,5 @@ export async function catchUpRig(cleanup: (() => Promise<unknown>)[], relayEvent
   const parked = async () => new Set((await store.parked()).map(row => row.id));
   // A pass the clock started (its five minutes) ends first, so this one is the one reported.
   const pass = async (): Promise<boolean> => { await settles(() => started === passes.length); const count = passes.length; lane!.nudge!(); await settles(() => passes.length === count + 1); return passes.at(-1)!; };
-  return { h, core, relay, body: body as unknown as LiveLanePorts, passes, checks, verdicts, held, parked, pass, saved: () => saved as { facts: Record<string, Record<string, unknown>> } };
+  return { h, core, relay, body: body as unknown as LiveLanePorts, passes, reads, checks, verdicts, held, parked, pass, saved: () => saved as { facts: Record<string, Record<string, unknown>> } };
 }

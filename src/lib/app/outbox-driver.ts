@@ -1,5 +1,5 @@
 import type { Clock } from '../core';
-import { attemptKeyOf, planOutbox, type AttemptOutcome, type AttemptToken, type DispatchCandidate, type FairCursors, type OutboxPayload, type OutboxPlan, type OutboxSessionPort, type PreparedAttempt, type ReservedAttempt } from '../core/sync/outbox';
+import { attemptKeyOf, planOutbox, type AttemptOutcome, type AttemptToken, type DispatchCandidate, type FairCursors, type OutboxPayload, type OutboxPlan, type OutboxSessionPort, type PreparedAttempt, type QueueOrder, type ReservedAttempt } from '../core/sync/outbox';
 import type { Environment, Timers } from './runtime-ports';
 import type { RelayAuthResult } from '../core/sync/device-auth';
 import type { BlobUploadAuthResult } from '../core/sync/blob-upload-auth-types';
@@ -36,6 +36,14 @@ export interface OutboxTransport {
   /** A fresh socket to `endpoint`; `eventIds` name this profile's publications that ride it (in flight there when it opened), when there are any. */
   subscribeConnection(fn: (event: { endpoint: string; connectionId: string; eventIds?: readonly string[] }) => void): () => void;
 }
+/** What one session's drivers hand on to the next: every return to the app and every new family record makes a new driver over the same session. */
+export interface OutboxCarry {
+  /** The last foreground number given to the session, which ignores one it has seen (`OutboxSessionPort.reset`). */
+  foreground: number;
+  /** Where the round of blob uploads got to. An upload cut short leaves no receipt, so a new driver starting from the front would give the one upload slot to the
+   * same photo and media server each time, and a server that stalls would keep the photos from the others. */
+  blob: QueueOrder | null;
+}
 export interface OutboxDriverPorts {
   session: OutboxSessionPort; clock: Clock; timers: Timers; env: Environment;
   cancellation(): OutboxCancellation;
@@ -43,12 +51,18 @@ export interface OutboxDriverPorts {
   /** Actual token stays inside the driver; no runtime composition is implied. */
   authenticateBlobUpload?(token: AttemptToken, signal: AbortSignal): Promise<BlobUploadAuthResult>;
   active(): boolean;
+  /** Kept by the owner of the session for its next driver; omitted, this driver is the session's only one. */
+  carry?: OutboxCarry;
   onError?(error: unknown): void;
 }
 export interface OutboxDriver {
   trigger(reason: 'open' | 'change' | 'foreground' | 'online' | 'manual'): void;
   stop(): void;
   settled(): Promise<void>;
+  /** Resolves once the plan under way when it is asked (and the triggers that reached it) has been made and the event sends then in flight have ended, whatever
+   * is due after them; `settled` waits for those too, and for uploads. A send is bounded by the transport's timeouts, a queue is not; an upload has a slot of its own and may take
+   * a quarter of an hour, so it holds nothing back here (spec 05 §5). */
+  idle(): Promise<void>;
   /** The attempts this driver holds back under queue revision `revision` (not ready, ignored or unavailable): it does not send them until the queue changes. */
   deferred?(revision: string): readonly ReservedAttempt[];
   mediaHolds?(revision: string): readonly MediaQueueHold[];
@@ -67,8 +81,8 @@ const POOL_RETRY_MS = 30_000;
 
 /** A bounded network lane independent of identity-signing rounds. Generation checks survive adapters ignoring abort. */
 export function createOutboxDriver(ports: OutboxDriverPorts): OutboxDriver {
-  let generation = 0, stopped = false, queued = false, foreground = false;
-  let foregroundSerial = 0;
+  let generation = 0, stopped = false, queued = false, foreground = false, manual = false;
+  const carry: OutboxCarry = ports.carry ?? { foreground: 0, blob: null };
   let pumping: Promise<void> | null = null;
   let cancelTimer: (() => void) | null = null;
   let storageWaitUntil = 0;
@@ -76,7 +90,12 @@ export function createOutboxDriver(ports: OutboxDriverPorts): OutboxDriver {
   let suppressedRevision: string | null = null;
   const suppressed = new Map<string, ReservedAttempt>();
   const mediaHolds = new Map<string, MediaQueueHold>();
-  function clearSuppression(): void { suppressed.clear(); mediaHolds.clear(); }
+  /** The one upload slot is another operation's (a repair): no upload is tried until the queue changes, a trigger releases the holds, or the pool timer fires. */
+  let uploadHeld = false;
+  /** Relays (for events) and media servers (for uploads) another attempt had: nothing of that kind is tried there on the same terms, as each try reads the whole queue. */
+  const taken = new Set<string>();
+  const laneOf = (type: 'event' | 'blob', endpoint: string): string => `${type}\0${endpoint}`;
+  function clearSuppression(): void { suppressed.clear(); mediaHolds.clear(); uploadHeld = false; taken.clear(); }
   function suppress(candidate: DispatchCandidate, revision: string, reason?: MediaHoldReason): void {
     if (suppressedRevision !== revision) { suppressedRevision = revision; clearSuppression(); }
     const key = attemptKeyOf(candidate);
@@ -86,14 +105,17 @@ export function createOutboxDriver(ports: OutboxDriverPorts): OutboxDriver {
     if (mediaHolds.size >= 64) mediaHolds.delete(mediaHolds.keys().next().value!);
     mediaHolds.set(key, { ref: candidate.key.ref, endpoint: candidate.endpoint, reason });
   }
-  // The suppressed attempts whose refusal was for want of a socket (`unavailable: cancelled` while the attempt was still wanted): the only ones retried on a timer.
+  // The suppressed attempts whose refusal was for want of a socket (`unavailable: cancelled` while the attempt was still wanted) or of the upload slot, or because a
+  // repair had that relay or server: the only ones retried on a timer.
   // Every other reason (signer unreachable, authorization unavailable, closed, offline, ignored) stays held until the queue revision changes, a fresh socket
   // to that relay opens, or a foreground, online or manual trigger, so a relay that refused for a real reason is not hammered.
   const poolHeld = new Set<string>();
   let cancelPoolTimer: (() => void) | null = null;
-  let cursors: FairCursors = { event: null, blob: null };
+  let cursors: FairCursors = { event: null, blob: carry.blob };
   const reservations = new Map<string, Reservation>();
   const jobs = new Set<Promise<void>>();
+  /** Those of `jobs` that send an event: what `idle` waits for. */
+  const eventJobs = new Set<Promise<void>>();
   const connections = new Map<string, string>();
   const resets = new Map<string, { endpoint: string; connectionId: string; keep?: AttemptToken }>();
   const active = (): boolean => !stopped && ports.active() && ports.env.visible() && ports.env.online();
@@ -134,7 +156,7 @@ export function createOutboxDriver(ports: OutboxDriverPorts): OutboxDriver {
       cancelPoolTimer = null;
       if (!live(expected)) return;
       for (const key of poolHeld) suppressed.delete(key);
-      poolHeld.clear();
+      poolHeld.clear(); uploadHeld = false; taken.clear();
       trigger('change');
     });
   }
@@ -148,10 +170,12 @@ export function createOutboxDriver(ports: OutboxDriverPorts): OutboxDriver {
         const prepared = await ports.session.prepare(candidate, revision);
         if (prepared.kind !== 'ready') {
           if (valid()) {
+            // Another attempt (a repair's) has that relay or server. Its end need not change the queue, so this one is tried again on the timer.
+            const inFlight = prepared.kind === 'blocked' && prepared.reason === 'attempt-in-flight';
             const reason = prepared.kind === 'blocked' && (prepared.reason === 'invalid-blob' || prepared.reason === 'invalid-blob-size')
               ? prepared.reason : 'preparation';
-            suppress(candidate, snapshotRevision, reason);
-            poolHeld.delete(key);
+            suppress(candidate, snapshotRevision, inFlight ? undefined : reason);
+            if (inFlight) { taken.add(laneOf(candidate.key.type, candidate.endpoint)); poolHeld.add(key); armPoolRetry(); } else poolHeld.delete(key);
           }
           return;
         }
@@ -185,8 +209,10 @@ export function createOutboxDriver(ports: OutboxDriverPorts): OutboxDriver {
         if (completed.kind === 'storage-error') { storageWaitUntil = ports.clock.nowSeconds() + 5; report(new Error('Outbox receipt could not be stored')); }
         else if (completed.kind === 'ignored' || completed.kind === 'closed' || outcome.kind === 'unavailable') {
           suppress(candidate, snapshotRevision, outcome.kind === 'unavailable' && outcome.reason === 'authorization-unavailable' ? 'authorization' : undefined);
+          const slotBusy = outcome.kind === 'error' && outcome.code === 'upload-slot-busy';
+          if (slotBusy) uploadHeld = true;
           // The session answers an unavailable attempt `ignored` (no receipt), so that is not a reason to hold it for good.
-          if (completed.kind !== 'closed' && outcome.kind === 'unavailable' && outcome.reason === 'cancelled') { poolHeld.add(key); armPoolRetry(); } else poolHeld.delete(key);
+          if (completed.kind !== 'closed' && (slotBusy || outcome.kind === 'unavailable' && outcome.reason === 'cancelled')) { poolHeld.add(key); armPoolRetry(); } else poolHeld.delete(key);
         }
       } catch (error) {
         if (valid()) { storageWaitUntil = ports.clock.nowSeconds() + 5; report(error); }
@@ -195,9 +221,9 @@ export function createOutboxDriver(ports: OutboxDriverPorts): OutboxDriver {
         reservations.delete(key);
       }
     })();
-    jobs.add(job);
+    jobs.add(job); if (candidate.key.type === 'event') eventJobs.add(job);
     void job.finally(() => {
-      jobs.delete(job);
+      jobs.delete(job); eventJobs.delete(job);
       // Late cleanup only releases a quarantined slot and wakes the current generation.
       if (active()) trigger('change');
     });
@@ -209,7 +235,12 @@ export function createOutboxDriver(ports: OutboxDriverPorts): OutboxDriver {
     if (storageWaitUntil > now) { arm(storageWaitUntil); return; }
     if (foreground) {
       foreground = false;
-      await ports.session.reset({ kind: 'foreground', generation: ++foregroundSerial });
+      await ports.session.reset({ kind: 'foreground', generation: ++carry.foreground });
+      if (!live(expected)) return;
+    }
+    if (manual) {
+      manual = false;
+      await ports.session.reset({ kind: 'manual' });
       if (!live(expected)) return;
     }
     const connected = [...resets.values()]; resets.clear();
@@ -222,11 +253,13 @@ export function createOutboxDriver(ports: OutboxDriverPorts): OutboxDriver {
     configRevision = snapshot.configuration.revision;
     if (suppressedRevision !== snapshot.revision) { suppressedRevision = snapshot.revision; clearSuppression(); }
     const occupied = [...reservations.values()];
-    const plan: OutboxPlan = planOutbox({ nowSec: ports.clock.nowSeconds(), snapshot, active: true, reserved: occupied, deferred: [...suppressed.values()],
-      cursors, limits: { eventSlots: Math.max(0, 4 - occupied.filter((r) => r.key.type === 'event').length), blobSlots: Math.max(0, 1 - occupied.filter((r) => r.key.type === 'blob').length), maxDispatch: 5 } });
+    const elsewhere = taken.size === 0 ? [] : snapshot.rows.flatMap(({ row }) => (row.type === 'event' ? snapshot.configuration.relays : snapshot.configuration.media)
+      .filter((target) => taken.has(laneOf(row.type, target.id))).map((target) => ({ key: { type: row.type, ref: row.ref }, endpoint: target.id })));
+    const plan: OutboxPlan = planOutbox({ nowSec: ports.clock.nowSeconds(), snapshot, active: true, reserved: occupied, deferred: [...suppressed.values(), ...elsewhere],
+      cursors, limits: { eventSlots: Math.max(0, 4 - occupied.filter((r) => r.key.type === 'event').length), blobSlots: uploadHeld ? 0 : Math.max(0, 1 - occupied.filter((r) => r.key.type === 'blob').length), maxDispatch: 5 } });
     const eligible = new Set(plan.rows.filter((row) => row.blocked === undefined).map((row) => JSON.stringify([row.key.type, row.key.ref])));
     for (const reservation of occupied) if (!eligible.has(JSON.stringify([reservation.key.type, reservation.key.ref]))) cancel(reservation);
-    cursors = plan.cursors;
+    cursors = plan.cursors; carry.blob = cursors.blob;
     for (const candidate of plan.dispatch) if (!suppressed.has(attemptKeyOf(candidate))) launch(candidate, snapshot.configuration.revision, snapshot.revision, expected);
     if (plan.nextAt !== null) arm(plan.nextAt);
     armPoolRetry();
@@ -235,6 +268,7 @@ export function createOutboxDriver(ports: OutboxDriverPorts): OutboxDriver {
     if (stopped) return;
     if (!active()) { pause(); return; }
     if (reason === 'open' || reason === 'foreground') foreground = true;
+    if (reason === 'manual') manual = true;
     if (reason === 'manual' || reason === 'online' || reason === 'foreground') { clearSuppression(); suppressedRevision = null; }
     if (pumping) { queued = true; return; }
     const expected = generation;
@@ -258,6 +292,7 @@ export function createOutboxDriver(ports: OutboxDriverPorts): OutboxDriver {
     // A fresh socket supersedes this endpoint's old work even if resetting its
     // receipts makes no durable change. Old ignored results cannot re-suppress it.
     for (const [key, attempt] of suppressed) if (attempt.endpoint === event.endpoint) suppressed.delete(key);
+    taken.delete(laneOf('event', event.endpoint)); taken.delete(laneOf('blob', event.endpoint));
     // Spec 05 §5: a publication that rides the socket is not old work. Cancelling it would discard its answer after its frame went out: a relay that
     // closes on an oversized event would be sent it again on every fresh socket, and the close would never be confirmed. The session holds one event
     // attempt per relay, so at most one is kept; any other is cancelled.
@@ -279,6 +314,12 @@ export function createOutboxDriver(ports: OutboxDriverPorts): OutboxDriver {
       jobs.add(closing); void closing.finally(() => jobs.delete(closing));
     },
     async settled() { while (pumping || jobs.size > 0) { if (pumping) await pumping; if (jobs.size > 0) await Promise.allSettled([...jobs]); } },
+    async idle() {
+      // The second is the round a trigger queued behind the first: with it, what was written or reset before this was asked has been seen.
+      if (pumping) await pumping;
+      if (pumping) await pumping;
+      await Promise.allSettled([...eventJobs]);
+    },
     deferred: revision => suppressedRevision === revision ? [...suppressed.values()].map(({ key, endpoint }) => ({ key, endpoint })) : [],
     mediaHolds: revision => active() && suppressedRevision === revision
       ? [...mediaHolds].filter(([key]) => suppressed.has(key)).map(([, value]) => ({ ...value })) : [],

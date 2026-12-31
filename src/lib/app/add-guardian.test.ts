@@ -1,13 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import * as nip44 from 'nostr-tools/nip44';
 import { generateSecretKey, getPublicKey } from 'nostr-tools/pure';
-import { memoryKeyStore } from '../core/ports';
+import { insecureSeededRng, memoryKeyStore } from '../core/ports';
 import type { FamilyRecord } from '../core';
 import { guardianJoinPlaintext, type GuardianHello } from '../core/family/guardian-join';
 import { routeIdentityWrap } from './wrap-router';
-import { addGuardianBlocked, guardianKeyOf, guardianOfferStands, judgeGuardianHello, readIssuedInvites, runListGuardianVaults, writeIssuedInvites, type GuardianOffers, type IssuedInvite } from './add-guardian';
+import { addGuardianBlocked, beginAddGuardian, guardianKeyOf, guardianOfferStands, judgeGuardianHello, openInvites, readIssuedInvites, runAddGuardian, runListGuardianVaults, writeIssuedInvites, type GuardianOffers, type IssuedInvite } from './add-guardian';
 import { decodeGuardianInvite, encodeGuardianInvite, guardianInviteLink } from './guardian-invite-link';
-import { writeSealedJson } from './key-names';
+import { readSealedJson, writeSealedJson } from './key-names';
 import type { SessionHost } from './runtime-ports';
 import type { RewrapGuardianChainResult } from '../core/sync/guardian-chain';
 
@@ -220,6 +220,19 @@ describe('confirming a guardian\'s vault', () => {
   });
 });
 
+describe('a kept version whose record was replaced', () => {
+  it('is not signed again once the invite has run out, even if it was signed before', async () => {
+    const h = await setup(recordOf(), [{ guardian: invitee, code, issuedAt: NOW - 7 * 86_400 - 1, spent: false }]);
+    h.offers.set(invitee, { id: '99'.repeat(32), guardian: invitee, name: 'Sam', code, vault, declined: false });
+    await writeSealedJson(h.host.keyStore, `guardianvault:${invitee}`, { v: 1, id: '99'.repeat(32), record: { createdAt: NOW, content: '{}', version: 4, wire: '{}', base: 'dd'.repeat(32) } });
+    const confirm = vi.fn(async () => true);
+    expect(await runListGuardianVaults(h.host, { clock: { nowSeconds: () => NOW }, confirm, onError: vi.fn() } as never, new AbortController().signal, h.offers)).toEqual({ status: 'done' });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(h.host.signer!.signEvent).not.toHaveBeenCalled();
+    expect(h.offers.size).toBe(0);
+  });
+});
+
 describe('a declined reply', () => {
   it('is not asked about again after a restart (the offers are gone), and not offered again: a new invite is a new offer', async () => {
     const h = await setup();
@@ -239,6 +252,115 @@ describe('a declined reply', () => {
     await writeIssuedInvites(h.host, { nowSeconds: () => NOW }, [{ guardian: invitee, code: code2, issuedAt: NOW - 60, spent: false }]);
     expect(await h.judge(again, { offers: restarted })).toBe('waiting');
     expect(restarted.get(invitee)?.id).toBe(again.id);
+  });
+});
+
+describe('inviting again a guardian the record names who has not joined (spec 01 §6)', () => {
+  const chain = [recordOf({ version: 1, eventId: 'e1'.repeat(32) }), recordOf({ version: 2 })];
+  /** A device with these versions and invites, the managing guardian's unless said, at a time of its own (`at`). */
+  async function deviceWith(invites: IssuedInvite[], records: readonly FamilyRecord[] = chain, person = managing) {
+    const h = await setup(records.at(-1)!, invites), at = { now: NOW }, clock = { nowSeconds: () => at.now }, answer = { yes: true }, confirm = vi.fn(async () => answer.yes), signal = new AbortController().signal;
+    const host = { ...h.host, profile: { ...h.host.profile, person }, fathom: () => ({ writable: true, snapshot: () => ({ records, ledger: { record: records.at(-1)! } }), rewrapGuardianChain: h.rewrap }) } as unknown as SessionHost;
+    const rng = insecureSeededRng('invite again'), ports = { clock, confirm, onError: vi.fn() } as never, timers = { schedule: (ms: number, fn: () => void) => { const t = setTimeout(fn, ms); return () => clearTimeout(t); } };
+    return { host, at, answer, confirm, rewrap: h.rewrap, offers: h.offers, signerDecrypt: h.signerDecrypt, begin: (guardian = invitee) => beginAddGuardian(host, rng, { guardian, name: 'Sam', colour: 'blue' }),
+      run: () => runAddGuardian(host, ports, signal), judge: (hello: GuardianHello) => judgeGuardianHello(host, clock, timers, signal, hello, h.offers, () => undefined),
+      ask: () => runListGuardianVaults(host, ports, signal, h.offers), shown: () => openInvites(host, clock), invites: () => readIssuedInvites(host) };
+  }
+  const replyTo = (invite: string, id: string): GuardianHello => helloOf({ id, code: invite, proof: proofOf(guardianJoinPlaintext(familyId, invite, vault, device)) });
+
+  it.each<[string, IssuedInvite[]]>([['ran out after its 7 days', [{ guardian: invitee, code, issuedAt: NOW - 7 * 86_400 - 1, spent: false }]], ['was lost with the phone that made it', []]])(
+    'where the invitation before %s: a new code, issued now, with nothing asked or signed; the old code opens nothing, the new one does', async (_what, before) => {
+    const h = await deviceWith(before);
+    expect(await h.shown()).toEqual([]);
+    expect(await h.begin()).toEqual({ ok: true });
+    expect(await h.run()).toEqual({ status: 'done' });
+    const invites = await h.invites(), fresh = invites[0]!.code;
+    expect(invites).toEqual([{ guardian: invitee, code: expect.stringMatching(/^[0-9a-f]{32}$/), issuedAt: NOW, spent: false }]);
+    expect(fresh).not.toBe(code);
+    expect((await h.shown()).map((invite) => [invite.name, invite.code, invite.expires])).toEqual([['Sam', fresh, NOW + 7 * 86_400]]);
+    expect(h.confirm).not.toHaveBeenCalled();
+    expect(h.host.signer.signEvent).not.toHaveBeenCalled();
+    // The record's versions go to them again: the copies of the first time may be gone from the relays.
+    expect(h.rewrap.mock.calls).toEqual([[{ expectedRecord: chain[1]!.eventId, guardian: invitee }]]);
+    expect(await h.judge(helloOf())).toBe('done');
+    expect(h.offers.size).toBe(0);
+    expect(h.signerDecrypt).not.toHaveBeenCalled();
+    expect(await h.judge(replyTo(fresh, '97'.repeat(32)))).toBe('waiting');
+    expect(h.offers.get(invitee)).toMatchObject({ code: fresh, declined: false });
+  });
+
+  it('an invitation that is still open is shown again, not doubled, and lasts no longer', async () => {
+    const open: IssuedInvite = { guardian: invitee, code, issuedAt: NOW - 3_600, spent: false }, h = await deviceWith([open]);
+    expect(await h.begin()).toEqual({ ok: true });
+    expect(await h.run()).toEqual({ status: 'done' });
+    expect(await h.invites()).toEqual([open]);
+    expect((await h.shown()).map((invite) => invite.code)).toEqual([code]);
+    expect(h.rewrap).not.toHaveBeenCalled();
+  });
+
+  it('where the record moves on meanwhile, the new invitation waits for the next run and keeps the code it started with', async () => {
+    const h = await deviceWith([]);
+    expect(await h.begin()).toEqual({ ok: true });
+    const { code: begun } = (await readSealedJson(h.host.keyStore, 'addguardian'))!;
+    h.rewrap.mockResolvedValueOnce({ kind: 'refused', reason: 'stale-record' });
+    expect(await h.run()).toEqual({ status: 'waiting', cause: 'working' });
+    expect(await h.invites()).toEqual([]);
+    expect(await h.run()).toEqual({ status: 'done' });
+    expect((await h.invites()).map((invite) => invite.code)).toEqual([begun]);
+  });
+
+  it('after a no: the open invitation is good for another reply, and once it has run out a new one is made; the reply that got the no is never asked about again', async () => {
+    const h = await deviceWith([{ guardian: invitee, code, issuedAt: NOW - 3_600, spent: false }]);
+    expect(await h.judge(helloOf())).toBe('waiting');
+    h.answer.yes = false;
+    expect(await h.ask()).toEqual({ status: 'done' });
+    expect(h.confirm).toHaveBeenCalledTimes(1);
+    expect(await h.begin()).toEqual({ ok: true });
+    expect(await h.run()).toEqual({ status: 'done' });
+    expect((await h.invites()).map((invite) => invite.code)).toEqual([code]);
+    expect(await h.judge(helloOf())).toBe('done');
+    expect(await h.judge(helloOf({ id: '97'.repeat(32) }))).toBe('waiting');
+    expect(h.offers.get(invitee)).toMatchObject({ id: '97'.repeat(32), declined: false });
+    h.at.now = NOW + 7 * 86_400;
+    expect(await h.begin()).toEqual({ ok: true });
+    expect(await h.run()).toEqual({ status: 'done' });
+    const invites = await h.invites(), fresh = invites[0]!.code;
+    expect(invites).toEqual([{ guardian: invitee, code: fresh, issuedAt: h.at.now, spent: false }]);
+    expect(fresh).not.toBe(code);
+    expect(await h.judge(replyTo(fresh, '96'.repeat(32)))).toBe('waiting');
+    expect(h.offers.get(invitee)).toMatchObject({ id: '96'.repeat(32), code: fresh, declined: false });
+  });
+
+  it('somebody with a vault is in the family already, whatever became of their invitation, and so is a child', async () => {
+    const kid = 'cc'.repeat(32), joined = recordOf({ vaults: [...recordOf().vaults, { pubkey: invitee, ...vault, rootN: 1 }], children: [{ pubkey: kid, name: 'Kit', colour: 'red', birth: '2018-01', links: [] }] } as Partial<FamilyRecord>);
+    const h = await deviceWith([], [chain[0]!, joined]);
+    for (const who of [invitee, managing, kid]) expect(await h.begin(who)).toEqual({ ok: false, reason: 'already-member' });
+  });
+
+  it.each(['before the work starts', 'while it runs'])('one who joins %s gets no new invitation, and the spent one is kept for their retry', async (when) => {
+    const records = [...chain], h = await deviceWith([], records), spent: IssuedInvite = { guardian: invitee, code, issuedAt: NOW - 3_600, spent: true, hello: helloOf().id };
+    const joins = async (): Promise<void> => {
+      await writeIssuedInvites(h.host, { nowSeconds: () => NOW }, [spent]);
+      records.push(recordOf({ version: 3, vaults: [...recordOf().vaults, { pubkey: invitee, ...vault, rootN: 1 }] }));
+    };
+    expect(await h.begin()).toEqual({ ok: true });
+    if (when === 'before the work starts') await joins();
+    else {
+      const ks = h.host.keyStore, get = ks.get.bind(ks), read = vi.spyOn(ks, 'get');
+      read.mockImplementation(async (name) => { if (name === 'guardianinvites') { read.mockImplementation(get); await joins(); } return get(name); });
+    }
+    expect(await h.run()).toEqual({ status: 'done' });
+    expect(await h.invites()).toEqual([spent]);
+    expect(h.rewrap).not.toHaveBeenCalled();
+  });
+
+  it('is for the managing guardian of a family that syncs; one with 16 guardians can invite one of them again, and nobody new', async () => {
+    expect(await (await deviceWith([], chain, invitee)).begin(managing)).toEqual({ ok: false, reason: 'not-managing-guardian' });
+    expect(await (await deviceWith([], [chain[0]!, recordOf({ storage: { mode: 1 } } as Partial<FamilyRecord>)])).begin()).toEqual({ ok: false, reason: 'needs-sync' });
+    const sixteen = recordOf({ guardians: [...recordOf().guardians, ...Array.from({ length: 14 }, (_, i) => member((0x20 + i).toString(16).repeat(32), `G${i}`))] }), full = await deviceWith([], [chain[0]!, sixteen]);
+    expect(await full.begin('dd'.repeat(32))).toEqual({ ok: false, reason: 'full' });
+    expect(await full.begin()).toEqual({ ok: true });
+    expect(await (await deviceWith([], [sixteen])).begin()).toEqual({ ok: false, reason: 'no-first-version' });
   });
 });
 

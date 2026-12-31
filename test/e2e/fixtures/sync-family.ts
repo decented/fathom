@@ -17,15 +17,18 @@ export interface SyncFamilySpec {
   /** The device key of the browser that will restore this file second. It is bound to the person here (a `device` fact by the exporting device, batched), so that browser's restore
    * finds itself already bound and leaves the replaced key's device alone (spec 02 §2 "listed or not"). Spec 02 allows no restore while a third live device is listed in the record. */
   otherDevice?: string;
+  /** Devices of the person bound here by the exporting device AND listed in the record. A browser whose key is given restores this file, or an export made after it, already bound and listed:
+   * no recovery runs there, so nothing is asked about any device and the exporting device stays live (spec 02 §2). */
+  listed?: { device: string; label: string }[];
   /** Entries the exporting profile holds. */
   facts: number;
   /** The family's media servers (bare https origins). Default none. */
   media?: string[];
 }
 
-/** A solo adult's mode-2 profile (the fake person, `relays` as the family's relays) with `facts` entries and, when `otherDevice` is given, a bound but unlisted second device, exported to `dir/name`.
+/** A solo adult's mode-2 profile (the fake person, `relays` as the family's relays) with `facts` entries and, when `otherDevice` is given, a bound but unlisted second device (the `listed` ones bound and listed), exported to `dir/name`.
  * `configTier` is the tier id the person's `vault.config` is saved under (spec 04 §6: `keepers` when the vault has one, else `private`), the `v` tag of a re-root's successor note. */
-export async function makeSyncFamilyFixture(dir: string, name: string, spec: SyncFamilySpec): Promise<{ path: string; configTier: string; privateTier: string; familyRoot: string; factIds: string[]; familyId: string; recordVersion: number }> {
+export async function makeSyncFamilyFixture(dir: string, name: string, spec: SyncFamilySpec): Promise<{ path: string; configTier: string; privateTier: string; familyRoot: string; factIds: string[]; familyId: string; recordVersion: number; exportingDevice: string }> {
   mkdirSync(dir, { recursive: true });
   const world = familyWorld({ identity: PERSON, startMs: Date.now() - 30 * 24 * 3600 * 1000 });
   const profile = await world.setUpGuardian({ ...GUARDIAN_ANSWERS, kind: 'solo', name: 'Sync Mum' }, { lock: false });
@@ -44,9 +47,18 @@ export async function makeSyncFamilyFixture(dir: string, name: string, spec: Syn
       content: { type: 'entry' as const, item: (n + 1).toString(16).padStart(32, '0'), op: 'create' as const, set: { date: '2026-09-15', mode: 'write', title: `Seed entry ${n + 1}`, text: `Text of seed entry ${n + 1}.` } },
     }));
     const other = spec.otherDevice;
-    const saved = await f.saveMany([...entries, ...(other === undefined ? [] : [{ vaultOwner: profile.person, tierName: 'family' as const,
-      content: { type: 'device' as const, item: deviceItemId(other), op: 'create' as const, set: { device: other, label: 'Second browser', platform: 'web' } } }])]);
+    const listed = spec.listed ?? [];
+    const bound = [...(other === undefined ? [] : [{ device: other, label: 'Second browser' }]), ...listed];
+    const saved = await f.saveMany([...entries, ...bound.map(({ device, label }) => ({ vaultOwner: profile.person, tierName: 'family' as const,
+      content: { type: 'device' as const, item: deviceItemId(device), op: 'create' as const, set: { device, label, platform: 'web' } } }))]);
     if (!saved.ok) throw new Error(`fixture: save refused: ${saved.reason}`);
+    if (listed.length > 0) await session.withHost(async (host) => {
+      const snap = host.fathom().snapshot()!, had = snap.records.at(-1)!.devices;
+      const devices = { ...had, [profile.person]: [...(had[profile.person] ?? []), ...listed.map((d) => d.device)] };
+      const record = await signRecord(host.signer, nextRecord(latestRecordEvent(snap)!, { devices }), world.clock.nowSeconds());
+      const result = await host.fathom().save(familyFact(record));
+      if (!result.ok || host.fathom().snapshot()?.ledger.record.eventId !== record.id) throw new Error('fixture: the record listing the devices was not accepted');
+    });
     const batch = await f.requestBatch();
     if (batch === null || batch.state !== 'signed') throw new Error(`fixture: batch not signed (${batch?.state ?? 'none'})`);
     await session.settled();
@@ -60,7 +72,8 @@ export async function makeSyncFamilyFixture(dir: string, name: string, spec: Syn
     const root = await session.withHost((host) => host.keyStore.get(rootKeyName(vault.vaultId, vault.rootFp)));
     if (!root) throw new Error('fixture: no family root');
     const familyRoot = toHex(root); root.fill(0);
-    return { path, configTier: tiers['keepers'] ?? tiers['private']!, privateTier: tiers['private']!, familyRoot,
+    const exportingDevice = await session.withHost((host) => Promise.resolve(host.device.pubkey));
+    return { path, exportingDevice, configTier: tiers['keepers'] ?? tiers['private']!, privateTier: tiers['private']!, familyRoot,
       factIds: [...f.snapshot()!.ledger.facts.keys()], familyId: f.snapshot()!.ledger.record.familyId, recordVersion: f.snapshot()!.ledger.record.version };
   } finally { await session.close(); }
 }

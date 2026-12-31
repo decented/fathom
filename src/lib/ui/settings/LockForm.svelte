@@ -1,15 +1,17 @@
 <script lang="ts">
   import type { MessageId } from '../t';
   import { t } from '../t';
+  import { focusWhen } from '../setup/focus';
   import { type LockKind, MIN_PASSPHRASE_CHARS, MIN_PIN_DIGITS, secretProblem } from './applock';
 
   // One form for the app lock's changes (spec 15 §4): `set` a PIN or passphrase, `change` it (the current one first), `turn off` (the current one first),
   // `confirm` it before turning biometrics on (the current one only), and `reset` a child's lock for a guardian (no current one: the guardian holds the
-  // child's key, spec 15 §3). `submit` does the change and returns a message id for what went wrong, or null.
+  // child's key, spec 15 §3). The form opens in place of the button that was pressed, so its first control takes the focus. `submit` does the change and returns a message id for what went wrong, or null.
   type Mode = 'set' | 'change' | 'off' | 'confirm' | 'reset';
   let {
     mode,
     kind: startKind = 'pin',
+    held = 'pin',
     idPrefix,
     submit,
     oncancel,
@@ -17,6 +19,8 @@
   }: {
     mode: Mode;
     kind?: LockKind;
+    /** The lock the profile has now, where the form asks for its secret. Fields for a PIN are never offered to the browser's password store (spec 15 §4). */
+    held?: LockKind;
     /** Makes the field ids unique when two forms are on one page. */
     idPrefix: string;
     submit: (v: { current: string; next: string; kind: LockKind }) => Promise<MessageId | null>;
@@ -61,11 +65,11 @@
     <fieldset>
       <legend>{t('lock.form.kind')}</legend>
       <label class="choice">
-        <input type="radio" name="{idPrefix}-kind" value="pin" bind:group={kind} />
+        <input type="radio" name="{idPrefix}-kind" value="pin" bind:group={kind} use:focusWhen={startKind === 'pin'} />
         <span><span class="choice-name">{t('lock.pin')}</span><span class="choice-sample">{t('lock.form.pinHelp', { min: MIN_PIN_DIGITS })}</span></span>
       </label>
       <label class="choice">
-        <input type="radio" name="{idPrefix}-kind" value="passphrase" bind:group={kind} />
+        <input type="radio" name="{idPrefix}-kind" value="passphrase" bind:group={kind} use:focusWhen={startKind === 'passphrase'} />
         <span><span class="choice-name">{t('lock.passphrase')}</span><span class="choice-sample">{t('lock.form.passphraseHelp', { min: MIN_PASSPHRASE_CHARS })}</span></span>
       </label>
     </fieldset>
@@ -74,7 +78,7 @@
   {#if needsCurrent}
     <div class="field">
       <label for="{idPrefix}-current">{t('lock.form.current')}</label>
-      <input id="{idPrefix}-current" type="password" bind:value={current} autocomplete="current-password" inputmode="text" />
+      <input id="{idPrefix}-current" type="password" bind:value={current} autocomplete={held === 'pin' ? 'off' : 'current-password'} inputmode="text" use:focusWhen={!needsNew} />
     </div>
   {/if}
 
@@ -85,7 +89,7 @@
         id="{idPrefix}-new"
         type="password"
         bind:value={next}
-        autocomplete="new-password"
+        autocomplete={kind === 'pin' ? 'off' : 'new-password'}
         inputmode={kind === 'pin' ? 'numeric' : 'text'}
         aria-describedby={problem ? `${idPrefix}-problem` : undefined}
         aria-invalid={problem === 'lock.form.weakPin' || problem === 'lock.form.weakPassphrase' ? 'true' : undefined}
@@ -97,7 +101,7 @@
         id="{idPrefix}-again"
         type="password"
         bind:value={again}
-        autocomplete="new-password"
+        autocomplete={kind === 'pin' ? 'off' : 'new-password'}
         inputmode={kind === 'pin' ? 'numeric' : 'text'}
         aria-invalid={problem === 'lock.form.mismatch' ? 'true' : undefined}
       />

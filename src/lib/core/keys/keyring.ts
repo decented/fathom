@@ -4,6 +4,7 @@ import { isPlainObject } from '../facts/content';
 import type { TierName } from '../facts/authority';
 import type { FamilyRecord, VaultEntry } from '../family/record';
 import type { KeyLookup } from '../events/seal';
+import type { Ledger } from '../model/ledger';
 import type { KeyStore, Rng } from '../ports';
 import { newId, newRoot, parseEpochId, rootFingerprint, tierKey } from './vault';
 import { OpeningScope } from '../opening';
@@ -34,14 +35,20 @@ export interface KeyRing {
   /** Explicit delivered keys only: guardian roots must not impersonate child audience delivery. */
   hasDeliveredEpoch(tierId: string, epochId: string): boolean;
   hasAnyDeliveredEpoch(tierId: string): boolean;
+  /** Copies of the keys kept for this device's own facts under an epoch (04 §5), newest first. For nothing else. */
+  ownKeys(tierId: string, epochId: string): Uint8Array[];
+  /** Copies of the keys of kept roots nothing names any more, for the words of this device's own (04 §5). For nothing else. */
+  ownRootKeys(tierId: string, epochId: string): Uint8Array[];
   /** The tier id, current write epoch and key for new facts (spec 04 §1, 06 §6); null unless the epoch belongs to the vault's CURRENT root and the device holds the key: derived from that root by its full fingerprint, else a delivered epoch key.
    * A held root that only shares the epoch id's prefix is never used. Returns a copy.
    * An explicit tierId must unambiguously belong to this owner and class; otherwise null, with no name fallback.
-   * Omit tierId for the existing literal name selection. */
-  writeTier(vaultOwner: string, tierName: TierName, tierId?: string): { tierId: string; epochId: string; key: Uint8Array } | null;
+   * Omit tierId for the existing literal name selection.
+   * Where the current root isn't held, `ledger` (what this device has accepted) decides which delivered key stands (04 §5 firm and soft keys, §6); without it only one from the set-up does, or any
+   * while nobody is known to have brought one. */
+  writeTier(vaultOwner: string, tierName: TierName, tierId?: string, ledger?: Ledger): { tierId: string; epochId: string; key: Uint8Array } | null;
   /** True if the device holds any root (current or old) for this vault. */
   hasRoot(vaultId: string): boolean;
-  /** True if the device holds the vault's CURRENT root (the record's `root_fp`, or a successor note's; spec 06 §6). */
+  /** True if the device holds the vault's CURRENT root (the record's `root_fp`, or a successor note's; spec 06 §6), and not only to read with (04 §6). */
   hasCurrentRoot(vaultId: string): boolean;
   /**
    * Zeroes every key the ring holds (roots, delivered epoch keys, derived epoch keys) and drops the references (spec 15 §3
@@ -103,6 +110,8 @@ export interface KeyRingLoadArgs {
   keyStore: KeyStore;
   record: FamilyRecord;
   vaultConfigs: ReadonlyMap<string, unknown>;
+  /** By vault id, the roots that only a later configuration left out (spec 04 §6): they read as the named ones do, and nothing is written under them. */
+  lostRoots?: ReadonlyMap<string, ReadonlySet<string>>;
   /** Mandatory when a protected accepted epoch capsule exists. */
   recipientPerson?: string;
   signal?: AbortSignal;

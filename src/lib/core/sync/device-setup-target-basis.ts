@@ -14,7 +14,7 @@ import { OpeningScope } from '../opening';
 import type { Snapshot } from '../pipeline/rebuild';
 import type { Store } from '../store/store';
 import { extendDeviceSetupChain, type DeviceSetupChain } from './device-setup-chain';
-import { DeviceSetupHistoryWork } from './device-setup-config-claims';
+import { DEVICE_SETUP_TARGET_HISTORY_WORK, DeviceSetupHistoryWork } from './device-setup-config-claims';
 import { closeDeviceSetupHistory } from './device-setup-history-closure';
 import { openDeviceSetupMessage } from './device-setup-message';
 import { parseDeviceSetupQr } from './device-setup-qr';
@@ -64,7 +64,7 @@ async function deriveOwned(args: DeviceSetupTargetBasisInput, completedSource: s
   let knowledge: Awaited<ReturnType<typeof captureDeviceSetupTargetKnowledge>> | null = null, protectedBasis: string | null = null;
   const resources = new OpeningScope(); resources.defer(() => { knowledge?.close(); }); let failed = false, failure: unknown, complete = false;
   const current = (): void => { args.scope.check(); args.check(); args.scope.check(); if (failed) throw failure; if (protectedBasis !== null) args.protectedReader!.check(); args.reads.check(); };
-  const work = new DeviceSetupHistoryWork(current), candidates = new Map<string, Candidate>(), records = new Map<string, VerifiedEvent>(), newerRecords = new Map<string, VerifiedEvent>();
+  const work = new DeviceSetupHistoryWork(current, DEVICE_SETUP_TARGET_HISTORY_WORK), candidates = new Map<string, Candidate>(), records = new Map<string, VerifiedEvent>(), newerRecords = new Map<string, VerifiedEvent>();
   resources.defer(() => { for (const root of candidates.values()) root.bytes.fill(0); candidates.clear(); records.clear(); newerRecords.clear(); });
   try {
     current(); const qr = parseDeviceSetupQr(args.qr), supplied = args.device, person = args.person; current();
@@ -89,7 +89,7 @@ async function deriveOwned(args: DeviceSetupTargetBasisInput, completedSource: s
     };
     for (const event of base.events) record(event);
     for (const row of [...rows.events, ...rows.parked]) {
-      work.visit(); let event: VerifiedEvent | null; try { event = verifySignedEvent(parseWire(row.wire)); } catch { return fail('invalid-local-state'); }
+      work.visit(); let event: VerifiedEvent | null; try { event = verifySignedEvent(parseWire(row.wire), args.reads.verified); } catch { return fail('invalid-local-state'); }
       current(); if (!event || event.id !== row.id || wireJson(event) !== row.wire) fail('invalid-local-state');
       if (event.kind === 4460) { facts.push(event); continue; }
       if (event.kind === 4464) { record(event); continue; }
@@ -148,13 +148,13 @@ async function deriveOwned(args: DeviceSetupTargetBasisInput, completedSource: s
           work.visit(); if (tiers.has(id)) fail('invalid-local-state'); tiers.set(id, { vaultOwner: vault.pubkey, tierName: tierNameOf(name), vault: vault.vaultId });
         }
         const tierIndex = (id: string) => tiers.get(id) ?? null;
-        const ledger = buildLedger({ events: [], records: chain.records, keyFor: () => null, tierIndex });
+        const ledger = buildLedger({ events: [], removals: [], records: chain.records, keyFor: () => null, tierIndex });
         const snapshot: Snapshot = { records: chain.records, ledger, model: buildModel(ledger), highWater: '0' };
         const allowed = new Set(head.vaults.filter(vault => vault.pubkey === person || head.children.some(child => child.pubkey === vault.pubkey && child.links.some(link => link.guardian === person))).map(vault => vault.vaultId));
         for (const root of candidates.values()) { work.visit(); if (!allowed.has(root.vault)) fail('invalid-local-state'); }
         const history = await closeDeviceSetupHistory({ snapshot, person, events: facts, barriers, negativeKeyFor: baseline, tierIndex,
           rootFor: async (vault, fp) => { current(); const root = candidates.get(vault + ':' + fp); return root ? new Uint8Array(root.bytes) : null; },
-          scope: attempt, check: current, work }); current();
+          scope: attempt, check: current, work, verify: args.reads.verified }); current();
         const final: Snapshot = { ...snapshot, ledger: history.ledger, model: buildModel(history.ledger) };
         const plans = captureDeviceSetupRootPlan(final, person, work.visit, history.roots);
         const frontier = plans.flatMap(plan => plan.roots.map(fp => ({ vault: plan.vault, fp }))).sort((a, b) => {
@@ -186,8 +186,8 @@ async function deriveOwned(args: DeviceSetupTargetBasisInput, completedSource: s
           }
           return { source: source.bindingFactId, recipient: recipient.bindingFactId };
         };
-        const rootedCaches = { verify: new Set<string>(), open: new Map<string, OpenResult>() };
-        attempt.defer(() => { rootedCaches.verify.clear(); rootedCaches.open.clear(); });
+        const rootedCaches = { verify: args.reads.verified, open: new Map<string, OpenResult>() };
+        attempt.defer(() => { rootedCaches.open.clear(); });
         work.charge(facts.length + barriers.length + chain.records.length);
         const positive = buildEpochTrialLedger({ snapshot, events: facts, barriers, keyFor: rooted, tierIndex, caches: rootedCaches, scope: attempt }).ledger;
         const positiveSnapshot = { ...snapshot, ledger: positive, model: buildModel(positive) }, bindings = proof(positiveSnapshot), negativeBindings = proof(final);
@@ -212,8 +212,8 @@ async function deriveOwned(args: DeviceSetupTargetBasisInput, completedSource: s
           if (protectedBasis !== basis) fail('history-not-ready');
           knowledge!.check(); current();
         }
-        const caches = { verify: new Set<string>(), open: new Map<string, OpenResult>() };
-        attempt.defer(() => { caches.verify.clear(); caches.open.clear(); });
+        const caches = { verify: args.reads.verified, open: new Map<string, OpenResult>() };
+        attempt.defer(() => { caches.open.clear(); });
         work.charge(facts.length + barriers.length + chain.records.length);
         const last = buildEpochTrialLedger({ snapshot, events: facts, barriers, keyFor: union, tierIndex, caches, scope: attempt }).ledger; current();
         const lastSnapshot = { ...snapshot, ledger: last, model: buildModel(last) }, lastBindings = proof(lastSnapshot);

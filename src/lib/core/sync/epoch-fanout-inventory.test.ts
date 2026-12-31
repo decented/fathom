@@ -46,7 +46,7 @@ async function setup(s = world(), prepare?: (store: KeyStore, s: Scenario) => Pr
   const actual = await loadKeyRing({ records: [s.fx.record], keyStore: store, record: s.fx.record, vaultConfigs: new Map(), recipientPerson: v.owner });
   const scope = new OpeningScope(), reads = new EpochProtectedReads(store, scope, () => scope.check());
   fixtures.push(async () => { scope.cancel(); actual.close(); await reads.drain(); });
-  const snapshot = (await rebuild({ events: s.events, seedRecords: s.fx.recordEvents, anchor: s.fx.people.mum.pubkey, familyId: s.fx.familyId,
+  const snapshot = (await rebuild({ removals: [], events: s.events, seedRecords: s.fx.recordEvents, anchor: s.fx.people.mum.pubkey, familyId: s.fx.familyId,
     keys: async () => actual, caches: caches() }))!;
   expect(snapshot.ledger.devices.get(s.fx.devices.mumPhone.pubkey)?.person).toBe(v.owner);
   await afterSnapshot?.(store, s);
@@ -110,6 +110,7 @@ describe('private fresh owner-family epoch inventory', () => {
     const result = await h.run(), replay = await h.run();
     expect(result.keys.size).toBe(count); expect(result.currentEpoch).toBe(epochId(count, h.v.root));
     expect(result.chunks).toHaveLength(chunks);
+    expect(result.chunks.map(chunk => chunk.length)).toEqual(result.chunks.map(() => Math.min(count, 64))); expect(result.chunks.at(-1)).toContain(result.currentEpoch);
     expect(result.chunks.every(chunk => chunk[0] === h.plan.proofEpoch && chunk.length <= 64 && new Set(chunk).size === chunk.length)).toBe(true);
     expect(new Set(result.chunks.flat())).toEqual(new Set(result.keys.keys()));
     expect(result.digest).toMatch(/^[0-9a-f]{64}$/); expect(replay.digest).toBe(result.digest); expect(replay.chunks).toEqual(result.chunks);
@@ -127,7 +128,8 @@ describe('private fresh owner-family epoch inventory', () => {
     const h = await setup(s), result = await h.run(), proof = epochId(65, h.v.root);
     expect(h.plan.proofEpoch).toBe(proof); expect(h.trial.ledger.facts.get(h.plan.binding)?.epochId).toBe(proof);
     expect([...result.keys.keys()][0]).toBe(h.epoch); expect(result.chunks.map(chunk => chunk[0])).toEqual([proof, proof]);
-    expect(result.chunks.map(chunk => chunk.length)).toEqual([64, 2]);
+    // Both are full, though both bring the current epoch's key: a device that has only one of them so far can tell that some may be missing (04 §1).
+    expect(result.chunks.map(chunk => chunk.length)).toEqual([64, 64]);
   });
 
   it.each(['child', 'wrong-keypair', 'unbound'] as const)('refuses a %s source in synchronous preflight without protected reads', async fault => {
@@ -137,6 +139,13 @@ describe('private fresh owner-family epoch inventory', () => {
     expect(() => captureSourceEpochPlan({ snapshot: h.snapshot, person, device, configs: foldedConfigs(h.snapshot), reads: h.reads, check: () => {} })).toThrow(expect.objectContaining({
       reason: fault === 'child' ? 'not-member' : fault === 'wrong-keypair' ? 'invalid-local-state' : 'sender-not-bound',
     })); expect(h.get).not.toHaveBeenCalled();
+  });
+
+  it('refuses a device the accepted record doesn\'t list (04 §5): bound, but it sends no keys to devices yet', async () => {
+    const h = await setup(), { mumPhone } = h.s.fx.devices, { ledger } = h.snapshot, devices = Object.fromEntries(Object.entries(ledger.record.devices).map(([person, listed]) => [person, listed.filter((device) => device !== mumPhone.pubkey)]));
+    const capture = (snapshot: typeof h.snapshot) => captureSourceEpochPlan({ snapshot, person: h.v.owner, device: mumPhone, configs: foldedConfigs(snapshot), reads: h.reads, check: () => {} });
+    expect(capture(h.snapshot).device).toBe(mumPhone.pubkey);
+    expect(() => capture({ ...h.snapshot, ledger: { ...ledger, record: { ...ledger.record, devices } } })).toThrow(expect.objectContaining({ reason: 'sender-not-bound' }));
   });
 
   it('reads an audience tier\'s guardian members from the record and only its children from the config, so a guardian the config omits is a reader (Ruling 6)', async () => {
@@ -193,14 +202,29 @@ describe('private fresh owner-family epoch inventory', () => {
     await expect(h.run()).rejects.toMatchObject({ reason: 'no-root' }); expect(h.putSpy).not.toHaveBeenCalled();
   });
 
-  it('does not substitute an actual-only historical key for a freshly missing promise', async () => {
+  it('leaves out an earlier epoch whose key is only in the ring and no longer in the store, and says that it isn\'t all', async () => {
     const oldRoot = 'ab'.repeat(32), oldFp = rootFingerprint(oldRoot), oldEpoch = epochId(1, oldRoot);
     const s = world(s => { const v = s.fx.vaults.mum; return { vault: v.vaultId, roots: { [oldFp]: {} }, tiers: {} }; });
     const h = await setup(s, async (store, s) => { const tier = s.fx.vaults.mum.tiers.family!; await put(store, epochKeyName(tier, oldEpoch), tierKey(oldRoot, oldEpoch, tier)); await put(store, epochIndexName(tier), utf8(JSON.stringify([oldEpoch]))); },
       async store => store.delete(epochKeyName(s.fx.vaults.mum.tiers.family!, oldEpoch)));
     const old = h.baseline.keyFor(h.tier, oldEpoch); expect(old).toEqual(tierKey(oldRoot, oldEpoch, h.tier)); old!.fill(0);
     expect(h.baseline.freshKeyFor(h.tier, oldEpoch)).toBeNull();
-    await expect(h.run()).rejects.toMatchObject({ reason: 'missing-keys' }); expect(h.putSpy).not.toHaveBeenCalled();
+    const result = await h.run(); expect([[...result.keys.keys()], result.currentEpoch, result.lacking, result.left]).toEqual([[h.epoch], h.epoch, 1, 0]); expect(h.putSpy).not.toHaveBeenCalled();
+  });
+
+  it('another inventory comes of it once that key is here, with nothing lacking', async () => {
+    const oldRoot = 'ab'.repeat(32), oldFp = rootFingerprint(oldRoot), oldEpoch = epochId(1, oldRoot);
+    const named = () => world(s => ({ vault: s.fx.vaults.mum.vaultId, roots: { [oldFp]: {} }, tiers: {} }));
+    const without = await (await setup(named())).run(), h = await setup(named(), async (store, s) => { const tier = s.fx.vaults.mum.tiers.family!; await put(store, epochKeyName(tier, oldEpoch), tierKey(oldRoot, oldEpoch, tier)); }), all = await h.run();
+    expect([without.lacking, without.keys.has(oldEpoch), all.lacking, all.keys.has(oldEpoch)]).toEqual([1, false, 0, true]); expect(all.digest).not.toBe(without.digest);
+  });
+
+  it('names without a key take none of the room of the ones that are here', async () => {
+    const other = Array.from({ length: 200 }, (_, i) => rootFingerprint((i + 1).toString(16).padStart(64, '0'))), old = 'ab'.repeat(32), oldEpoch = epochId(1, old);
+    const s = world(s => ({ vault: s.fx.vaults.mum.vaultId, roots: Object.fromEntries([...other, rootFingerprint(old)].map(fp => [fp, {}])), tiers: {} }));
+    const own = Array.from({ length: 100 }, (_, i) => epochId(i + 2, s.fx.vaults.mum.root));
+    const h = await setup(s, async (store, s) => { const tier = s.fx.vaults.mum.tiers.family!; await put(store, epochKeyName(tier, oldEpoch), tierKey(old, oldEpoch, tier)); await put(store, epochIndexName(tier), utf8(JSON.stringify([oldEpoch, ...own]))); });
+    const result = await h.run(); expect([[...result.keys.keys()].sort(), result.lacking, result.left]).toEqual([[h.epoch, oldEpoch, ...own].sort(), 200, 0]);
   });
 
   it('includes the family first epoch of a root declared only by another mapped tier', async () => {
@@ -240,14 +264,15 @@ describe('private fresh owner-family epoch inventory', () => {
     expect(h.get.mock.calls.some(([name]) => name === epochKeyName(v.tiers.family!, unknownEpoch))).toBe(false);
   });
 
-  it('clears partially built inventory immediately when a later promised key is absent', async () => {
-    const missingFp = 'ff'.repeat(32), s = world(s => ({ vault: s.fx.vaults.mum.vaultId, roots: { [missingFp]: {} }, tiers: {} })), h = await setup(s);
+  it('clears partially built inventory immediately when a later key is another than the one held', async () => {
+    const s = world(), h = await setup(s, async (store, s) => { const tier = s.fx.vaults.mum.tiers.family!, later = epochId(2, s.fx.vaults.mum.root);
+      await put(store, epochKeyName(tier, later), new Uint8Array(32).fill(9)); await put(store, epochIndexName(tier), utf8(JSON.stringify([later]))); });
     const expected = tierKey(h.v.root, h.epoch, h.tier), original = Map.prototype.set, copies: Uint8Array[] = [];
     vi.spyOn(Map.prototype, 'set').mockImplementation(function(this: Map<unknown, unknown>, key: unknown, value: unknown) {
       if (key === h.epoch && value instanceof Uint8Array && equalBytes(value, expected)) copies.push(value);
       return original.call(this, key, value);
     });
-    await expect(h.run()).rejects.toMatchObject({ reason: 'missing-keys' });
+    await expect(h.run()).rejects.toMatchObject({ reason: 'invalid-local-state' });
     expect(copies.length).toBeGreaterThan(0); expect(copies.every(copy => copy.every(byte => byte === 0))).toBe(true); expected.fill(0);
   });
 
@@ -300,13 +325,15 @@ describe('private fresh owner-family epoch inventory', () => {
     expect((await both.run()).digest).toBe((await reversed.run()).digest);
   });
 
-  it('rejects a 257th epoch learned from the real accepted ledger without probing that raw key', async () => {
-    const s = world(s => epochs(s, 256)), original = s.fact('mumPhone', 'mum', 'family', { type: 'entry', item: '85'.repeat(16), op: 'create', set: { date: '2026-10-19', mode: 'write', text: 'Over budget' } });
-    const hidden = reseal(s, original, s.fx.vaults.mum.root, 257); s.events.splice(s.events.indexOf(original), 1, hidden);
-    const h = await setup(s), dispatches = h.get.mock.calls.length;
-    expect(h.trial.ledger.status.get(hidden.id)?.kind).toBe('accepted');
-    await expect(h.run()).rejects.toMatchObject({ reason: 'scope-too-large' }); expect(h.get).toHaveBeenCalledTimes(dispatches);
-    expect(h.get.mock.calls.some(([name]) => name === epochKeyName(h.tier, epochId(257, h.v.root)))).toBe(false);
+  it('sends 256 epochs where it knows 257, with the one a counting device wrote under and without the oldest that nobody needs', async () => {
+    const s = world(s => epochs(s, 256)), original = s.fact('mumPhone', 'mum', 'family', { type: 'entry', item: '85'.repeat(16), op: 'create', set: { date: '2026-10-19', mode: 'write', text: 'One more' } });
+    const written = reseal(s, original, s.fx.vaults.mum.root, 257); s.events.splice(s.events.indexOf(original), 1, written);
+    const h = await setup(s), id = (n: number) => epochId(n, h.v.root);
+    expect(h.trial.ledger.status.get(written.id)?.kind).toBe('accepted');
+    const sent = await h.run(); expect([sent.keys.size, sent.left, sent.currentEpoch]).toEqual([256, 1, id(256)]);
+    expect([1, 2, 3, 256, 257].map(n => sent.keys.has(id(n)))).toEqual([true, false, true, true, true]);
+    expect(sent.chunks.every(chunk => chunk[0] === h.plan.proofEpoch)).toBe(true); expect(new Set(sent.chunks.flat())).toEqual(new Set(sent.keys.keys()));
+    expect((await h.run()).digest).toBe(sent.digest);
   });
 
   it.each(['head', 'binding'] as const)('refuses a changed %s basis before additional protected dispatch', async changed => {

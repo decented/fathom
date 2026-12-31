@@ -16,9 +16,9 @@ import { cancelDeviceSetupSource } from './device-setup-source-cancel';
 import { acceptDeviceSetupSourceHello, DeviceSetupSourceHelloError } from './device-setup-source-hello';
 import { DeviceSetupMessageError } from './device-setup-message';
 import { createDeviceSetupSourceLeases, type SourceLeaseContext } from './device-setup-source-leases';
-import { DeviceSetupSourceIssueError, issueDeviceSetupSource } from './device-setup-source-issue';
+import { checkDeviceSetupSource, DeviceSetupSourceIssueError, issueDeviceSetupSource } from './device-setup-source-issue';
 import { DeviceSetupSourceProofError } from './device-setup-source-proof';
-import type { ReadDeviceSetupSourcePacketResult, InspectDeviceSetupSourcePreparationsResult, AcceptDeviceSetupSourceHelloResult, CancelDeviceSetupSourceResult, ConfirmDeviceSetupSourceResult, DeviceSetupSourceExposed, DeviceSetupSourceRefusal, IssueDeviceSetupSourceResult, StageDeviceSetupSourceResult } from './device-setup-source-types';
+import type { CheckDeviceSetupSourceResult, ReadDeviceSetupSourcePacketResult, InspectDeviceSetupSourcePreparationsResult, AcceptDeviceSetupSourceHelloResult, CancelDeviceSetupSourceResult, ConfirmDeviceSetupSourceResult, DeviceSetupSourceExposed, DeviceSetupSourceRefusal, IssueDeviceSetupSourceResult, StageDeviceSetupSourceResult } from './device-setup-source-types';
 
 function reason(error: unknown): DeviceSetupSourceRefusal {
   if (error instanceof DeviceSetupSourceIssueError || error instanceof DeviceSetupSourceProofError
@@ -46,6 +46,10 @@ export function createDeviceSetupSourceOwner(context: () => SourceLeaseContext |
     async inspect(args: Omit<Parameters<typeof inspectDeviceSetupSourcePreparations>[0], 'leases'>): Promise<InspectDeviceSetupSourcePreparationsResult> {
       try { return Object.freeze({ kind: 'preparations', items: await inspectDeviceSetupSourcePreparations({ ...args, leases }) }); }
       catch (error) { args.check(); return { kind: 'refused', reason: reason(error) }; }
+    },
+    async check(args: Omit<Parameters<typeof checkDeviceSetupSource>[0], 'leases'>): Promise<CheckDeviceSetupSourceResult> {
+      try { return await checkDeviceSetupSource({ ...args, leases }); }
+      catch (error) { args.check(); return { kind: 'refused', reason: reason(error), ...(error instanceof DeviceSetupSourceProofError && error.removed !== undefined ? { removed: error.removed } : {}) }; }
     },
     async issue(args: Omit<Parameters<typeof issueDeviceSetupSource>[0], 'leases'>): Promise<IssueDeviceSetupSourceResult> {
       try {

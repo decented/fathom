@@ -11,7 +11,8 @@ export interface RecordCapabilityDeps extends RecordPublicationEntryDeps {
   endpointBusy(endpoint: string): boolean;
   endpointGeneration(endpoint: string): number;
   readQueue(wrapId: string, scope: OpeningScope, check: () => void): Promise<OutboxRow>;
-  due(row: OutboxRow, evidence: CurrentPublicationEvidence, check: () => void): RecordCapabilityRefusal | null;
+  /** `again` (repair, spec 05 §6): an accepted receipt does not refuse a root lock to a guardian's identity. */
+  due(row: OutboxRow, evidence: CurrentPublicationEvidence, check: () => void, again: boolean): RecordCapabilityRefusal | null;
   queueBase(row: OutboxRow): string;
   complete(evidence: CurrentPublicationEvidence, base: string, outcome: RecordRelayOutcome, scope: OpeningScope, check: () => void): Promise<'applied' | 'ignored'>;
   /** The one slot was freed: event work on its endpoint, refused `attempt-in-flight` meanwhile, may go again. */
@@ -60,12 +61,12 @@ export function createRecordPublicationCapabilities(deps: RecordCapabilityDeps) 
     s.scope.cancel();
     if (!s.used) { try { cleanup(s); } catch { /* unknown cleanup retains this reservation */ } }
   }
-  const prepareEntry = (purpose: PublicationPurpose) => createPublicationEntry<PrepareRecordPublicationResult>(deps, async (evidence, options, scope, check) => {
+  const prepareEntry = (purpose: PublicationPurpose, again: boolean) => createPublicationEntry<PrepareRecordPublicationResult>(deps, async (evidence, options, scope, check) => {
     check();
     if (deps.tokenCount() >= 64) return { kind: 'refused', reason: 'attempt-limit' };
     if (deps.endpointBusy(evidence.endpoint)) return { kind: 'refused', reason: 'attempt-in-flight' };
     const row = await deps.readQueue(evidence.wrapId, scope, check); check();
-    const due = deps.due(row, evidence, check); check(); if (due) return { kind: 'refused', reason: due };
+    const due = deps.due(row, evidence, check, again); check(); if (due) return { kind: 'refused', reason: due };
     const lifetime = new OpeningScope();
     const s: Slot = { token: Object.freeze({}) as RecordPublicationToken, evidence, scope: lifetime, snapshot: deps.snapshot(),
       generation: deps.generation(), endpointGeneration: deps.endpointGeneration(evidence.endpoint), configuration: deps.context!.configurationKey(),
@@ -86,7 +87,7 @@ export function createRecordPublicationCapabilities(deps: RecordCapabilityDeps) 
       add.call(signal, 'abort', abort, { once: true }); check(); current(s);
       const after = signal.aborted; check(); current(s); if (typeof after !== 'boolean') fail('invalid-options'); if (after) { abort(); fail('aborted'); }
     }
-    check(); current(s); return { kind: 'ready', token: s.token };
+    check(); current(s); return { kind: 'ready', token: s.token, recipient: evidence.recipient };
   }, purpose);
   function copyOutcome(value: RecordRelayOutcome, check: () => void): RecordRelayOutcome {
     const kind = value.kind; check();
@@ -101,11 +102,11 @@ export function createRecordPublicationCapabilities(deps: RecordCapabilityDeps) 
     endpoint: () => slot?.evidence.endpoint ?? null,
     revoke,
     revokeDeviceEndpoint(endpoint: string) { if (slot?.evidence.transportRole === 'device' && slot.evidence.endpoint === endpoint) revoke(slot); },
-    async prepare(input: InspectRecordPublicationOptions, purpose: PublicationPurpose = 'family-record'): Promise<PrepareRecordPublicationResult> {
+    async prepare(input: InspectRecordPublicationOptions, purpose: PublicationPurpose = 'family-record', again = false): Promise<PrepareRecordPublicationResult> {
       if (preparing || slot) return { kind: 'refused', reason: 'busy' };
       preparing = true;
       try {
-        const result = await prepareEntry(purpose)(input);
+        const result = await prepareEntry(purpose, again)(input);
         if (result.kind === 'ready') { current(heldSlot()!); return result; }
         const retained = heldSlot(); if (retained && !retained.used) revoke(retained);
         return result;

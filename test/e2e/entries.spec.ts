@@ -1,5 +1,5 @@
 import { expect, test } from './base';
-import { firstRun, nav, png, writeEntry } from './helpers';
+import { addChildWithProfile, firstRun, nav, PIN, png, writeEntry } from './helpers';
 
 // Plan Task 21 flows: an entry with a photo, a voice note and a video, then edited and deleted (spec 07, 14 §3 Capture); a draft resumed after a reload (07 §7).
 // The browser has a fake camera and microphone (playwright.config.ts launch flags), so MediaRecorder records for real.
@@ -62,6 +62,156 @@ test('write an entry with a photo, a voice note and a video; edit it; delete it'
   await expect(page.getByRole('link', { name: /Media day/ })).toHaveCount(0);
 });
 
+test('Back after saving goes to where the person was before writing, not to an empty new entry', async ({ page }) => {
+  await firstRun(page, { name: 'Mum' });
+  await page.locator('a[href="/log/new"]').first().click();
+  await page.locator('#entry-text').fill('A heron on the weir.');
+  await page.getByRole('button', { name: 'Done', exact: true }).click();
+  await page.locator('.actions button.primary').click();
+  await expect(page).toHaveURL(/\/log\/[0-9a-f]+\?saved=1$/);
+  await page.goBack();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible();
+});
+
+test('on a small phone the save button is on the screen as soon as the entry is ready', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await firstRun(page, { name: 'Sam', style: 'captain' });
+  await page.locator('a[href="/log/new"]').first().click();
+  await page.locator('#entry-text').fill('A long walk by the canal.\n'.repeat(40));
+  await page.getByRole('button', { name: 'Done', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Ready to record, Captain' })).toBeFocused();
+  const save = page.getByRole('button', { name: 'Save log entry', exact: true });
+  await expect(save).toBeInViewport({ ratio: 1 });
+  await save.click();
+  await expect(page).toHaveURL(/\/log\/[0-9a-f]+\?saved=1$/);
+});
+
+test('Cancel offers to finish later, which keeps the words and goes to the log', async ({ page }) => {
+  await firstRun(page, { name: 'Mum' });
+  await page.locator('a[href="/log/new"]').first().click();
+  await page.locator('#entry-text').fill('Half a story.');
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  const question = page.getByRole('dialog', { name: 'Stop writing for now?' });
+  await expect(question.getByRole('button', { name: 'Keep writing' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(question).toHaveCount(0);
+  await expect(page.locator('#entry-text')).toHaveValue('Half a story.');
+
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await question.getByRole('button', { name: 'Finish later' }).click();
+  await expect(page).toHaveURL(/\/log$/);
+  await expect(page.getByRole('group').filter({ hasText: 'Half a story.' })).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL(/\/$/);
+
+  // Throwing it away is still there, in the same question.
+  await nav(page, '/log');
+  await page.getByRole('link', { name: 'Carry on from your draft' }).click();
+  await page.locator('#entry-text').fill('Half a story, no more.');
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await question.getByRole('button', { name: 'Throw this away' }).click();
+  await expect(page).toHaveURL(/\/log$/);
+  await expect(page.getByRole('link', { name: 'Carry on from your draft' })).toHaveCount(0);
+});
+
+test('on a small phone, searching the log brings the answer into view with the focus on it', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await firstRun(page, { name: 'Mum' });
+  await writeEntry(page, { title: 'Heron', text: 'By the weir.' });
+  await nav(page, '/log');
+  await page.locator('#log-search').fill('heron');
+  await page.getByRole('button', { name: 'Search', exact: true }).click();
+  const found = page.getByText('Showing 1', { exact: true });
+  await expect(found).toBeFocused();
+  await expect(page.getByRole('link', { name: /Heron/ })).toBeInViewport({ ratio: 1 });
+  await page.locator('#log-search').fill('badger');
+  await page.keyboard.press('Enter');
+  const none = page.getByText('Nothing matches.', { exact: true });
+  await expect(none).toBeFocused();
+  await expect(none).toBeInViewport({ ratio: 1 });
+});
+
+test('while the browser asks for the microphone, the screen says why Done waits', async ({ page }) => {
+  // A question the person hasn't answered yet.
+  await page.addInitScript(() => { navigator.mediaDevices.getUserMedia = () => new Promise((_, refuse) => { (window as unknown as { refuse: () => void }).refuse = () => refuse(new DOMException('no', 'NotAllowedError')); }); });
+  await firstRun(page, { name: 'Mum' });
+  await nav(page, '/log');
+  await page.locator('a[href="/log/new"]').first().click();
+  await page.locator('#entry-text').fill('Birdsong by the gate.');
+  const done = page.getByRole('button', { name: 'Done', exact: true });
+  await expect(done).toBeEnabled();
+  await page.getByRole('button', { name: 'Record a voice note' }).click();
+  await expect(done).toBeDisabled();
+  await expect(done).toHaveAccessibleDescription('Starting the recording…');
+  await expect(page.getByRole('status').filter({ hasText: 'Starting the recording…' })).toBeVisible();
+  await page.evaluate(() => (window as unknown as { refuse: () => void }).refuse());
+  await expect(done).toBeEnabled();
+  await expect(page.getByText('Starting the recording…')).toHaveCount(0);
+});
+
+test('leaving while recording asks first, and keeping puts the recording in the draft', async ({ page }) => {
+  await firstRun(page, { name: 'Mum' });
+  await nav(page, '/log');
+  await page.locator('a[href="/log/new"]').first().click();
+  await page.locator('#entry-text').fill('Birdsong by the gate.');
+  await page.getByRole('button', { name: 'Record a voice note' }).click();
+  await expect(page.getByRole('timer')).not.toHaveText('Recording 0:00');
+
+  // Staying is the answer focused first, and the recording goes on.
+  const plan = page.locator('nav[aria-label="Main navigation"] a[href="/plan"]').first();
+  const question = page.getByRole('dialog', { name: 'You are still recording' });
+  await plan.click();
+  await expect(question.getByRole('button', { name: 'Stay here' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(question).toHaveCount(0);
+  await expect(page).toHaveURL(/\/log\/new$/);
+  await expect(page.getByRole('timer')).toBeVisible();
+
+  // Browser Back meets the same question.
+  await page.goBack();
+  await expect(question).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page).toHaveURL(/\/log\/new$/);
+  await expect(page.getByRole('timer')).toBeVisible();
+
+  await plan.click();
+  await question.getByRole('button', { name: 'Keep it and go' }).click();
+  await expect(page).toHaveURL(/\/plan$/, { timeout: 20_000 });
+
+  await nav(page, '/log');
+  await page.getByRole('link', { name: 'Carry on from your draft' }).click();
+  await expect(page.locator('#entry-text')).toHaveValue('Birdsong by the gate.');
+  await expect(page.locator('ul.attached li')).toHaveCount(1);
+  await expect(page.locator('ul.attached li')).toContainText('Voice note');
+});
+
+test('handing the device over while recording keeps the recording in the draft first', async ({ page }) => {
+  test.setTimeout(180_000);
+  await firstRun(page, { name: 'Mum', family: true });
+  await addChildWithProfile(page, { name: 'Sam', birth: '2016-04' });
+  await nav(page, '/log');
+  await page.locator('a[href="/log/new"]').first().click();
+  await page.locator('#entry-text').fill('Birdsong by the gate.');
+  await page.getByRole('button', { name: 'Record a voice note' }).click();
+  await expect(page.getByRole('timer')).not.toHaveText('Recording 0:00');
+
+  await page.getByRole('button', { name: 'Hand over', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Hand over this device?' });
+  await expect(dialog).toContainText('Your recording will stop and be kept in your draft first.');
+  await dialog.getByRole('button', { name: 'Hand over', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Pass the device over.' })).toBeVisible({ timeout: 30_000 });
+  await expect(page.locator('.frame')).toHaveCount(0);
+  await page.getByRole('button', { name: "Choose who's using Fathom", exact: true }).click();
+  await page.getByRole('button', { name: /^Mum/ }).click();
+  await page.locator('#lock-secret').fill(PIN);
+  await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+  await nav(page, '/log');
+  await page.getByRole('link', { name: 'Carry on from your draft' }).click();
+  await expect(page.locator('#entry-text')).toHaveValue('Birdsong by the gate.');
+  await expect(page.locator('ul.attached li')).toContainText('Voice note');
+});
+
 test('a draft is resumed after a reload', async ({ page }) => {
   await firstRun(page, { name: 'Mum' });
   await nav(page, '/log');
@@ -85,6 +235,28 @@ test('a draft is resumed after a reload', async ({ page }) => {
   await nav(page, '/log');
   await expect(page.getByText("You have an entry you haven't finished.")).toHaveCount(0);
   await expect(page.getByRole('link', { name: /Draft title/ })).toBeVisible();
+});
+
+test('on a phone, a new entry and Today say that there is an unfinished one, and resume nothing by themselves', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await firstRun(page, { name: 'Mum' });
+  await expect(page.getByText(/^You have an unfinished entry from/)).toHaveCount(0);
+  await page.locator('a[href="/log/new"]').first().click();
+  await page.locator('#entry-text').fill('Half written.');
+  await page.waitForTimeout(3500);
+  // The entry being written is not one left unfinished.
+  await expect(page.getByText(/^You have an unfinished entry from/)).toHaveCount(0);
+  await page.reload();
+
+  await expect(page.getByText(/^You have an unfinished entry from \d/)).toBeVisible();
+  await expect(page.locator('#entry-text')).toHaveValue('');
+  await nav(page, '/');
+  await expect(page.getByText(/^You have an unfinished entry from \d/)).toBeVisible();
+  const resume = page.getByRole('link', { name: 'Carry on from your draft' });
+  expect((await resume.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await resume.click();
+  await expect(page.locator('#entry-text')).toHaveValue('Half written.');
+  await expect(page.getByText(/^You have an unfinished entry from/)).toHaveCount(0);
 });
 
 test('discarding a journal draft requires confirmation and Escape keeps the draft', async ({ page }) => {

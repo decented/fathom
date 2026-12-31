@@ -3,6 +3,7 @@ import type { TierName } from '../facts/authority';
 import { isPlainObject } from '../facts/content';
 import { captureEpochHistory } from '../keys/epoch-history';
 import { currentRootFp, parseVaultConfig, tierNameOf } from '../keys/ring-metadata';
+import { copiedNotes } from '../keys/root-notes';
 import { parseEpochId } from '../keys/vault';
 import { foldedConfigItems, foldedConfigs } from '../keys/vault-configs';
 import type { Snapshot } from '../pipeline/rebuild';
@@ -112,10 +113,8 @@ function rootPlan(snapshot: Snapshot, person: string, check: () => void, include
         const fields = owned as Record<string, unknown>;
         for (const [fp, info] of Object.entries(fields.roots as Record<string, unknown>)) {
           check();
-          if (!HEX64.test(fp) || !isPlainObject(info)
-            || Object.hasOwn(info, 'current') && typeof info.current !== 'boolean'
-            || Object.hasOwn(info, 'n') && (!Number.isSafeInteger(info.n) || (info.n as number) < 1)
-            || info.current === true && !Number.isSafeInteger(info.n)) fail('invalid-local-state');
+          // A number no root can have makes the note none (spec 04 §6); it holds nothing else up.
+          if (!HEX64.test(fp) || !isPlainObject(info) || Object.hasOwn(info, 'current') && typeof info.current !== 'boolean') fail('invalid-local-state');
         }
         for (const [name, id] of Object.entries(entry.tiers)) {
           check();
@@ -145,8 +144,7 @@ function rootPlan(snapshot: Snapshot, person: string, check: () => void, include
       const missing = [...roots].filter(fp => fp !== entry.rootFp && !config?.roots.includes(fp)).sort();
       let declaration: DeviceSetupRootVaultPlan['declaration'] = null;
       if (missing.length) {
-        const rootEntries: Record<string, unknown> = { ...(isPlainObject(owned) ? owned.roots as Record<string, unknown> : {}) };
-        for (const fp of missing) rootEntries[fp] = {};
+        const rootEntries = copiedNotes(snapshot, entry, { ...(isPlainObject(owned) ? owned.roots as Record<string, unknown> : {}), ...Object.fromEntries(missing.map(fp => [fp, {}])) }, items.get(entry.vaultId)?.item);
         const set = owned === undefined
           ? { vault: entry.vaultId, roots: rootEntries, tiers: Object.fromEntries(Object.entries(entry.tiers).map(([name, id]) => [id, { name: tierNameOf(name), epochs: [] }])) }
           : { roots: rootEntries };

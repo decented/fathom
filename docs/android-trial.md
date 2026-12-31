@@ -66,8 +66,9 @@ date normally. A known provider name is shown as text, never used as a path.
 **Nothing half-written is left behind** (R7-04; the same intent as the desktop
 temporary file and rename, spec 05 §9, 14 §3). `FathomFilesPlugin.kt` writes
 straight into the document the person chose, so on an abort, a failed or
-incomplete write, or a page start (a reload or renderer recovery, caught by a
-`WebViewListener.onPageStarted` registered in `load()`) it closes the stream and
+incomplete write, or a page start (a reload or renderer recovery, told to it by
+`FathomWebViewClient.onPageStarted`, because Capacitor drops a page listener that
+a plugin registers in `load()`) it closes the stream and
 asks the provider to delete that document (`DocumentsContract.deleteDocument`,
 best effort: a failed delete is logged without the name, not thrown). The same
 page start frees the single save slot, so a reload mid-save no longer leaves
@@ -76,6 +77,30 @@ every later save `Busy`. A completed save is never deleted. The state lives in
 failure, reset and completion; `DocumentSaveCleanupTest` (connected) runs the
 same against a real documents provider (`TestDocumentsProvider`, test APK only).
 Not covered: the real picker's provider, which a phone pass must check.
+
+**A file that was there before is never written over.** Android's picker lets the
+person choose an existing file and asks whether to replace it, but offers no
+temporary name to write under: opening the file for writing empties it at once,
+and a save that then fails would delete it, perhaps the family's only backup. So
+the plugin first finds whether the chosen document holds anything (`documentHolds`).
+It believes the provider's `OpenableColumns.SIZE` only when that is above 0;
+otherwise it opens the file read only and asks for its first byte, for up to 20
+seconds:
+
+- it holds something: the save is refused with the code `NameTaken`, the document
+  is not opened or deleted, and the page asks for a new name (`files.nameTaken`);
+- it was seen to be empty, as one the picker has just made is: it is opened, and
+  deleted if the save fails;
+- it cannot be read but the provider says 0: it is opened, and not deleted if the
+  save fails;
+- nobody can say: the save is refused with the code `PlaceUnknown`, and the page asks
+  for another folder (`files.placeUnknown`).
+
+If Android stops the app, or the page reloads, while the picker is open, no page
+is left to write: the document is not opened, and is deleted only if it was seen
+to be empty. A document still in the save slot when another opens is abandoned.
+`ChosenDocumentTest` (JVM) covers these rules; the same against a real provider is
+in `DocumentSaveCleanupTest`.
 
 ## Build a signed trial
 

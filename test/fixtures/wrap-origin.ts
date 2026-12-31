@@ -1,4 +1,4 @@
-import { scenario } from './scenario';
+import { listDevices, scenario } from './scenario';
 import { sealedMeta } from '../sealed-meta';
 import { browserEndpointCodec } from '../../src/lib/platform/browser/sync-endpoint';
 import { fromHex, utf8 } from '../../src/lib/core/bytes';
@@ -18,6 +18,8 @@ export async function prepareWrapOriginFixture(options: {
   count?: number; proof?: number; locks?: Locks; clock?: Clock;
   /** Synthetic loopback relay, authenticated in a genuine successor record. */
   relay?: string;
+  /** More devices of Dad's that the record lists; the test binds them. */
+  dadDevices?: readonly DeviceKey[];
   store?(device: DeviceKey, hooks: StoreTestHooks): Promise<Store>;
 } = {}) {
   const count = options.count ?? 1, proof = options.proof ?? 1, s = scenario(), original = s.fx.sealWith;
@@ -30,6 +32,7 @@ export async function prepareWrapOriginFixture(options: {
       content: opened.fact.content, counter: readFactTags(event)!.counter, createdAt: event.created_at, rng: insecureSeededRng('retained-origin-binding') }); }
     finally { key.fill(0); }
   };
+  if (options.dadDevices) listDevices(s, 'dad', ...options.dadDevices);
   s.standardFamily(); s.fx.sealWith = original;
   const v = s.fx.vaults.mum, dad = s.fx.vaults.dad;
   s.fact('mumPhone', 'mum', 'private', { type: 'vault.config', item: '81'.repeat(16), op: 'create', set: { vault: v.vaultId, roots: {},

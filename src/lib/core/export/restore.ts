@@ -2,6 +2,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { toHex } from '../bytes';
 import { type VerifiedEvent, type VerifyCache, verifySignedEvent } from '../events/event';
 import { KIND_FACT } from '../events/fact-event';
+import { KIND_REMOVAL_NOTICE } from '../events/notice-shape';
 import type { FactContent } from '../facts/content';
 import { mediaRefs } from '../facts/media';
 import { type KeyLookup, type OpenResult, openFact } from '../events/seal';
@@ -339,7 +340,8 @@ async function restoreWith(args: RestoreArgs, lookups: { close(): void }[]): Pro
   const writeMarker = (): Promise<void> => fathom[SESSION_COMMIT]({ meta: { [RESTORE_MARKER]: JSON.stringify({ fileHash, triedWraps: [...tried], unboundWraps: [...unbound].filter((id) => !tried.has(id)) }) } });
   await writeMarker();
 
-  const raws: unknown[] = opened.events.map((line) => parseWire(line));
+  // A notice of a removal is never imported (05 §9 Contents), and one in the file is nothing lost.
+  const raws: unknown[] = opened.events.map((line) => parseWire(line)).filter((raw) => rawField(raw, 'kind') !== KIND_REMOVAL_NOTICE);
 
   // 2. Root locks addressed to the signer's identity, oldest first; wraps for someone else are counted, not opened.
   let notForThisDevice = 0;

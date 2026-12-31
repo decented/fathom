@@ -7,6 +7,7 @@ import type { DeviceName, PersonName } from '../../../../test/fixtures/family';
 import { sealedMeta } from '../../../../test/sealed-meta';
 import { browserEndpointCodec } from '../../platform/browser/sync-endpoint';
 import { openIdbStore } from '../../platform/idb/idb-store';
+import { removalNamedDevices, removedHere } from '../bindings/signer-only';
 import { fromHex } from '../bytes';
 import { type VerifiedEvent, verifySignedEvent } from '../events/event';
 import { newDeviceKey, readFactTags, type DeviceKey } from '../events/fact-event';
@@ -47,6 +48,8 @@ async function harness(options: {
   record?: (s: ReturnType<typeof scenario>, content: Record<string, unknown>) => Record<string, unknown>;
   seed?: (s: ReturnType<typeof scenario>) => void;
   store?: (device: DeviceKey, hooks: StoreTestHooks) => Promise<Store>;
+  /** The other guardian's root isn't held, as on a restored device: their devices' bindings and removals can't be read. */
+  lacksDad?: boolean;
 } = {}) {
   const s = scenario(); s.standardFamily(); options.seed?.(s);
   const records = [...s.fx.recordEvents];
@@ -60,7 +63,7 @@ async function harness(options: {
     for (const [key, value] of Object.entries(write.meta ?? {})) if (key.startsWith(RECORD_FANOUT_META_PREFIX)) metadata.set(key, value);
   };
   const store = options.store ? await options.store(device, hooks) : memoryStore(hooks);
-  for (const vault of Object.values(s.fx.vaults)) await keys.put(rootKeyName(vault.vaultId, rootFingerprint(vault.root)), fromHex(vault.root, 32));
+  for (const vault of Object.values(s.fx.vaults)) if (!options.lacksDad || vault !== s.fx.vaults.dad) await keys.put(rootKeyName(vault.vaultId, rootFingerprint(vault.root)), fromHex(vault.root, 32));
   await store.commit({ events: { put: s.events.map(rowOf) }, meta: await sealedMeta(keys, { [META.anchor]: s.fx.people.mum.pubkey, [META.familyId]: s.fx.familyId, [META.records]: JSON.stringify(records.map(wireJson)) }) });
   const rng = insecureSeededRng('record-fanout'), deps = { store, keyStore: keys, locks, rng, clock: fixedClock(NOW), device, person: s.fx.people[actor].pubkey, signer: null, outboxEndpoints: browserEndpointCodec };
   const f = await openFathom(deps); closing.push(f);
@@ -198,6 +201,12 @@ describe('fanout authority and resume boundaries', () => {
     expect(recipient.f.snapshot()!.ledger.devices.get(recipient.s.fx.devices.samPhone.pubkey)?.cut).toBe('0');
     expect(await recipient.f.ensureRecordFanout({ expectedRecord: recipient.expected() })).toMatchObject({ kind: 'committed', created: 6, waitingForBindings: 0 });
   });
+  it('leaves out a listed device whose removal is made here but not counted yet', async () => {
+    const h = await harness({ seed(s) { s.removeByDevice('mumPhone', 'samPhone', '0'); } }), kid = h.s.fx.devices.samPhone.pubkey;
+    expect([removedHere(h.f.snapshot()!.ledger, kid), removalNamedDevices(h.f.snapshot()!.ledger).has(kid)]).toEqual([false, true]);
+    expect(await h.f.ensureRecordFanout({ expectedRecord: h.expected() })).toMatchObject({ kind: 'committed', created: 6, waitingForBindings: 0 });
+    expect((await h.wraps()).map((row) => verifySignedEvent(parseWire(row.wire))!.tags[0]![1])).not.toContain(kid);
+  });
   it('refuses a conflicted sender and excludes a conflicted recipient from the accepted authority view', async () => {
     const h = await harness(), base = h.f.snapshot()!;
     const conflicted = (key: string) => ({ ...base, ledger: { ...base.ledger, conflicts: new Set([...base.ledger.conflicts, key]) } });
@@ -217,6 +226,46 @@ describe('fanout authority and resume boundaries', () => {
     const bind = h.s.fact('mumPhone', 'sam', 'own', { type: 'device', item: deviceItemId(extra.pubkey), op: 'create', set: { device: extra.pubkey, label: 'Late', platform: 'web' } });
     expect((await h.f.receive([bind])).stored).toEqual([bind.id]);
     expect(await h.f.ensureRecordFanout({ expectedRecord: h.expected() })).toMatchObject({ kind: 'committed', created: 1, existing: 7, waitingForBindings: 0, remaining: 0 });
+  });
+  describe("a guardian's device the record lists whose binding can't be read here (05 §5)", () => {
+    const listing = (more: (s: ReturnType<typeof scenario>) => Record<string, string[]>) => (s: ReturnType<typeof scenario>, content: Record<string, unknown>) => ({ ...content, devices: { ...(content.devices as Record<string, string[]>), ...more(s) } });
+    const to = async (h: Awaited<ReturnType<typeof harness>>): Promise<string[]> => (await h.wraps()).map((row) => verifySignedEvent(parseWire(row.wire))!.tags[0]![1]!);
+    const other = newDeviceKey(insecureSeededRng('another device')).pubkey;
+
+    it('gets the record when it is the only one listed for that guardian, once, and still counts as waiting for its keys', async () => {
+      const h = await harness({ lacksDad: true }), dad = h.s.fx.devices.dadPhone.pubkey;
+      expect(h.f.snapshot()!.ledger.devices.has(dad)).toBe(false);
+      expect(await h.f.ensureRecordFanout({ expectedRecord: h.expected() })).toMatchObject({ kind: 'committed', created: 7, waitingForBindings: 1 });
+      expect((await to(h)).filter((key) => key === dad)).toHaveLength(1);
+      expect(await h.f.ensureRecordFanout({ expectedRecord: h.expected() })).toMatchObject({ kind: 'unchanged', existing: 7 });
+      const keys = await h.f.ensureFamilyEpochFanout({ expectedRecord: h.expected() });
+      expect(keys).toMatchObject({ waitingForBindings: 1 });
+      expect((await to(h)).filter((key) => key === dad)).toHaveLength(1);
+    });
+    it('gets nothing when that guardian lists two, for one may have been removed where this device cannot read it', async () => {
+      const h = await harness({ lacksDad: true, seed(s) { s.removeByIdentity('dadPhone', 'dadPhone', 'dad', '0'); }, record: listing((s) => ({ [s.fx.people.dad.pubkey]: [s.fx.devices.dadPhone.pubkey, other] })) });
+      expect(await h.f.ensureRecordFanout({ expectedRecord: h.expected() })).toMatchObject({ created: 6, waitingForBindings: 2 });
+      expect(await to(h)).toEqual(expect.not.arrayContaining([h.s.fx.devices.dadPhone.pubkey])); expect(await to(h)).not.toContain(other);
+    });
+    it('a child\'s, one listed for two people, one in conflict and one of a guardian no longer in the family get nothing', async () => {
+      const h = await harness({ lacksDad: true }), base = h.f.snapshot()!, dad = h.s.fx.devices.dadPhone.pubkey, { mum, sam, dad: father } = h.s.fx.people, record = base.records.at(-1)!;
+      const as = (change: Partial<typeof record>, conflicts: string[] = []) => { const next = { ...record, ...change }; return { ...base, records: [...base.records.slice(0, -1), next], ledger: { ...base.ledger, record: next, conflicts: new Set(conflicts) } }; };
+      for (const snapshot of [as({ devices: { ...record.devices, [father.pubkey]: [], [sam.pubkey]: [...record.devices[sam.pubkey]!, dad] } }), as({ devices: { ...record.devices, [sam.pubkey]: [...record.devices[sam.pubkey]!, dad] } }),
+        as({}, [dad]), as({ guardians: record.guardians.filter((g) => g.pubkey === mum.pubkey) })]) {
+        const one = await harness({ lacksDad: true });
+        expect(await one.privateStage({ snapshot: () => snapshot })).toMatchObject({ kind: 'committed' });
+        expect(await to(one)).not.toContain(dad);
+      }
+    });
+    it('one that only a record version which lost lists gets nothing', async () => {
+      const h = await harness({ lacksDad: true, record: listing((s) => ({ [s.fx.people.dad.pubkey]: [other] })) }), content = JSON.parse(h.original.content) as Record<string, unknown>;
+      let lower!: VerifiedEvent;
+      for (let n = 0; n < 200; n++) { lower = h.s.fx.signAs('mum', { kind: 4464, created_at: NOW, tags: [], content: JSON.stringify({ ...content, devices: JSON.parse(h.records[1]!.content).devices, probe: n }) }); if (lower.id < h.original.id) break; }
+      await h.f.setFamily({ anchor: h.s.fx.people.mum.pubkey, familyId: h.s.fx.familyId, records: [...h.records, lower] });
+      expect(h.expected()).toBe(lower.id);
+      expect(await h.f.ensureRecordFanout({ expectedRecord: h.expected() })).toMatchObject({ kind: 'committed', created: 7 });
+      expect(await to(h)).not.toContain(other); expect(await to(h)).toContain(h.s.fx.devices.dadPhone.pubkey);
+    });
   });
   it.each(['child-identity', 'guardian-identity'] as const)('refuses ambiguous %s directory roles before signing', async (role) => {
     const h = await harness({ record(s, content) { const devices = content.devices as Record<string, string[]>; return { ...content, devices: { ...devices, [s.fx.people.mum.pubkey]: [...devices[s.fx.people.mum.pubkey]!, s.fx.people[role === 'child-identity' ? 'sam' : 'dad'].pubkey] } }; } });

@@ -15,9 +15,14 @@ export type FlowView =
 const PROBLEMS: Readonly<Record<string, { why: MessageId; retry: boolean }>> = {
   'signer-refused': { why: 'family.problem.signerRefused', retry: true },
   'closing-batch-refused': { why: 'family.problem.closingBatchRefused', retry: true },
+  // A child's own device: its row says it with the child's name and the number of items, and offers both ways on (ChildWritingRefused.svelte).
+  'child-writing-refused': { why: 'family.problem.closingBatchRefused', retry: true },
   'removal-batch-refused': { why: 'family.problem.removalBatchRefused', retry: true },
+  'removal-not-signed': { why: 'family.problem.removalNotSigned', retry: true },
+  'stay-not-signed': { why: 'family.problem.removalNotSigned', retry: true }, // the Devices page names the device instead (StayUnconfirmed.svelte)
   'removal-void': { why: 'devices.remove.void', retry: false },
   'not-own-device': { why: 'devices.remove.notOwn', retry: false },
+  'removal-unread': { why: 'devices.remove.unread', retry: false },
   'remover-removed': { why: 'devices.remove.removerRemoved', retry: false },
   'missing-keys': { why: 'devices.remove.missingKeys', retry: false },
   'bad-signature': { why: 'family.problem.badSignature', retry: true },
@@ -26,11 +31,15 @@ const PROBLEMS: Readonly<Record<string, { why: MessageId; retry: boolean }>> = {
   'needs-guardian-lock': { why: 'family.problem.needsLock', retry: false },
   'corrupt-setup': { why: 'family.problem.corrupt', retry: false },
   'not-managing-guardian': { why: 'family.problem.notManaging', retry: false },
+  'too-many-devices': { why: 'family.begin.tooManyDevices', retry: false },
+  'answer-not-saved': { why: 'family.problem.answerNotSaved', retry: true },
   'no-family-record': { why: 'family.problem.noRecord', retry: true },
   'unconfirmed-work': { why: 'family.problem.unconfirmedWork', retry: true },
   'child-busy': { why: 'family.problem.childBusy', retry: true },
   'child-key-lost': { why: 'family.problem.childKeyLost', retry: false },
   'child-no-device-key': { why: 'family.problem.childKeyLost', retry: false },
+  'no-escrow': { why: 'family.problem.childKeyLost', retry: false },
+  'child-link-gone': { why: 'family.problem.childLinkGone', retry: false },
   'seed: invalid-existing-queue': { why: 'storage.seedProblem', retry: true },
   'seed: storage-error': { why: 'storage.seedProblem', retry: true },
   'seed: no-progress': { why: 'storage.seedProblem', retry: true },
@@ -60,7 +69,7 @@ export function flowView(w: Pick<Waiting, 'reason' | 'detail'> | undefined): Flo
     case 'no-escrow':
       return { kind: 'waiting', what: 'family.wait.noEscrow' };
     case 'signer-refused': {
-      if (w.detail === 'declined') return null;
+      if (w.detail === 'declined' || w.detail === 'set-up-again-declined' || w.detail === 'set-up-again-kept' || w.detail === 'added-elsewhere') return null; // the last two are told on their own (`familyHost.notMade`, `addedElsewhere`)
       const known = w.detail === undefined ? undefined : PROBLEMS[w.detail];
       const final = w.detail === undefined ? null : finalRecoveryProblem(w.detail);
       return { kind: 'problem', why: known?.why ?? final ?? 'family.problem.generic', retry: known?.retry ?? true, drop: w.detail === 'unconfirmed-work' };
@@ -101,6 +110,8 @@ export function beginProblem(reason: string): MessageId {
       return 'family.begin.alreadyMember';
     case 'too-many-children':
       return 'family.begin.tooMany';
+    case 'too-many-devices':
+      return 'family.begin.tooManyDevices';
     case 'running':
       return 'family.begin.running';
     case 'read-only':

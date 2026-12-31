@@ -13,7 +13,7 @@ import { OpeningScope } from '../opening';
 import type { Snapshot } from '../pipeline/rebuild';
 import type { Store } from '../store/store';
 import { extendDeviceSetupChain, type DeviceSetupChain } from './device-setup-chain';
-import { DeviceSetupHistoryWork } from './device-setup-config-claims';
+import { DEVICE_SETUP_TARGET_HISTORY_WORK, DeviceSetupHistoryWork } from './device-setup-config-claims';
 import type { DeviceSetupProtectedRead } from './device-setup-protected-read';
 import { captureDeviceSetupRootPlan } from './device-setup-root-plan';
 import { captureDeviceSetupSourceBarriers, captureDeviceSetupSourceHeld, deviceSetupSourceHeldUnchanged } from './device-setup-source-held';
@@ -41,7 +41,7 @@ export async function deriveDeviceSetupTargetOrdinaryBasis(args: {
 }) {
   const resources = new OpeningScope();
   const current = (): void => { args.scope.check(); args.check(); args.scope.check(); args.reader.check(); args.reads.check(); resources.check(); };
-  const work = new DeviceSetupHistoryWork(current), roots: DeviceSetupTargetRoot[] = [];
+  const work = new DeviceSetupHistoryWork(current, DEVICE_SETUP_TARGET_HISTORY_WORK), roots: DeviceSetupTargetRoot[] = [];
   resources.defer(() => { for (const root of roots) root.bytes.fill(0); });
   const outcome: { value: { chain: DeviceSetupChain; recipientBinding: string; configsDigest: string; highWater: string } | null } = { value: null };
   try {
@@ -73,7 +73,7 @@ export async function deriveDeviceSetupTargetOrdinaryBasis(args: {
     const rows = captureDeviceSetupSourceHeld(await args.reads.read(() => readAll.call(store)), current, args.reads.charge), barriers = captureDeviceSetupSourceBarriers(await args.reads.read(() => deletedRows.call(store)), current);
     const facts: VerifiedEvent[] = [], records = new Map<string, VerifiedEvent>(), newer = new Map<string, VerifiedEvent>(), barred = new Set(barriers.filter(row => row.type === 'event').map(row => row.id));
     for (const row of [...rows.events, ...rows.parked]) {
-      work.visit(); const event = verifySignedEvent(parseWire(row.wire)); current(); if (!event || event.id !== row.id || wireJson(event) !== row.wire) held('invalid-local-state');
+      work.visit(); const event = verifySignedEvent(parseWire(row.wire), args.reads.verified); current(); if (!event || event.id !== row.id || wireJson(event) !== row.wire) held('invalid-local-state');
       if (event.kind === 4460 && !barred.has(event.id)) facts.push(event);
       if (event.kind === 4464) {
         let body: unknown; try { body = JSON.parse(event.content); } catch { return held('invalid-local-state'); }
@@ -98,7 +98,7 @@ export async function deriveDeviceSetupTargetOrdinaryBasis(args: {
     }
     let configs = new Map<string, unknown>(), complete = false;
     for (let round = 0; round < 4; round++) {
-      current(); const caches = { verify: new Set<string>(), open: new Map<string, OpenResult>() }, rings: KeyRing[] = [];
+      current(); const caches = { verify: args.reads.verified, open: new Map<string, OpenResult>() }, rings: KeyRing[] = [];
       const used: { ring: KeyRing | null } = { ring: null };
       try {
         work.charge(facts.length + barriers.length + chain.records.length);
@@ -107,7 +107,7 @@ export async function deriveDeviceSetupTargetOrdinaryBasis(args: {
         // than start an unmetered general rebuild's potentially many record rounds.
         const ring = await loadKeyRing({ keyStore: args.reader, record: chain.records.at(-1)!, vaultConfigs: configs, recipientPerson: person, records: chain.records, signal: resources.signal });
         rings.push(ring); used.ring = ring; current();
-        const empty = buildLedger({ events: [], records: chain.records, keyFor: () => null, tierIndex: ring.tierIndex }, { verifyCache: caches.verify, openCache: caches.open });
+        const empty = buildLedger({ events: [], removals: [], records: chain.records, keyFor: () => null, tierIndex: ring.tierIndex }, { verifyCache: caches.verify, openCache: caches.open });
         const snapshot: Snapshot = { records: chain.records, ledger: empty, model: buildModel(empty), highWater: '0' };
         const ordinary = buildEpochTrialLedger({ snapshot, events: facts, barriers, keyFor: used.ring.keyFor, tierIndex: used.ring.tierIndex, caches, scope: args.scope }); current();
         const candidate: Snapshot = { ...snapshot, ledger: ordinary.ledger, model: buildModel(ordinary.ledger) }, next = foldedConfigs(candidate); current();
@@ -127,19 +127,19 @@ export async function deriveDeviceSetupTargetOrdinaryBasis(args: {
               return ordinary ? new Uint8Array(ordinary) : negative ? new Uint8Array(negative) : null;
             } finally { ordinary?.fill(0); negative?.fill(0); }
           };
-          const vetoCaches = { verify: new Set<string>(), open: new Map<string, OpenResult>() };
+          const vetoCaches = { verify: args.reads.verified, open: new Map<string, OpenResult>() };
           try {
             work.charge(facts.length + barriers.length + chain.records.length);
             const veto = buildEpochTrialLedger({ snapshot: candidate, events: facts, barriers, keyFor: union, tierIndex: used.ring.tierIndex, caches: vetoCaches, scope: args.scope }); current(); knowledge.check();
             const live = liveEpochBinding(veto.ledger, device, person);
-            if (!live || live.bindingFactId !== binding || configsKey(foldedConfigs({ records: candidate.records, model: buildModel(veto.ledger) })) !== configsKey(configs)
+            if (!live || live.bindingFactId !== binding || configsKey(foldedConfigs({ records: candidate.records, model: buildModel(veto.ledger), ledger: veto.ledger })) !== configsKey(configs)
               || JSON.stringify([...veto.ledger.status]) !== JSON.stringify([...candidate.ledger.status]) || JSON.stringify([...veto.ledger.devices]) !== JSON.stringify([...candidate.ledger.devices])) held('not-ready');
             let highWater = '0'; for (const fact of veto.ledger.facts.values()) { work.visit(); highWater = maxL(highWater, fact.l); }
             outcome.value = { chain, recipientBinding: live.bindingFactId, configsDigest: wireDigest(configsKey(configs)), highWater };
-          } finally { vetoCaches.open.clear(); vetoCaches.verify.clear(); }
+          } finally { vetoCaches.open.clear(); }
         } finally { knowledge.close(); }
         complete = true; break;
-      } finally { for (const ring of rings) ring.close(); caches.open.clear(); caches.verify.clear(); }
+      } finally { for (const ring of rings) ring.close(); caches.open.clear(); }
     }
     if (!complete) held('not-ready');
     const last = await inspectDeviceSetupTargetRootOverlap({ frontier: owned, reader: args.reader, scope: args.scope, check: current }); current();

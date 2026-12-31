@@ -8,7 +8,7 @@ import { tempDir } from './fixtures/exports';
 import { createRelay, type RelayFixture, type RelayOptions } from './fixtures/relay';
 import { makeChildFamilyFixture } from './fixtures/sync-family';
 import { selfSignedTls } from './fixtures/tls';
-import { nav, writeEntry } from './helpers';
+import { nav, writeEntry, pressRestoreIt, restoreOver } from './helpers';
 import { readFactHeader } from '../../src/lib/core/crypto/fact-cipher';
 
 // Spec 01 §7, 02 §3, 04 §5, 06 §5 (a)/(e), 06 §6 (M4 task 10), a child's device set up by a guardian's camera over relays: device A is the managing guardian
@@ -128,6 +128,16 @@ test.afterEach(async ({}, info) => {
 const tiersRead = (key: string): Set<string> => new Set(relays.flatMap((relay) => relay.connections.filter((connection) => connection.authenticated.has(key))
   .flatMap((connection) => connection.reads.flatMap((read) => read.filters.flatMap((filter) => filter['#v'] ?? [])))));
 
+/** Spec 05 §2, 16 §2 and §3: the relays see only facts (4460), gift wraps (1059), deletions (5) and a guardian's notices of removals (4470, 02 §4; the restore removes the old device), and of those the child's device signs only facts and deletions. */
+function expectOnlyFathomKinds(childDevice: string): void {
+  for (const relay of relays) {
+    const events = relay.events(), own = events.filter((event) => event.pubkey === childDevice);
+    expect(events.filter((event) => ![4460, 1059, 5, 4470].includes(event.kind)).map((event) => event.kind)).toEqual([]);
+    expect(own.some((event) => event.kind === 4460)).toBe(true);
+    expect(own.filter((event) => ![4460, 5].includes(event.kind)).map((event) => event.kind)).toEqual([]);
+  }
+}
+
 test('a guardian sets up a child\'s device over relays: the child\'s entries reach the guardian, nothing adult-only reaches the child', async ({ browser }) => {
   test.setTimeout(480_000);
   relays.push(await createRelay({ tls, ...authRelay }), await createRelay({ tls, ...authRelay }));
@@ -142,8 +152,9 @@ test('a guardian sets up a child\'s device over relays: the child\'s entries rea
   const [chooser] = await Promise.all([a.waitForEvent('filechooser'), a.getByRole('button', { name: 'Choose your file' }).click()]);
   await chooser.setFiles(family.path);
   await a.getByRole('button', { name: 'Restore', exact: true }).click();
+  await pressRestoreIt(a); // how old the backup is (05 §9)
   await expect(a.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
-  await expect(a.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0, { timeout: 60_000 });
+  await restoreOver(a);
   const aDevice = (await deviceKeys(a))[0]!;
 
   // A shows Sam's set-up code (Settings, Family).
@@ -230,6 +241,9 @@ test('a guardian sets up a child\'s device over relays: the child\'s entries rea
   expect([...tiers].sort()).toEqual([family.ownTier, family.familyTier].sort());
   expect(opened.filter((value) => value.kind === 'other').every((value) => value.kind === 'other' && [4464, 4467].includes(value.inner))).toBe(true);
   expect(opened.filter((value) => value.kind === 'epochs').length).toBeGreaterThan(0);
+  // The entry Sam wrote reached A over one relay at least; both hold it before the kinds are judged.
+  await expect.poll(() => relays.every((relay) => relay.events().some((event) => event.kind === 4460 && event.pubkey === bDevice)), { timeout: 60_000 }).toBe(true);
+  expectOnlyFathomKinds(bDevice);
   shared = { a, b, aDevice, bDevice, secret, child: family.child, ownTier: family.ownTier, familyTier: family.familyTier };
   expect(problems.filter((problem) => !/net::ERR|Failed to load resource|WebSocket is already in CLOSING or CLOSED state/.test(problem))).toEqual([]);
 });
@@ -248,7 +262,7 @@ test('removing Sam\'s device: the child\'s and the guardian\'s tiers move to a n
   await expect(row).toHaveCount(1);
   await row.getByRole('button', { name: 'Remove this device' }).click();
   await expect(a.getByRole('dialog').getByRole('heading', { name: 'Remove Sam’s device?' })).toBeVisible();
-  await a.getByRole('dialog').getByRole('button', { name: 'Remove the device' }).click();
+  await a.getByRole('dialog').getByRole('button', { name: 'Remove it now' }).click(); // the question is there before all is read (02 §4)
   await expect(sam.locator('li').filter({ has: a.getByText('Removed', { exact: true }) })).toHaveCount(1, { timeout: 90_000 });
 
   // A's own later facts in its `family` tier (its batches) are sealed under the new epoch: the rotation happened and reached the relays.
@@ -262,5 +276,6 @@ test('removing Sam\'s device: the child\'s and the guardian\'s tiers move to a n
   expect(epochs.every((tier) => tier === ownTier || tier === familyTier)).toBe(true);
   const newEpochs = [...toB.values()].flatMap((event) => epochIdsIn(secret, event)).filter((epoch) => epoch.startsWith('e2-'));
   expect(newEpochs).toEqual([]);
+  expectOnlyFathomKinds(bDevice);
   expect(problems.filter((problem) => !/net::ERR|Failed to load resource|WebSocket is already in CLOSING or CLOSED state/.test(problem))).toEqual([]);
 });

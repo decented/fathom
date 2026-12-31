@@ -2,9 +2,12 @@
   import { familyHost } from './family-host.svelte';
   import { t } from '../t';
 
-  // The banner for old child devices a recovery left (spec 02 §2), drawn by the signed-in frame. It lives beside the family host so the host's code is loaded after the first screen.
+  // The banner for old child devices a recovery left (spec 02 §2), and the line about a child's phone that a restore removed and that doesn't learn of it, drawn by the signed-in frame. It lives beside the family host so the host's code is loaded after the first screen.
 </script>
 
+{#each familyHost.toTell as d (d.device)}
+  <div class="banner" role="status">{d.label === '' ? t('devices.tellChildUnnamed', { name: d.name }) : t('devices.tellChild', { name: d.name, device: d.label })} <button type="button" onclick={() => void familyHost.toldChild(d.device)}>{t('devices.tellChildSeen')}</button></div>
+{/each}
 {#if familyHost.cuts.length > 0}
   <div class="banner" role="status">{t('devices.cut.banner')} <a href="/settings/devices">{t('devices.cut.bannerLink')}</a></div>
 {/if}

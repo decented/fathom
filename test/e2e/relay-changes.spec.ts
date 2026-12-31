@@ -5,7 +5,7 @@ import { tempDir } from './fixtures/exports';
 import { createRelay, type RelayFixture } from './fixtures/relay';
 import { makeSyncFamilyFixture } from './fixtures/sync-family';
 import { selfSignedTls } from './fixtures/tls';
-import { nav, runBatch, writeEntry } from './helpers';
+import { nav, runBatch, writeEntry, pressRestoreIt, restoreOver } from './helpers';
 
 // Spec 05 §1 and §7 end to end on fixture relays: a mode-2 family changes its relays and the record version that does it reaches the old and the new relays, while new
 // entries are published to the new ones (the old relays get what they lack only through the 30-day repair); a deleted entry, once its tombstone has settled and the device erases it, is asked off the relays with a NIP-09 deletion signed by the
@@ -31,8 +31,9 @@ async function restoreFamily(page: Page, endpoints: string[], name: string): Pro
   await chooser.setFiles(path);
   await expect(page.getByText(/\.fathom \(/)).toBeVisible();
   await page.getByRole('button', { name: 'Restore', exact: true }).click();
+  await pressRestoreIt(page); // how old the backup is (05 §9)
   await expect(page.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
-  await expect(page.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0, { timeout: 60_000 });
+  await restoreOver(page);
 }
 const ids = (relay: RelayFixture, kind: number): Set<string> => new Set(relay.events().filter((event) => event.kind === kind).map((event) => event.id));
 const fresh = (relay: RelayFixture, kind: number, before: ReadonlySet<string>): string[] => [...ids(relay, kind)].filter((id) => !before.has(id));

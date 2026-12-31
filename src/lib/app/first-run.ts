@@ -330,16 +330,22 @@ export async function signIn(ports: SignInPorts, opts: { onUri: (uri: string) =>
     client?.secretKey.fill(0);
   }
   /** Gives up: closes the connection, and removes the setup (row and keys) if the row was made. */
-  const cancel = async (): Promise<RemoveSetupResult> => {
+  const giveUp = async (): Promise<RemoveSetupResult> => {
     try {
       await logoutAndClose(paired.signer);
     } finally {
-      await dropKeys();
+      await dropKeys().catch((e: unknown) => { if (nameOf(e) !== 'Destroyed') throw e; }); // a cancel tried again after it failed part-way: already gone
       await ports.deleteStore(devicePubkey);
       await removeProfile(ports.db, profileId);
     }
     return { removed: true, disconnect };
   };
+  // One removal, whoever asks for it (the person's Cancel and the stopped check can meet); one that failed can be asked for again.
+  let givingUp: Promise<RemoveSetupResult> | null = null;
+  const cancel = (): Promise<RemoveSetupResult> => (givingUp ??= giveUp().catch((e: unknown) => {
+    givingUp = null;
+    throw e;
+  }));
 
   const person = paired.signer.pubkey;
   if ((await ports.db.profiles()).some((p) => p.person === person)) return { ok: false, reason: 'already-here', cancel };
@@ -370,7 +376,9 @@ export async function signIn(ports: SignInPorts, opts: { onUri: (uri: string) =>
 
   const check = async (): Promise<SignInResult> => {
     try {
-      await ports.checkAllowAlways(paired.signer);
+      // A signer that has gone quiet answers in five minutes or never (spec 14 §3), so the person's Cancel ends the wait itself; the cancel below closes the connection.
+      const asking = ports.checkAllowAlways(paired.signer);
+      await (opts.signal ? abortable(asking, opts.signal) : asking);
     } catch (e) {
       const error = pairingError(e);
       if (error === 'AbortError') {

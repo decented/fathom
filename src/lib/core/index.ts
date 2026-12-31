@@ -65,6 +65,8 @@ export {
   KIND_FAMILY_RECORD,
   KIND_GUARDIAN_LINK,
   farewellRecord,
+  syncAgain,
+  syncBefore,
   linkedGuardians,
   PALETTE,
   parseFamilyRecord,
@@ -87,7 +89,7 @@ export type { SaveFailure, SaveManyResult, SaveRequest, SaveResult, SealedFact }
 export { type FactTooLarge, isFactTooLarge } from './pipeline/save-errors';
 export { type CloseChildResult, recover, type RecoverOptions, type RecoverResult, type SelfBindResult, type WillCut } from './pipeline/recover';
 export { COVERAGE } from './export/coverage';
-export { type BlobEntries, blobMatches, bytesSource, EXPORT_FORMAT, contentsFingerprint, contentsFromStore, contentsFromStoreLazily, type ExportContents, type ExportedDeleted, type ExportSignerError, type ExportSink, type ExportSource, type ExportWritten, type LazyBlobs, type LocalContents, type Manifest, openExport, openExportSource, type OpenedExport, readExportHeader, readExportHeaderFrom, writeExport, writeExportTo } from './export/export';
+export { type BlobEntries, blobMatches, bytesSource, EXPORT_FORMAT, contentsFingerprint, contentsFromStore, contentsFromStoreLazily, newerExport, type ExportContents, type ExportedDeleted, type ExportSignerError, type ExportSink, type ExportSource, type ExportWritten, type LazyBlobs, type LocalContents, type Manifest, openExport, openExportSource, type OpenedExport, readExportHeader, readExportHeaderFrom, writeExport, writeExportTo } from './export/export';
 export { settleRestoredBlob, restore, restoreIncomplete, type RestoreResult, type RestoreWarning } from './export/restore';
 export { mediaRefs, mediaRefSizes } from './facts/media';
 export { BATCH_AFTER_FACTS, BATCH_EVERY_SEC, batchCadence, batchDue, batchQueueId, bookkeepingContent, countedContent, heldPastChain, nextBatchTemplate, notWaiting, unconfirmedCount } from './pipeline/batching';

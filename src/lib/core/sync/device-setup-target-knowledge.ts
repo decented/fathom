@@ -12,6 +12,7 @@ import { foldedConfigs } from '../keys/vault-configs';
 import { OpeningScope } from '../opening';
 import type { Snapshot } from '../pipeline/rebuild';
 import { DeviceSetupHistoryWork } from './device-setup-config-claims';
+import { EPOCHS_KNOWN_MAX } from './epoch-choice';
 import { captureEpochConfig } from './epoch-fanout-metadata';
 import type { DeviceSetupProtectedRead } from './device-setup-protected-read';
 import { captureDeviceSetupRootPlan } from './device-setup-root-plan';
@@ -84,12 +85,12 @@ export async function captureDeviceSetupTargetKnowledge(args: {
     const knownRoots = roots.filter(root => presence.some(value => value.vault === root.vault && value.fp === root.fp && value.present));
     for (const [tier, place] of places) {
       work.visit(); const epochs = new Set<string>();
-      const add = (epoch: string): void => { work.visit(); if (!parseEpochId(epoch)) fail('invalid-local-state'); if (!epochs.has(epoch) && epochs.size >= 256) fail('scope-too-large'); epochs.add(epoch); };
+      const add = (epoch: string): void => { work.visit(); if (!parseEpochId(epoch)) fail('invalid-local-state'); if (!epochs.has(epoch) && epochs.size >= EPOCHS_KNOWN_MAX) fail('scope-too-large'); epochs.add(epoch); };
       const candidateRoots = roots.filter(root => root.vault === place.vault);
       for (const epoch of recordEpochs.get(tier) ?? []) add(epoch);
       for (const root of candidateRoots) add(firstEpoch(root.fp));
       for (const epoch of configEpochs.get(tier) ?? []) add(epoch);
-      for (const epoch of await list(epochIndexName(tier), 256)) add(epoch);
+      for (const epoch of await list(epochIndexName(tier), EPOCHS_KNOWN_MAX)) add(epoch);
       for (const epoch of seenEpochs.get(tier) ?? []) add(epoch);
       const rawCapsule = await get.call(reader, epochSetName(tier)); current(); let capsule: ReturnType<typeof parseEpochSet> | null = null;
       try {

@@ -2,8 +2,8 @@
   import { t } from '../t';
 
   // A confirmation (spec 07 §6 delete; §2 cancel with a confirm): a modal dialog, so focus stays in it and Escape cancels.
-  // The confirm button is the destructive one and is not focused first: the safe answer is.
-  let { message, note, title, cancelLabel, confirmLabel, busy = false, onconfirm, oncancel }: { message: string; note?: string; title?: string; cancelLabel?: string; confirmLabel: string; busy?: boolean; onconfirm: () => void; oncancel: () => void } = $props();
+  // The confirm button is the destructive one and is not focused first: the safe answer is. A question with a third answer gives it as `other`, which is then the destructive one.
+  let { message, note, title, cancelLabel, confirmLabel, busy = false, other, onconfirm, oncancel }: { message: string; note?: string; title?: string; cancelLabel?: string; confirmLabel: string; busy?: boolean; other?: { label: string; onpress: () => void }; onconfirm: () => void; oncancel: () => void } = $props();
 
   let dialog = $state<HTMLDialogElement>();
   let cancelButton = $state<HTMLButtonElement>();
@@ -21,6 +21,7 @@
   <p id="confirm-message">{message}{#if note}{' '}{note}{/if}</p>
   <div class="actions">
     <button type="button" bind:this={cancelButton} onclick={() => dialog?.close()}>{cancelLabel ?? t('common.cancel')}</button>
+    {#if other}<button type="button" class="danger" disabled={busy} onclick={other.onpress}>{other.label}</button>{/if}
     <button type="button" class:danger={!title} class:primary={!!title} disabled={busy} onclick={onconfirm}>{confirmLabel}</button>
   </div>
 </dialog>

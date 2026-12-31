@@ -3,14 +3,16 @@ import { type Clock, type FamilyRecord, HEX32, HEX64, itemKey, newId, PALETTE, t
 import type { SaveManyOptions } from '../core/session';
 import { guardianJoinProofMatches, type GuardianHello, readGuardianHello } from '../core/family/guardian-join';
 import { abortable } from './first-run';
-import { ask, type ChildPorts, haltFlow, liveFathom, readRecordSlot, type RecordSlot, runGuarded, signAndSaveVersion, stop, trackedFlow } from './child-profile';
+import { ask, type ChildPorts, haltFlow, liveFathom, readRecordSlot, type RecordSlot, runGuarded, signAndSaveVersion, slotFits, stop, trackedFlow } from './child-profile';
 import { type FamilyPorts, signChildLinks } from './family';
 import { GUARDIAN_INVITE_VALID_SEC, type GuardianInvite, inviteChainBlocked } from './guardian-invite-link';
 import { CorruptValue, readSealedJson, writeSealedJson } from './key-names';
 import { childrenOnWire, nextRecord } from './records';
 import type { PendingOutcome } from './runtime';
 import type { SessionHost, Timers } from './runtime-ports';
+import { childTierMembers } from './child-tiers';
 import { currentRootOf } from './tier-rotation';
+import { rootsOnlyRead } from '../core/keys/roots-read';
 
 // Adding another guardian (spec 01 §6; M4 task 11c, the two-step join the owner approved on 31 October 2026), the managing guardian's side.
 //
@@ -20,6 +22,9 @@ import { currentRootOf } from './tier-rotation';
 //    `family` tier, read by everyone in the family, 04 §1) and each child's link to `links`. Then the current root of every child's vault is locked to their
 //    identity (`storeGuardianRootLocks`, 01 §6 step 3, 04 §3), published by the lane once that version is accepted. A one-time code is made and kept sealed with
 //    the invite (7 days). Not offered while this device lacks a child's current root (it could not lock it).
+//    Somebody the record names who has not joined is invited again the same way, with nothing to confirm or sign: the flow finds them listed and only makes up
+//    for what is missing (locks to the children's current roots, their place in the member lists). An invite still open here stays; otherwise a new one is made,
+//    and the record's versions are wrapped to their identity again: each went out once, and the relays may have dropped it since.
 // 2. The invite reply (06 §5 (b)): `{ kind: "guardian", code, vault, proof }` from the new guardian's first device to this identity. It is acted on only when the
 //    code is one of this device's open invites for a guardian the record names who has no vault yet, and the proof, opened by this person's signer with that
 //    guardian as the peer, is exactly the join tuple for this family, that code, that vault and that device. It becomes an offer the person confirms ("Add
@@ -135,57 +140,33 @@ export async function missingChildRoots(host: Pick<SessionHost, 'keyStore'>, sna
     const rootFp = currentRootOf(snap, entry);
     const bytes = await host.keyStore.get(rootKeyName(entry.vaultId, rootFp));
     try {
-      if (!bytes || bytes.length !== 32 || rootFingerprint(toHex(bytes)) !== rootFp) missing.push(child.pubkey);
+      // One that is here only to be read with is none to give (04 §6).
+      if (!bytes || bytes.length !== 32 || rootFingerprint(toHex(bytes)) !== rootFp || rootFp !== entry.rootFp && (await rootsOnlyRead(host.keyStore, entry.vaultId)).has(rootFp)) missing.push(child.pubkey);
     } finally { bytes?.fill(0); }
   }
   return missing;
 }
 
-/**
- * Spec 01 §6 step 3, 06 §6: the new guardian joins the member lists of every child's `own` and `keepers` tiers in the child's `vault.config` (as a child added
- * later lists every guardian there, `finishChild`). One edit per child vault whose config lacks them, copying the tiers and their epochs as they are (no epoch
- * changes: the guardian reads them from the root they are locked). Saved by this device (a listed guardian's, `vault.config` authority, 06 §4). Nothing when every
- * list has them already, so a repeat saves nothing. `expected` names each config as read, so the save is refused (`stale-item`) if a change (a rotation's new
- * epoch or `removed` list) landed meanwhile, rather than writing the whole `tiers` field over it.
- */
-export function childTierMembers(snap: Snapshot, guardian: string): { reqs: SaveRequest[]; expected: NonNullable<SaveManyOptions['expectedItems']>[number][] } {
-  const record = snap.ledger.record, reqs: SaveRequest[] = [], expected: NonNullable<SaveManyOptions['expectedItems']>[number][] = [];
-  for (const child of record.children) {
-    const entry = record.vaults.find((v) => v.pubkey === child.pubkey);
-    const state = entry ? snap.model.items.get(itemKey(entry.pubkey, entry.vaultId, 'vault.config'))?.result.state : undefined;
-    const raw = state && !state.tombstoned ? state.fields['tiers'] : undefined;
-    if (!entry || raw === null || typeof raw !== 'object' || Array.isArray(raw)) continue;
-    const tiers: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
-    let changed = false;
-    for (const name of ['own', 'keepers']) {
-      const tierId = entry.tiers[name], tier = tierId === undefined ? undefined : tiers[tierId];
-      if (tier === null || typeof tier !== 'object' || Array.isArray(tier)) continue;
-      const members = (tier as Record<string, unknown>)['members'];
-      if (!Array.isArray(members) || members.includes(guardian)) continue;
-      tiers[tierId!] = { ...(tier as Record<string, unknown>), members: [...members, guardian] };
-      changed = true;
-    }
-    if (!changed) continue;
-    reqs.push({ vaultOwner: entry.pubkey, tierName: 'keepers', content: { type: 'vault.config', item: entry.vaultId, op: 'edit', set: { tiers } } });
-    expected.push({ vaultOwner: entry.pubkey, item: entry.vaultId, type: 'vault.config', factIds: state!.factIds });
-  }
-  return { reqs, expected };
-}
+/** A guardian the record names whose vault it doesn't list yet: added, and not joined (01 §6). */
+const notJoined = (record: FamilyRecord, person: string): boolean => record.guardians.some((g) => g.pubkey === person) && !record.vaults.some((v) => v.pubkey === person);
 
 export type BeginAddGuardianResult = { ok: true } | { ok: false; reason: AddGuardianBlocked | 'child-root-missing' | 'invalid' | 'already-member' | 'running' | 'read-only' };
 
-/** Starts adding a guardian: checks the record and the input, then saves the progress (with the invite's one-time code) before anything is asked or signed. */
+/** Starts adding a guardian, or inviting again one who has not joined: checks the record and the input, then saves the progress (with the invite's one-time code) before anything is asked or signed. */
 export async function beginAddGuardian(host: Pick<SessionHost, 'profile' | 'fathom' | 'keyStore'>, rng: Rng, input: AddGuardianInput): Promise<BeginAddGuardianResult> {
   const f = host.fathom();
   if (!f.writable) return { ok: false, reason: 'read-only' };
   const records = f.snapshot()?.records, record = records?.at(-1);
-  const blocked = addGuardianBlocked(record, host.profile.person, records);
+  const guardian = guardianKeyOf(input.guardian), again = record !== undefined && guardian !== null && notJoined(record, guardian);
+  const first = addGuardianBlocked(record, host.profile.person, records);
+  // One who is invited again has their place already, so a full family refuses only somebody new.
+  const blocked = first === 'full' && again ? inviteChainBlocked(records!) : first;
   if (blocked) return { ok: false, reason: blocked };
-  const guardian = guardianKeyOf(input.guardian);
   if (!guardian || !validName(input.name) || !(PALETTE as readonly string[]).includes(input.colour)) return { ok: false, reason: 'invalid' };
-  if ([...record!.guardians, ...record!.children].some((m) => m.pubkey === guardian)) return { ok: false, reason: 'already-member' };
+  if (!again && [...record!.guardians, ...record!.children].some((m) => m.pubkey === guardian)) return { ok: false, reason: 'already-member' };
   if ((await readProgress(host)) !== null) return { ok: false, reason: 'running' };
-  if ((await missingChildRoots(host, f.snapshot()!)).length > 0) return { ok: false, reason: 'child-root-missing' };
+  // For one the record names already, a root this device can't give is left to the child root lock sweep, as at the end of an add (`finish`).
+  if (!again && (await missingChildRoots(host, f.snapshot()!)).length > 0) return { ok: false, reason: 'child-root-missing' };
   await writeSealedJson(host.keyStore, ADD_GUARDIAN_NAME, { v: 1, guardian, name: input.name.trim(), colour: input.colour, code: newId(rng), base: null, record: null, linkTimes: {}, linkWires: {} });
   return { ok: true };
 }
@@ -270,8 +251,18 @@ export function runAddGuardian(host: SessionHost, ports: Pick<FamilyPorts, 'cloc
         }
         if (planned) await ports.checkpoint?.('after-effect:guardian-tier-members');
       }
-      const invites = (await readIssuedInvites(host)).filter((invite) => invite.guardian !== p!.guardian);
-      await writeIssuedInvites(host, ports.clock, [...invites, { guardian: p!.guardian, code: p!.code, issuedAt: ports.clock.nowSeconds(), spent: false }]);
+      // Invited again (this run signed no version): an invite for them that is still open stays as it is, and none is made for one who has joined meanwhile (the list is
+      // read before the record: a vault is listed before its invite is spent). Otherwise the new invite takes the place of any before it, whose code then opens nothing
+      // here (`judgeGuardianHello` knows a reply only by this list).
+      const again = p!.record === null, now = ports.clock.nowSeconds();
+      const stays = (invites: readonly IssuedInvite[]): boolean => again && (!notJoined(liveFathom(host, s).snapshot()?.records.at(-1) ?? listed, p!.guardian)
+        || invites.some((invite) => invite.guardian === p!.guardian && !invite.spent && now - invite.issuedAt <= GUARDIAN_INVITE_VALID_SEC));
+      if (again && !stays(await readIssuedInvites(host))) {
+        const sent = await liveFathom(host, s).rewrapGuardianChain({ expectedRecord: listed.eventId, guardian: p!.guardian });
+        if (sent.kind === 'refused' && (sent.reason === 'stale-record' || sent.reason === 'not-writer')) return { status: 'waiting', cause: 'working' };
+      }
+      const invites = await readIssuedInvites(host);
+      if (!stays(invites)) await writeIssuedInvites(host, ports.clock, [...invites.filter((invite) => invite.guardian !== p!.guardian), { guardian: p!.guardian, code: p!.code, issuedAt: now, spent: false }]);
       await host.keyStore.delete(ADD_GUARDIAN_NAME);
       await ports.checkpoint?.('after-effect:add-guardian');
       return { status: 'done' };
@@ -437,13 +428,14 @@ export function runListGuardianVaults(host: SessionHost, ports: Pick<ChildPorts,
         const current = liveFathom(host, s).snapshot()?.records.at(-1);
         return !!current && (current.handoverTo ?? current.managing) === host.profile.person && offers.get(next.guardian) === next && guardianOfferStands(current, next);
       };
-      // The invite must still be open (not spent, at most 7 days old) when the person is asked and when the version is signed; a version already signed (`slot.wire`)
-      // was confirmed in time and is finished.
+      // The invite must still be open (not spent, at most 7 days old) when the person is asked and when the version is signed. A version already signed (`slot.wire`)
+      // was confirmed in time and is finished, but only on the record it was built from: once another record took that one's place it is asked about and signed again, so the
+      // invite must still be open then, or it is dropped and the guardian has to be invited again.
       const open = async (): Promise<boolean> => {
         const invite = (await readIssuedInvites(host)).find((value) => value.code === next.code && value.guardian === next.guardian);
         return !!invite && !invite.spent && ports.clock.nowSeconds() - invite.issuedAt <= GUARDIAN_INVITE_VALID_SEC;
       };
-      const fresh = slot === null || slot.version !== record.version + 1;
+      const fresh = slot === null || !slotFits(slot, record);
       // Not yet signed (no slot, or a template whose signing was refused or interrupted): the invite must be open now, and again just before the signer is asked.
       const unsigned = fresh || slot!.wire === null;
       const expire = async (): Promise<void> => { offers.delete(next.guardian); if (slot !== null) await host.keyStore.delete(name); };

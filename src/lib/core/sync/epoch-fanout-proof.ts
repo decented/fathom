@@ -8,7 +8,7 @@ import type { Snapshot } from '../pipeline/rebuild';
 import type { DeletedRow } from '../store/store';
 import { EpochFanoutInventoryError, type SourceEpochPlan } from './epoch-fanout-inventory';
 import { buildEpochTrial, liveEpochBinding } from './epoch-trial';
-import { removalNamedDevices, signerOnlyDevices } from '../bindings/signer-only';
+import { listedDevice, removalNamedDevices, signerOnlyDevices } from '../bindings/signer-only';
 import { attestedRecipient, type AttestedDevice } from './attested-devices';
 
 export const EPOCH_RECIPIENT_MAX_OCCURRENCES = 16384;
@@ -38,7 +38,7 @@ function fail(reason: EpochFanoutInventoryError['reason']): never { throw new Ep
 const validId = (value: string): boolean => typeof value === 'string' && value.length === 64 && HEX64.test(value);
 const compare = (a: EpochFanoutRecipient, b: EpochFanoutRecipient): number => a.person < b.person ? -1 : a.person > b.person ? 1 : a.device < b.device ? -1 : a.device > b.device ? 1 : 0;
 
-/** Directory entries are hints. Only independently accepted live bindings become disclosure targets. */
+/** A device becomes a disclosure target only when both hold: an independently accepted live binding, and the accepted record's listing (04 §5). Either alone waits. */
 function captureTargets(ledger: Ledger, source: Pick<SourceEpochPlan, 'person' | 'device' | 'binding' | 'tierClass' | 'owner' | 'readers'> & { excluded: readonly string[]; attested: readonly AttestedDevice[] }, check: () => void): EpochFanoutTargets {
   let occurrences = 0;
   const tick = (): void => { check(); if (++occurrences > EPOCH_RECIPIENT_MAX_OCCURRENCES) fail('scope-too-large'); };
@@ -76,6 +76,7 @@ function captureTargets(ledger: Ledger, source: Pick<SourceEpochPlan, 'person' |
     // A signer-only profile holds no tier keys (02 §3, M4 task 10).
     if (!identities.has(value.person) || !reads(value.person) || signerOnly.has(device) || excluded.has(device) || removing.has(device) || !liveEpochBinding(ledger, device, value.person)) continue;
     if (!validId(device) || identities.has(device) || !validId(value.bindingFactId)) fail('invalid-local-state');
+    if (!listedDevice(record, value.person, device)) continue;
     if (recipients.length >= EPOCH_RECIPIENT_MAX_DEVICES) fail('scope-too-large');
     recipients.push(Object.freeze({ person: value.person, device, binding: value.bindingFactId }));
   }

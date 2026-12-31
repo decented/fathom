@@ -2,7 +2,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { HEX64, toHex } from '../bytes';
 import { verifySignedEvent } from '../events/event';
 import { parseWire, wireJson } from '../events/wire';
-import { removalNamedDevices, signerOnlyDevices } from '../bindings/signer-only';
+import { listedDevice, removalNamedDevices, signerOnlyDevices } from '../bindings/signer-only';
 import { holdsRootOf, liveBinding } from '../keys/device-root';
 import { rootKeyName } from '../keys/keyring';
 import { MetaSealError } from '../keys/meta-seal';
@@ -29,10 +29,10 @@ class PublicationError extends Error {
 function fail(reason: RecordPublicationRefusal): never { throw new PublicationError(reason); }
 
 /** Whether the recipient the proof names is still a rightful one under the current record and ledger (spec 04 §3, §4; 06 §5 (c)). Never a child's identity.
- * A device delivery is withheld as staging withholds it (`deviceRootRecipients`, M4 task 10): never to a signer-only device, nor to one a pending or in-effect
- * removal names, so a lock staged before the marker or the removal arrived is never published. */
-function recipientCurrent(snapshot: Snapshot, proof: RerootProof): boolean {
-  const record = snapshot.ledger.record, [, , , vaultId, , person, , role, recipient] = proof.tuple;
+ * A device delivery is withheld as staging withholds it (`deviceRootRecipients`, M4 task 10): never to a signer-only device, one the record doesn't list, nor one a pending
+ * or in-effect removal names, nor by a device (`self`) the record doesn't list, so a lock staged before the marker or the removal arrived is never published. */
+export function recipientCurrent(snapshot: Snapshot, proof: Pick<RerootProof, 'tuple' | 'recipientBinding'>): boolean {
+  const record = snapshot.ledger.record, [, , , vaultId, , person, self, role, recipient] = proof.tuple;
   const entry = record.vaults.find(value => value.vaultId === vaultId);
   if (!entry || !holdsRootOf(record, entry, person) || record.children.some(child => child.pubkey === recipient)) return false;
   if (role === 'owner-identity') return entry.pubkey === person && recipient === person;
@@ -42,7 +42,7 @@ function recipientCurrent(snapshot: Snapshot, proof: RerootProof): boolean {
     && record.vaults.some(vault => vault.pubkey === recipient);
   if (role === 'root-hello') return recipient === (record.handoverTo ?? record.managing);
   if (signerOnlyDevices(snapshot.ledger).has(recipient) || removalNamedDevices(snapshot.ledger).has(recipient)) return false;
-  return liveBinding(snapshot, recipient, person)?.binding === proof.recipientBinding;
+  return listedDevice(record, person, self) && listedDevice(record, person, recipient) && liveBinding(snapshot, recipient, person)?.binding === proof.recipientBinding;
 }
 
 /**

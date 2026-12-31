@@ -225,6 +225,6 @@ describe('the wiring', () => {
     expect(src).toContain('covered: !!(shell.updatedElsewhere || shell.boot || shell.privateSetup || shell.setupMode !== \'ordinary\' || handover)');
     expect(src).toContain("session: screen === 'open' && !unfinishedOpen");
     // Cancel on the pairing screen replaces its entry: Back from This device must not return to a pairing that starts at once.
-    expect(readFileSync('src/lib/ui/settings/SignerAgain.svelte', 'utf8')).toContain("shell.navigate('/settings/this-device', { replaceState: true })");
+    expect(readFileSync('src/lib/ui/settings/SignerAgain.svelte', 'utf8')).toMatch(/back = \$derived\(removal \? '\/settings\/devices' : '\/settings\/this-device'\)[^]*shell\.navigate\(back, \{ replaceState: true \}\)/);
   });
 });

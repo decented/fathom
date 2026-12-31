@@ -7,22 +7,28 @@
   import QrCode from '../setup/QrCode.svelte';
   import type { MessageId } from '../t';
   import { t } from '../t';
-  import { COLOUR_NAMES } from './colours';
+  import { COLOUR_NAMES, firstUnusedColour } from './colours';
   import { shell } from '../shell/shell.svelte';
-  import { beginProblem, whileHeld } from './flow-errors';
+  import { whileHeld } from './flow-errors';
   import { ADD_GUARDIAN_FLOW, familyHost } from './family-host.svelte';
   import FlowStatus from './FlowStatus.svelte';
+  import { dayLabel } from './format';
+  import { guardianErrors, guardianProblem, NAME_MAX } from './guardian-errors';
 
   // Adding another guardian (spec 01 §6; M4 task 11c): the other adult's Signet ID, the name the family uses and a colour. The managing guardian confirms the
   // record version in a dialog (01 §2), then the invitation is shown here as a QR and copyable text (a raw code in the apps, a link on the web) (it works once, for 7 days). Their reply is checked and offered
   // for confirmation on its own (the family host's `guardian-vault` flow). With children, each child's Signet accepts them first (the family dialogs show its
   // code). Not while the family does not sync (see app/add-guardian.ts).
   let { blocked }: { blocked: 'needs-sync' | 'full' | 'no-first-version' | 'chain-too-long' | null } = $props();
-  const NAME_MAX = 40;
 
   let guardian = $state('');
   let name = $state('');
-  let colour = $state<string>(PALETTE[1]!);
+  // Until the person chooses, a colour nobody has yet, so two people's things don't look alike.
+  let chosen = $state<string | null>(null);
+  const colour = $derived(chosen ?? firstUnusedColour(shell.snap.people ?? []));
+  let errors = $state<{ key: boolean; name: boolean }>({ key: false, name: false });
+  let keyField = $state<HTMLInputElement>();
+  let nameField = $state<HTMLInputElement>();
   let problem = $state<MessageId | null>(null);
   const shown = $derived(whileHeld(problem, shell.finishingRestore));
   let busy = $state(false);
@@ -39,27 +45,24 @@
     return () => { stale = true; };
   });
 
-  function problemOf(reason: string): MessageId {
-    switch (reason) {
-      case 'invalid': return 'family.guardian.invalid';
-      case 'already-member': return 'family.guardian.member';
-      case 'needs-sync': return 'family.guardian.needsSync';
-      case 'child-root-missing': return 'family.guardian.childRootMissing';
-      case 'no-first-version': return 'family.guardian.noFirstVersion';
-      case 'chain-too-long': return 'family.guardian.chainTooLong';
-      default: return beginProblem(reason);
-    }
-  }
-
   async function onsubmit(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     if (busy) return;
-    busy = true;
     problem = null;
+    errors = guardianErrors({ guardian, name });
+    if (errors.key || errors.name) {
+      // The first field that is wrong takes the focus, so its message is read out with it.
+      const field = errors.key ? keyField : nameField;
+      queueMicrotask(() => field?.focus());
+      return;
+    }
+    busy = true;
     try {
       const r = await familyHost.startAddGuardian({ guardian, name, colour });
-      if (r.ok) guardian = name = '';
-      else problem = problemOf(r.reason);
+      if (r.ok) {
+        guardian = name = '';
+        chosen = null;
+      } else problem = guardianProblem(r.reason);
     } catch { problem = 'family.begin.generic'; }
     finally { busy = false; }
   }
@@ -77,25 +80,27 @@
     <button type="button" onclick={() => void familyHost.cancelAddGuardian().catch(() => undefined)}>{t('common.cancel')}</button>
   </div>
 {:else if blocked}
-  <p>{t(problemOf(blocked))}</p>
+  <p>{t(guardianProblem(blocked))}</p>
 {:else}
   <p class="help">{t('family.guardian.help')}</p>
   <form {onsubmit} novalidate>
     <div class="field">
       <label for="guardian-key">{t('family.guardian.key')}</label>
-      <input id="guardian-key" type="text" bind:value={guardian} autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="guardian-key-help" />
+      <input id="guardian-key" type="text" bind:value={guardian} bind:this={keyField} autocomplete="off" autocapitalize="off" spellcheck="false" aria-invalid={errors.key ? 'true' : undefined} aria-describedby={errors.key ? 'guardian-key-error guardian-key-help' : 'guardian-key-help'} />
+      {#if errors.key}<p id="guardian-key-error" class="field-error">{t('family.guardian.errorKey')}</p>{/if}
       <p id="guardian-key-help" class="help">{t('family.guardian.keyHelp')}</p>
     </div>
     <div class="field">
       <label for="guardian-name">{t('family.add.name')}</label>
-      <input id="guardian-name" type="text" bind:value={name} maxlength={NAME_MAX} autocomplete="off" />
+      <input id="guardian-name" type="text" bind:value={name} bind:this={nameField} maxlength={NAME_MAX} autocomplete="off" aria-invalid={errors.name ? 'true' : undefined} aria-describedby={errors.name ? 'guardian-name-error' : undefined} />
+      {#if errors.name}<p id="guardian-name-error" class="field-error">{t('family.guardian.errorName')}</p>{/if}
     </div>
     <fieldset>
       <legend>{t('family.add.colour')}</legend>
       <div class="swatches">
         {#each PALETTE as c (c)}
           <label class="choice swatch" data-colour={c}>
-            <input type="radio" name="guardian-colour" value={c} bind:group={colour} />
+            <input type="radio" name="guardian-colour" value={c} checked={colour === c} onchange={() => (chosen = c)} />
             <PersonCounter colour={c} />
             <span>{t(COLOUR_NAMES[c]!)}</span>
           </label>
@@ -114,7 +119,7 @@
   {@const link = presentation.value}
   <section class="invite" aria-labelledby="invite-{invite.code}">
     <h3 id="invite-{invite.code}">{t('family.guardian.inviteTitle', { name: invite.name })}</h3>
-    <p id="invite-help-{invite.code}">{t(presentation.kind === 'code' ? 'family.guardian.inviteCodeHelp' : 'family.guardian.inviteHelp', { name: invite.name, date: new Date(invite.expires * 1000).toLocaleDateString() })}</p>
+    <p id="invite-help-{invite.code}">{t(presentation.kind === 'code' ? 'family.guardian.inviteCodeHelp' : 'family.guardian.inviteHelp', { name: invite.name, date: dayLabel(invite.expires) })}</p>
     <QrCode value={link} describedby="invite-help-{invite.code}" />
     <div class="field">
       <label for="invite-link-{invite.code}">{t(presentation.kind === 'code' ? 'family.guardian.inviteCode' : 'family.guardian.inviteLink')}</label>
@@ -136,6 +141,10 @@
   .swatch {
     align-items: center;
     margin: 0;
+  }
+  .field-error {
+    margin: 0.25rem 0;
+    color: var(--danger);
   }
   .invite-link {
     width: 100%;

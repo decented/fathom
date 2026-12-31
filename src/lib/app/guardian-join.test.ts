@@ -13,7 +13,7 @@ import { buildRecordWrap } from '../core/sync/record-wrap';
 import { SIGNER_PERMS } from '../platform/browser/signer';
 import { createNip55Signers, type Nip55Answer, type Nip55Bridge, type Nip55Request } from '../platform/android/nip55';
 import { memoryDeviceDb } from './device-db-memory';
-import { answerUsedBefore, readSetup, signIn, type SignInPorts } from './first-run';
+import { answerUsedBefore, readSetup, removeSetup, signIn, type SignInPorts } from './first-run';
 import type { GuardianInvite } from './guardian-invite-link';
 import { askJunkAgain, beginJoin, chooseJoin, JOIN_RESEND_SEC, joinSummary, keepJoinVersions, readJoinInvite, wholeChain } from './guardian-join';
 import { readSealedJson, readSignerConnection, writeSealedJson } from './key-names';
@@ -388,6 +388,40 @@ describe('driveJoin (the invitee\'s join, spec 01 §6)', () => {
     expect(row.anchor).toBe(m.pubkey);
     const records = await session.withHost(async (host) => host.fathom().snapshot()!.records);
     expect(records.map((record) => record.eventId)).toEqual(ids([v1, v2, v3]));
+  });
+
+  it('one still waiting after an earlier invitation removes that set-up and answers the new one with its code: the space made for the first is no hindrance', async () => {
+    const w = world(), m = keyOf(), sam = w.identity.pubkey, mDevice = newDeviceKey(w.rng), mSigner = fakeSigner({ key: { pubkey: m.pubkey, secretKey: m.secret }, clock: w.clock });
+    const mVault = { pubkey: m.pubkey, vault_id: '11'.repeat(16), root_fp: '22'.repeat(32), root_n: 1, tiers: { private: '33'.repeat(16), family: '44'.repeat(16) } };
+    const v1 = version(m, { version: 1, guardians: [m.pubkey], vaults: [mVault] }), v2 = version(m, { version: 2, guardians: [m.pubkey, sam], vaults: [mVault] });
+    w.wraps.push(wrapTo(w, v2, mDevice, sam), wrapTo(w, v1, mDevice, sam));
+    /** Signs in from an invitation with `code`, says yes to "Join?" and waits for the managing guardian. Returns the profile and what the answer says. */
+    const answers = async (code: string) => {
+      const signed = await signIn(w.signInPorts, { onUri: () => undefined }), before = w.sent.length;
+      if (!signed.ok) throw new Error(signed.reason);
+      const id = signed.profile.id, state = async () => readSetup((await w.db.profile(id)) as ProfileRow)?.state;
+      expect(await beginJoin({ db: w.db, keyStoreFor: (p) => w.signInPorts.keyStoreFor(p) as never }, id, { ...inviteOf(v1, m.pubkey), code })).toEqual({ ok: true });
+      const opened = await w.runtime.openProfile((await w.db.profile(id))!);
+      if (!opened.ok) throw new Error(opened.reason);
+      await opened.session.ready();
+      opened.session.wantFirstRun({});
+      await until(async () => (await state()) === 'joinFound', 'the invitation found');
+      await opened.session.settled();
+      expect(await opened.session.withHost((host) => chooseJoin(w.db, host.keyStore, id, { style: 'journal', deviceLabel: 'Sam phone', platform: 'web' }))).toEqual({ ok: true });
+      opened.session.wantFirstRun({});
+      await until(async () => (await state()) === 'joinWaiting' && w.sent.length === before + 1, 'the answer sent');
+      await opened.session.settled();
+      const reply = await openIdentityWrap({ wrap: verifySignedEvent(JSON.parse(w.sent.at(-1)!))!, signer: mSigner });
+      if (!reply.ok || reply.kind !== 'hello') throw new Error('no reply');
+      return { id, hello: readGuardianHello(wireJson(reply.inner), reply.from)! };
+    };
+    const first = await answers('c0'.repeat(16));
+    await w.runtime.closeProfile();
+    expect(await removeSetup({ db: w.db, keyStoreFor: (p) => w.signInPorts.keyStoreFor(p), deleteStore: w.signInPorts.deleteStore, locks: w.ports.locks, openStore: w.ports.openStore }, first.id)).toMatchObject({ removed: true });
+    const second = await answers('c1'.repeat(16));
+    expect([first.hello.code, second.hello.code]).toEqual(['c0'.repeat(16), 'c1'.repeat(16)]);
+    expect(second.hello.id).not.toBe(first.hello.id);
+    await w.runtime.closeProfile();
   });
 });
 

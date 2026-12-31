@@ -94,6 +94,9 @@ describe('desktop profile wrapping over the shell vault and the real value keyst
     expect(await reopened.unlockGrace()).toBe(false);
     expect(await reopened.unlockPin('654321')).toBe(false);
     expect(await reopened.unlockPin('123456')).toBe(true);
+    // Putting a row right tries the PIN again on the open store (15 §4).
+    expect(await reopened.unlockPin('123456')).toBe(true);
+    expect(reopened.isLocked()).toBe(false);
     expect(await reopened.get('device')).toEqual(new Uint8Array([5])); reopened.lock();
   });
 

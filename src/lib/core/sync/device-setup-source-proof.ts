@@ -9,6 +9,7 @@ import { loadRing } from '../keys/ring-load';
 import { firstEpoch, parseVaultConfig, tierNameOf } from '../keys/ring-metadata';
 import { parseEpochId, tierKey } from '../keys/vault';
 import { configsKey, foldedConfigs } from '../keys/vault-configs';
+import { removalNamedDevices, removedHere } from '../bindings/signer-only';
 import type { Ledger } from '../model/ledger';
 import { buildModel } from '../model/model';
 import { OpeningScope } from '../opening';
@@ -18,15 +19,18 @@ import type { DeletedRow, Store } from '../store/store';
 import { inspectEpochHeld } from './device-epoch-held';
 import { EpochProtectedReads, freshEpochBaseline, type EpochBaseline, type EpochKeyPrimitives } from './device-epoch-state';
 import { captureDeviceSetupRootPlan, type DeviceSetupRootVaultPlan } from './device-setup-root-plan';
+import { rootsOnlyRead } from '../keys/roots-read';
 import { closeDeviceSetupHistory } from './device-setup-history-closure';
 import { DEVICE_SETUP_SOURCE_HISTORY_WORK, DeviceSetupHistoryWork } from './device-setup-config-claims';
 import type { DeviceSetupReads } from './device-setup-store';
-import { captureEpochConfig } from './epoch-fanout-metadata';
+import { EPOCHS_KNOWN_MAX } from './epoch-choice';
+import { captureEpochConfig, captureSourceEpochMetadata } from './epoch-fanout-metadata';
 import { buildEpochTrialLedger, liveEpochBinding } from './epoch-trial';
 import { assertRecordSender, wireDigest } from './record-wrap';
 
 export class DeviceSetupSourceProofError extends Error {
-  constructor(readonly reason: 'invalid-local-state' | 'scope-too-large' | 'sender-not-bound' | 'not-member' | 'no-root' | 'key-conflict' | 'state-not-ready') { super(reason); }
+  constructor(readonly reason: 'invalid-local-state' | 'scope-too-large' | 'sender-not-bound' | 'not-member' | 'no-root' | 'key-conflict' | 'state-not-ready',
+    /** A device that is removed here, or going to be, and that the new device would take for live (02 §3). */ readonly removed?: string) { super(reason); }
 }
 function fail(reason: DeviceSetupSourceProofError['reason']): never { throw new DeviceSetupSourceProofError(reason); }
 function byteLength(value: Uint8Array): number {
@@ -34,7 +38,13 @@ function byteLength(value: Uint8Array): number {
 }
 export interface DeviceSetupSourceRoot { readonly vault: string; readonly fp: string; readonly bytes: Uint8Array }
 export interface DeviceSetupSourceProof {
-  readonly head: string; readonly binding: string; readonly ledger: Ledger;
+  readonly head: string; readonly binding: string;
+  /** Judged with everything that is here and all keys. Every refusal goes by this one, never by what the new device can prove (02 §3). */
+  readonly ledger: Ledger;
+  /** The facts the packet leaves out: the new device couldn't tell whose they are. */
+  readonly leftOut: ReadonlySet<string>;
+  /** The vaults whose settings the new device couldn't work out from the packet. Never one unless the caller asked for them (`unwritten`). */
+  readonly unproved: readonly string[];
   readonly plans: readonly DeviceSetupRootVaultPlan[]; readonly roots: readonly DeviceSetupSourceRoot[];
   readonly digest: string; readonly baseline: EpochBaseline; readonly barriers: readonly DeletedRow[];
   readonly occupiedItems: readonly string[];
@@ -61,6 +71,8 @@ export function assertDeviceSetupSourceAdmission(args: { snapshot: Snapshot; per
 export async function proveDeviceSetupSource(args: {
   snapshot: Snapshot; person: string; device: DeviceKey; actual: KeyRing; keyStore: KeyStore;
   keyPrimitives: EpochKeyPrimitives; rawStore: Store; reads: DeviceSetupReads; scope: OpeningScope;
+  /** Only to find out, before a code is asked for, which settings have to be written once more (02 §3): those that differ are named (`unproved`) instead of refused, and all else is judged as if they had been. */
+  unwritten?: boolean;
   /** Scope/session authority only; this proof checks its shared meter after its error latch. */
   check(): void;
 }): Promise<DeviceSetupSourceProof> {
@@ -121,16 +133,40 @@ export async function proveDeviceSetupSource(args: {
       { ...args.keyPrimitives, sha256, equalBytes, fromHex, HEX32, HEX64, toHex, parseEpochId, tierKey, isPlainObject }) };
     const baseline = await freshEpochBaseline({ reads: protectedReads, keyPrimitives, actual,
       record, records: snapshot.records, vaultConfigs: configs, person, scope: ownedScope }); current();
-    const caches = { verify: new Set<string>(), open: new Map<string, OpenResult>() }; ownedScope.defer(() => { caches.verify.clear(); caches.open.clear(); });
+    // Signatures already checked in this step are not checked again (05 §4), here or in the closure below; what this trial opens is its own.
+    const caches = { verify: reads.verified, open: new Map<string, OpenResult>() }; ownedScope.defer(() => { caches.open.clear(); });
     let ledger: Ledger;
     try { ledger = buildEpochTrialLedger({ snapshot, events: held.facts, barriers, keyFor: baseline.keyFor, tierIndex: actual.tierIndex, caches, scope: ownedScope, listedSigners: true }).ledger; }
     catch (error) { baseline.check(); throw error; }
     baseline.check(); current();
-    const history = await closeDeviceSetupHistory({ snapshot, person, events: held.facts, barriers, negativeKeyFor: baseline.keyFor,
+    const historyWork = new DeviceSetupHistoryWork(current, DEVICE_SETUP_SOURCE_HISTORY_WORK);
+    const close = (toBeNamed: readonly { readonly vault: string; readonly fp: string }[]) => closeDeviceSetupHistory({ snapshot, person, events: held.facts, barriers, negativeKeyFor: baseline.keyFor,
       tierIndex: actual.tierIndex, rootFor: (vault, fp) => protectedReads.get(args.keyPrimitives.rootKeyName(vault, fp)), scope: ownedScope, check: current, listedSigners: true,
-      work: new DeviceSetupHistoryWork(current, DEVICE_SETUP_SOURCE_HISTORY_WORK) });
+      verify: reads.verified, work: historyWork, leaveOut: true, toBeNamed });
+    const folded = (of: Ledger): Map<string, unknown> => foldedConfigs({ records: snapshot.records, model: buildModel(of), ledger: of });
+    const covered = new Map(plans.map(plan => [plan.vault, plan])), one = (of: ReadonlyMap<string, unknown>, vault: string): string => configsKey(new Map(of.has(vault) ? [[vault, of.get(vault)]] : []));
+    let history = await close([]);
+    const differing = (): string[] => { const proved = folded(history.provable); return [...covered.keys()].filter(vault => one(proved, vault) !== one(configs, vault)); };
+    let unproved = differing();
+    if (unproved.length && args.unwritten === true) {
+      // Nothing holds that could be written again: that is no difference to mend.
+      if (unproved.some(vault => !configs.has(vault))) fail('state-not-ready');
+      history = await close(unproved.flatMap(vault => { const plan = covered.get(vault)!; return plan.roots.map(fp => ({ vault, fp })); }));
+      unproved = [...new Set([...unproved, ...differing()])].sort();
+    } else if (unproved.length) fail('state-not-ready');
     baseline.check(); current(); ledger = history.ledger;
-    if (configsKey(foldedConfigs({ records: snapshot.records, model: buildModel(ledger) })) !== configsKey(configs)) fail('state-not-ready');
+    if (configsKey(folded(ledger)) !== configsKey(configs)) fail('state-not-ready');
+    // The new device goes by what it is given: a device it would take for live has to be that person's, and live, by everything known here (02 §3).
+    const named = removalNamedDevices(ledger), shown = removalNamedDevices(history.provable);
+    for (const [device, bound] of history.provable.devices) {
+      current(); if (removedHere(history.provable, device) || history.provable.conflicts.has(device)) continue;
+      const all = ledger.devices.get(device); if (!all || all.person !== bound.person || ledger.conflicts.has(device)) fail('state-not-ready');
+      // A removal that isn't in effect yet keeps every key from a device too (04 §6), so the new one has to know of it as well.
+      if (!removedHere(ledger, device) && (!named.has(device) || shown.has(device))) continue;
+      // What the packet can't show it does no harm where the settings that hold name the device: they keep every key from it (04 §6).
+      const entry = record.vaults.find(vault => vault.pubkey === bound.person && covered.has(vault.vaultId));
+      if (!entry || !captureSourceEpochMetadata(entry, configs.get(entry.vaultId), current, bound.person === person ? 'family' : 'own').removed.includes(device)) throw new DeviceSetupSourceProofError('state-not-ready', device);
+    }
     plans = captureDeviceSetupRootPlan(snapshot, person, current, history.roots);
     const historyRoots = new Map(history.roots.map(root => [root.vault + ':' + root.fp, root]));
     const freshSource = liveEpochBinding(ledger, device.pubkey, person);
@@ -140,7 +176,9 @@ export async function proveDeviceSetupSource(args: {
     const roots: DeviceSetupSourceRoot[] = []; ownedScope.defer(() => { for (const root of roots) root.bytes.fill(0); });
     for (const plan of plans) {
       current(); const entry = record.vaults.find(value => value.vaultId === plan.vault)!;
-      const indexRaw = await protectedReads.get(`roots:${plan.vault}`);
+      // A current root that is here only to be read with isn't handed on: the new device would write under it (04 §6). Once another is current it goes along as an earlier one.
+      if (plan.currentRoot !== entry.rootFp && (await rootsOnlyRead(protectedReads, plan.vault)).has(plan.currentRoot)) fail('no-root');
+      current(); const indexRaw = await protectedReads.get(`roots:${plan.vault}`);
       try {
         current();
         if (indexRaw !== null) {
@@ -164,7 +202,7 @@ export async function proveDeviceSetupSource(args: {
       const config = parseVaultConfig(configs.get(plan.vault), plan.vault, new Set(Object.values(entry.tiers)), { HEX64, isPlainObject, parseEpochId });
       for (const [name, tier] of Object.entries(entry.tiers)) {
         current(); const epochs = new Set(plan.roots.map(firstEpoch));
-        const add = (epoch: string): void => { if (!parseEpochId(epoch)) fail('invalid-local-state'); if (!epochs.has(epoch) && epochs.size >= 256) fail('scope-too-large'); epochs.add(epoch); };
+        const add = (epoch: string): void => { if (!parseEpochId(epoch)) fail('invalid-local-state'); if (!epochs.has(epoch) && epochs.size >= EPOCHS_KNOWN_MAX) fail('scope-too-large'); epochs.add(epoch); };
         for (const ep of config?.epochs.get(tier) ?? []) add(ep.id);
         const indexed = await protectedReads.get(args.keyPrimitives.epochIndexName(tier));
         try {
@@ -172,7 +210,7 @@ export async function proveDeviceSetupSource(args: {
           if (indexed !== null) {
             if (indexed.length > 65536) fail('scope-too-large');
             let value: unknown; try { value = JSON.parse(fromUtf8(indexed)); } catch { fail('invalid-local-state'); }
-            if (!Array.isArray(value)) fail('invalid-local-state'); if (value.length > 256) fail('scope-too-large');
+            if (!Array.isArray(value)) fail('invalid-local-state'); if (value.length > EPOCHS_KNOWN_MAX) fail('scope-too-large');
             for (const epoch of value) { if (typeof epoch !== 'string') fail('invalid-local-state'); add(epoch); }
           }
         } finally { indexed?.fill(0); }
@@ -184,7 +222,11 @@ export async function proveDeviceSetupSource(args: {
             vaultId: plan.vault, tierId: tier, tierClass: tierNameOf(name) }, { HEX32, HEX64, isPlainObject, parseEpochId });
         } finally { capsuleRaw?.fill(0); }
         for (const epoch of Object.keys(capsule?.epochs ?? {})) add(epoch);
-        for (const fact of ledger.facts.values()) if (fact.vaultOwner === plan.owner && fact.tierId === tier) add(fact.epochId);
+        for (const fact of ledger.facts.values()) if (fact.vaultOwner === plan.owner && fact.tierId === tier) {
+          add(fact.epochId);
+          // One that counts and lies under a root that isn't handed on (04 §6 "A root that was never named") can't be opened with those that are, and the packet refuses it: refused here already, before a code is shown and a device bound.
+          if (!ownedRoots.has(parseEpochId(fact.epochId)!.fp8) && snapshot.model.status.get(fact.id)?.kind === 'accepted') fail('state-not-ready');
+        }
         for (const epoch of epochs) {
           const root = ownedRoots.get(parseEpochId(epoch)!.fp8); if (!root) continue;
           let raw: Uint8Array | null = null, heldKey: Uint8Array | null = null, fresh: Uint8Array | null = null, derived: Uint8Array | null = null;
@@ -201,7 +243,7 @@ export async function proveDeviceSetupSource(args: {
     baseline.check(); current();
     const digest = wireDigest(JSON.stringify(['fathom-device-setup-root-frontier-v1', record.familyId, record.eventId, person, device.pubkey, source.bindingFactId, roots.map(root => [root.vault, root.fp])]));
     complete = true;
-    return Object.freeze({ head: record.eventId, binding: source.bindingFactId, ledger, plans, roots: Object.freeze(roots), digest, baseline, barriers: Object.freeze(barriers), occupiedItems: history.occupiedItems });
+    return Object.freeze({ head: record.eventId, binding: source.bindingFactId, ledger, plans, roots: Object.freeze(roots), digest, baseline, leftOut: history.leftOut, unproved: Object.freeze(unproved), barriers: Object.freeze(barriers), occupiedItems: history.occupiedItems });
   } catch (error) {
     // The ordinary epoch loader may catch a provider/limit failure as no-key. Keep the
     // first actual protected error ahead of its tolerant diagnostic or a later error.

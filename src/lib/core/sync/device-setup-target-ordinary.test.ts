@@ -113,9 +113,9 @@ it('keeps actual native/profile writers until a cancelled ordinary-ring decrypt 
 it('refuses an EVENT binding barrier added by the actual final protected-index provider', async () => {
   const h = await harness(), index = rootsIndexName(h.s.fx.vaults.mum.vaultId); let reads = 0, changed = false;
   await expect(h.run(scope => ({ ...scope, async get(name) { const raw = await scope.get(name);
-    if (name === index && ++reads === 3) { changed = true; await h.target.store.commit({ deleted: { put: [{ type: 'event', id: h.bound.fact, author: null, c: null, at: h.clock.nowSeconds() }] } }); }
+    if (name === index && ++reads === 4) { changed = true; await h.target.store.commit({ deleted: { put: [{ type: 'event', id: h.bound.fact, author: null, c: null, at: h.clock.nowSeconds() }] } }); }
     return raw;
-  } }))).rejects.toMatchObject({ reason: 'not-ready' }); expect(changed).toBe(true); expect(reads).toBe(3);
+  } }))).rejects.toMatchObject({ reason: 'not-ready' }); expect(changed).toBe(true); expect(reads).toBe(4);
 });
 for (const type of ['extension', 'newer-applicable', 'newer-wrong-manager', 'gap'] as const) it(`checks direct signed ${type} record knowledge against the complete pinned chain`, async () => {
   const h = await harness(), content = JSON.parse(h.s.fx.recordEvents.at(-1)!.content) as Record<string, unknown>;

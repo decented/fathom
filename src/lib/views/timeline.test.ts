@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { scenario } from '../../../test/fixtures/scenario';
 import { itemId, snapshotOf, utc, withCreatedAt } from '../../../test/fixtures/views';
+import { localParts } from './time';
 import { timeline } from './timeline';
 
 function build() {
@@ -54,6 +55,21 @@ describe('timeline (spec 10 §1)', () => {
       ['project', 'done'],
       ['project', 'started'],
     ]);
+  });
+
+  it('shows facts whose signed time is past the dates there are, beside the ordinary ones (spec 05 §3: a display hint only)', () => {
+    const { s, mum } = build();
+    const p = s.fact('mumPhone', 'mum', 'private', { type: 'project', item: itemId(1), op: 'create', set: { title: 'Bridge', owner: mum, status: 'active', deadline: { kind: 'none' } } });
+    s.fact('mumPhone', 'mum', 'private', { type: 'todo', item: itemId(2), op: 'create', set: { title: 'Glue', owner: mum, deadline: { kind: 'none' } } });
+    const tick = s.fact('mumPhone', 'mum', 'private', { type: 'todo', item: itemId(2), op: 'tick' });
+    s.fact('mumPhone', 'mum', 'private', { type: 'entry', item: itemId(3), op: 'create', set: { date: '2026-10-01', mode: 'write', text: 'gone' } });
+    const tomb = s.fact('mumPhone', 'mum', 'private', { type: 'entry', item: itemId(3), op: 'tombstone' });
+    s.fact('mumPhone', 'mum', 'private', { type: 'entry', item: itemId(4), op: 'create', set: { date: '2026-10-03', mode: 'write', text: 'ordinary' } });
+    const snap = withCreatedAt(snapshotOf(s), { [p.id]: 1e15, [tick.id]: 1e15, [tomb.id]: 1e15 });
+    for (const tz of ['UTC', 'Pacific/Kiritimati', 'Pacific/Pago_Pago']) {
+      const months = timeline(snap, mum, {}, tz);
+      expect(months.map((m) => [m.month, m.items.map((i) => i.kind).sort()]), tz).toEqual([['9999-12', ['project', 'removed', 'todo']], ['2026-10', ['entry']]]);
+    }
   });
 
   it('a project re-issued by a share keeps its start and its done date: started in March, done in May, shared in June (spec 08 §4, 10 §1)', () => {
@@ -188,5 +204,16 @@ describe('timeline (spec 10 §1)', () => {
     expect(all({ from: '2026-11-01' }).map((i) => (i.kind === 'entry' ? i.title : ''))).toEqual(['later']);
     expect(all({ to: '2026-10-31', kinds: ['entry'] })).toHaveLength(1);
     expect(timeline(snap, sam, {}, 'UTC').flatMap((m) => m.items)).toHaveLength(1);
+  });
+});
+
+describe('localParts', () => {
+  it('gives a date in the years 0001 to 9999 for any number, in any zone', () => {
+    for (const tz of ['UTC', 'Pacific/Kiritimati', 'Pacific/Pago_Pago', 'Etc/GMT+12', 'No/Such_Zone']) {
+      for (const sec of [8.64e12, 1e15, Number.MAX_SAFE_INTEGER, Infinity]) expect(localParts(sec, tz).date, `${tz} ${sec}`).toMatch(/^9999-12-(29|30)$/);
+      for (const sec of [-8.64e12, -1e15, -Number.MAX_SAFE_INTEGER, -Infinity]) expect(localParts(sec, tz).date, `${tz} ${sec}`).toMatch(/^0001-01-0[12]$/);
+      expect(localParts(NaN, tz)).toEqual(localParts(0, tz));
+    }
+    expect(localParts(utc(2026, 10, 3), 'UTC')).toEqual({ date: '2026-10-03', time: '12:00' });
   });
 });

@@ -27,6 +27,9 @@ function failureChain(error: unknown): unknown[] {
  * transfer, a cleanup beside the work), so this looks through `.cause` and an `AggregateError`'s `errors` too. */
 export const keychainDidNotAnswer = (error: unknown): boolean => failureChain(error).some(part => part instanceof Error && part.name === 'KeychainUnavailable');
 
+/** A bound of this device refused what a set-up holds (`scope-too-large`), whichever step and class of error said so: the same history meets the same bound, so starting again can't help. */
+export const setupTooLarge = (error: unknown): boolean => failureChain(error).some(part => part instanceof Error && (part as { reason?: unknown }).reason === 'scope-too-large');
+
 /** The first part of a failure that is one of `kind`: a set-up's own held reason, which must not be lost because a cleanup failed beside it. */
 export function failureHeld<T extends Error>(error: unknown, kind: abstract new (...args: never[]) => T): T | undefined {
   return failureParts(error).find((part): part is T => part instanceof kind);

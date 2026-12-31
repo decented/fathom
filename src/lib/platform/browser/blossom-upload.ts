@@ -4,6 +4,7 @@ import { verifySignedEvent } from '../../core/events/event';
 import { parseWire, wireJson } from '../../core/events/wire';
 import type { AttemptOutcome } from '../../core/sync/outbox';
 import { MIN_UPLOAD_CIPHERTEXT_BYTES, MAX_UPLOAD_CIPHERTEXT_BYTES } from '../../core/sync/upload-limits';
+import { cancelBody, cancelReader } from './broken-body';
 import { browserEndpointCodec } from './sync-endpoint';
 import {
   BLOSSOM_AUTH_MARGIN_MS, BLOSSOM_AUTH_TIMEOUT_MS, BLOSSOM_DESCRIPTOR_MAX_BYTES, BLOSSOM_HASH_CHUNK_BYTES,
@@ -130,12 +131,12 @@ export function startBlossomUpload(input: BlossomUploadInput, ports: BlossomUplo
     if (reader) {
       if (readerCancelStarted) return;
       readerCancelStarted = true;
-      void raw(() => reader!.cancel()).then(() => { readerCancelSettled = true; releaseReader(); }, () => { blocked = true; readerCancelSettled = true; releaseReader(); });
+      void raw(() => cancelReader(reader!)).then((ended) => { if (!ended) blocked = true; readerCancelSettled = true; releaseReader(); }, () => { blocked = true; readerCancelSettled = true; releaseReader(); });
     } else if (response) {
       if (bodyCancelStarted) return;
       bodyCancelStarted = true;
       const current = response;
-      void raw(() => current.body?.cancel()).then(() => { if (!reader) response = null; maybeSettled(); }, () => { blocked = true; if (!reader) response = null; maybeSettled(); });
+      void raw(() => cancelBody(current.body)).then((ended) => { if (!ended) blocked = true; if (!reader) response = null; maybeSettled(); }, () => { blocked = true; if (!reader) response = null; maybeSettled(); });
     }
   }
   function clearPhase(): void {

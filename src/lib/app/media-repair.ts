@@ -23,7 +23,7 @@ export interface MediaRepairProgress {
 }
 interface Observation { readonly progress: MediaRepairProgress }
 export type ExplicitMediaRepairResult =
-  | Observation & { readonly kind: 'finished'; readonly remotePossession: 'unverified' }
+  | Observation & { readonly kind: 'finished'; readonly remotePossession: 'unverified'; /** With `refused`: the server's HTTP status. */ readonly httpStatus?: number; /** The publish lane was sending, so no server was asked. */ readonly slotBusy?: true }
   | Observation & { readonly kind: 'blocked'; readonly reason: string }
   | Observation & { readonly kind: 'refused'; readonly reason: MediaRepairRefusal | 'permission-required' | 'invalid-input' };
 export interface ExplicitMediaRepairOperation {

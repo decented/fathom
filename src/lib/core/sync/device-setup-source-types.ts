@@ -27,7 +27,10 @@ export type AcceptDeviceSetupSourceHelloOptions = IssueDeviceSetupSourceOptions;
 export type AcceptDeviceSetupSourceHelloResult = DeviceSetupSourceCandidateView | { readonly kind: 'ignored' }
   | { readonly kind: 'refused'; readonly reason: DeviceSetupSourceRefusal };
 export type DeviceSetupSourceExposed = IssuedDeviceSetupSource | DeviceSetupSourceCandidateView;
-export type DeviceSetupSourceResult = IssueDeviceSetupSourceResult | AcceptDeviceSetupSourceHelloResult | CancelDeviceSetupSourceResult | ConfirmDeviceSetupSourceResult | StageDeviceSetupSourceResult | InspectDeviceSetupSourcePreparationsResult | ReadDeviceSetupSourcePacketResult;
+/** Whether a code would be refused, found out before one is asked for. `unproved`: the vaults whose settings this device has to write once more first. `leavesOut`: the new device won't get everything at once. */
+export type CheckDeviceSetupSourceResult = { readonly kind: 'checked'; readonly unproved: readonly string[]; readonly leavesOut: boolean }
+  /** `removed`: the device whose removal the new one couldn't know of, where that is the reason. */ | { readonly kind: 'refused'; readonly reason: DeviceSetupSourceRefusal; readonly removed?: string };
+export type DeviceSetupSourceResult = CheckDeviceSetupSourceResult | IssueDeviceSetupSourceResult | AcceptDeviceSetupSourceHelloResult | CancelDeviceSetupSourceResult | ConfirmDeviceSetupSourceResult | StageDeviceSetupSourceResult | InspectDeviceSetupSourcePreparationsResult | ReadDeviceSetupSourcePacketResult;
 
 export type CancelDeviceSetupSourceOptions = IssueDeviceSetupSourceOptions;
 export type CancelDeviceSetupSourceResult = { readonly kind: 'cancelled' } | { readonly kind: 'ignored' }

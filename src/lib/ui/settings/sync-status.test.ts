@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { SyncStatusState } from '../../app/sync-status';
 import { keyRefusalReason, laneMessages, networkMessage, queueBlockerMessage, relayHost, relayStateMessage, serverText, statusForProfile } from './sync-status';
-import { SYNC_TRANSPORT_OFF } from '../../app/sync-status';
+import { keysAreOpen, SYNC_TRANSPORT_OFF } from '../../app/sync-status';
 
 const ready: SyncStatusState = {
-  kind: 'ready', recordId: 'accepted-record', mode: 2, transport: { network: 'off', publish: 'off', live: 'off', ingress: 'idle', media: 'idle', lastSyncAtSec: null, poolFailed: false, poolKeepsFailing: false, relays: [], lastCatchUpAtSec: null, checks: [], wrapBlocker: null, keysWaiting: null, identityRefused: false, inbox: null }, lastBatchAtSec: 123,
+  kind: 'ready', recordId: 'accepted-record', mode: 2, transport: { network: 'off', publish: 'off', live: 'off', ingress: 'idle', media: 'idle', lastSyncAtSec: null, poolFailed: false, poolKeepsFailing: false, relays: [], lastCatchUpAtSec: null, checks: [], wrapBlocker: null, keysWaiting: null, keysRefused: null, identityRefused: false, inbox: null }, lastBatchAtSec: 123,
   readOnly: false,
   queue: { revision: 'queue', configurationRevision: 'configuration', servers: [], mediaBelowQuorum: [], keyDeliveryRefusals: [],
     events: { total: 1, acceptedEnough: 0, acceptedEverywhere: 0, allTargetsRefused: 0, blocked: [], tooLarge: { count: 0, relays: [] } },
@@ -57,14 +57,27 @@ describe('sync panel network status', () => {
     expect(laneMessages(at({ network: 'running', publish: 'on', wrapBlocker: 'record-too-large' }))).toEqual(['sync.panel.recordTooLarge']);
     expect(laneMessages(at({ network: 'running', publish: 'on', keysWaiting: 'catching-up' }))).toEqual(['sync.panel.keysWaiting']);
     expect(laneMessages(at({ network: 'off', keysWaiting: 'cannot-send' }))).toEqual(['sync.panel.keysWaitingCannotSend']);
+    expect(laneMessages(at({ network: 'off', keysWaiting: 'too-large', keysRefused: 'too-large' }))).toEqual(['sync.panel.keysTooLargeToSend', 'sync.panel.keysTooLargeToTake']);
+    expect(laneMessages(at({ network: 'off', keysRefused: 'too-large-removed' }))).toEqual(['sync.panel.keysTooLargeToTake', 'sync.panel.keysTooLargeRemoved']);
+    expect(laneMessages(at({ network: 'running', publish: 'on', ownKeysWait: true }))).toEqual(['sync.panel.ownKeysWait']);
+    // Nothing is being read while the network is down.
+    expect(laneMessages(at({ network: 'waiting', publish: 'on', ownKeysWait: true }))).toEqual([]);
     expect(laneMessages(at({ network: 'running', publish: 'on', identityRefused: true }))).toEqual(['sync.panel.identityAuthRequired']);
+    // Spec 04 §5: a tier with more epochs than a device takes.
+    expect(laneMessages(at({ network: 'running', publish: 'on', keysLeftOut: true }))).toEqual(['sync.panel.keysLeftOut']);
+  });
+});
+
+describe('keys still to come or to go (04 §5)', () => {
+  it('stand while another device\'s are held back or refused here, or this device\'s own wait', () => {
+    expect([{}, { keysHeld: [] }, { keysHeld: ['a'] }, { keysRefused: 'too-large' as const }, { ownKeysWait: true as const }, { keysWaiting: 'catching-up' as const }].map((value) => keysAreOpen({ ...SYNC_TRANSPORT_OFF, ...value }))).toEqual([false, false, true, true, true, false]);
   });
 });
 
 describe('spec 05 §6 live relay states and a failed pool', () => {
   it('words every relay state and a recoverable pool failure', () => {
     expect((['connected', 'waiting', 'refused', 'unreachable'] as const).map(relayStateMessage)).toEqual(['sync.panel.relayConnected', 'sync.panel.relayWaiting', 'sync.panel.relayRefused', 'sync.panel.relayUnreachable']);
-    const transport = { network: 'held' as const, publish: 'on' as const, live: 'off' as const, ingress: 'idle' as const, media: 'idle' as const, lastSyncAtSec: null, poolFailed: true, poolKeepsFailing: false, relays: [], lastCatchUpAtSec: null, checks: [], wrapBlocker: null, keysWaiting: null, identityRefused: false, inbox: null };
+    const transport = { network: 'held' as const, publish: 'on' as const, live: 'off' as const, ingress: 'idle' as const, media: 'idle' as const, lastSyncAtSec: null, poolFailed: true, poolKeepsFailing: false, relays: [], lastCatchUpAtSec: null, checks: [], wrapBlocker: null, keysWaiting: null, keysRefused: null, identityRefused: false, inbox: null };
     expect(networkMessage(transport, false)).toBe('sync.panel.poolFailed');
     expect(networkMessage({ ...transport, poolFailed: false }, false)).toBe('sync.panel.cleanupHeld');
     expect(networkMessage({ ...transport, poolKeepsFailing: true }, false)).toBe('sync.panel.poolKeepsFailing');

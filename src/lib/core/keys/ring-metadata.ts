@@ -47,7 +47,7 @@ export function parseVaultConfig(raw: unknown, vaultId: string, tierIds: Readonl
     for (const [fp, info] of Object.entries(raw.roots)) {
       if (!HEX64.test(fp)) continue;
       roots.push(fp);
-      if (isPlainObject(info) && info.current === true && Number.isInteger(info.n) && (info.n as number) >= 1) currentRoots.push({ fp, n: info.n as number });
+      if (isPlainObject(info) && info.current === true && Number.isSafeInteger(info.n) && (info.n as number) >= 1) currentRoots.push({ fp, n: info.n as number });
     }
   }
   const epochs = new Map<string, { id: string; rootFp: string }[]>();
@@ -69,31 +69,46 @@ export function parseVaultConfig(raw: unknown, vaultId: string, tierIds: Readonl
   return { roots, currentRoots, epochs };
 }
 
+/** How far above the record's a root's number may lie (spec 04 §6 "Which root notes count"). */
+const ROOT_NUMBERS_AHEAD = 1000;
+/** Whether `n` can be the number of a root newer than the record's: above it, by at most 1,000, and one that can be told from the next. */
+export const rootNumberFits = (n: number, recordN: number): boolean => Number.isSafeInteger(n) && n > recordN && n - recordN <= ROOT_NUMBERS_AHEAD;
+
 // spec 06 §6 (vault.config, successor note): the vault's CURRENT root is the record's `root_fp`, or a root the config marks `current: true` with a higher `n` than the record's `root_n`.
 // Two different roots tied at the highest `n` is no usable successor (never decided by list order): the record's root stays.
 export function currentRootFp(entry: VaultEntry, cfg: ParsedConfig | null | undefined): string {
   let best: { fp: string; n: number }[] = [];
   for (const r of cfg?.currentRoots ?? []) {
-    if (r.n <= entry.rootN || r.fp === entry.rootFp) continue;
+    if (!rootNumberFits(r.n, entry.rootN) || r.fp === entry.rootFp) continue;
     if (best.length === 0 || r.n > best[0]!.n) best = [r];
     else if (r.n === best[0]!.n && !best.some((b) => b.fp === r.fp)) best.push(r);
   }
   return best.length === 1 ? best[0]!.fp : entry.rootFp;
 }
 
+/** How far above the one before it an epoch's number may lie (spec 04 §1 "Which epoch numbers count"). */
+const EPOCH_NUMBERS_AHEAD = 1000;
+/**
+ * The highest of a tier's epoch numbers under one root that counts: going up from 1, every root's first, each lies at most 1,000 above the one before it. The one place that decides it, for the epoch written
+ * under and for the next one. It goes by the set alone, so no order matters, and a number more never lowers it; the one after it counts too, however far up it is.
+ */
+export function highestEpochNumber(numbers: readonly number[]): number {
+  let top = 1;
+  for (const n of [...numbers].sort((a, b) => a - b)) { if (n - top > EPOCH_NUMBERS_AHEAD) break; top = Math.max(top, n); }
+  return top;
+}
+
 // spec 04 §1: the fallback first epoch, `epochId(1, root)`, written from a root's fingerprint so a device without the root can name it.
 export const firstEpoch = (rootFp: string): string => `e1-${rootFp.slice(0, 8)}`;
 
-// spec 06 §6: the write epoch is the highest-`n` epoch of the vault's CURRENT root (record root, or a successor note's) for the tier,
+// spec 06 §6: the write epoch is the highest-`n` epoch that counts of the vault's CURRENT root (record root, or a successor note's) for the tier,
 // among the config's epochs for that root and delivered epochs naming its fingerprint; without any, the first epoch. Never decided by list order.
 export function currentWriteEpoch(tierId: string, curFp: string, config: ParsedConfig | null | undefined, indexed: readonly string[], parseEpochId: VaultMetadataPrimitives['parseEpochId']): string {
-  const cands = new Map<string, number>();
-  for (const e of config?.epochs.get(tierId) ?? []) if (e.rootFp === curFp) cands.set(e.id, parseEpochId(e.id)?.n ?? 0);
+  const own = curFp.slice(0, 8), numbers: number[] = [];
+  for (const e of config?.epochs.get(tierId) ?? []) if (e.rootFp === curFp) numbers.push(parseEpochId(e.id)?.n ?? 0);
   for (const id of indexed) {
     const parsed = parseEpochId(id);
-    if (parsed && parsed.fp8 === curFp.slice(0, 8)) cands.set(id, parsed.n);
+    if (parsed?.fp8 === own) numbers.push(parsed.n);
   }
-  let best: { id: string; n: number } | null = null;
-  for (const [id, n] of cands) if (!best || n > best.n) best = { id, n };
-  return best?.id ?? firstEpoch(curFp);
+  return `e${highestEpochNumber(numbers)}-${own}`;
 }

@@ -1,13 +1,19 @@
+import { IDBFactory } from 'fake-indexeddb';
 import { describe, expect, it, vi } from 'vitest';
 import { makeFixtureFamily } from '../../../../test/fixtures/family';
 import { memoryDeviceDb } from '../../app/device-db-memory';
 import { createProfile, updateProfile } from '../../app/profiles';
-import { fixedClock, insecureSeededRng } from '../../core/ports';
+import type { DeviceDb } from '../../app/device-db';
+import { fixedClock, inProcessLocks, insecureSeededRng } from '../../core/ports';
+import { profileKeyStore } from '../../platform/browser/keystore';
+import { memoryGraceSlots } from '../../platform/browser/keystore-storage';
 import { biometricControls, changeLock, lookAtBiometrics, secretProblem, setLock, stopBiometric, turnLockOff, useBiometric } from './applock';
 
 // Spec 15 §4: a PIN is 6 or more digits, a passphrase 10 or more characters; the test PIN is 123456.
 
 const fx = makeFixtureFamily();
+/** No other tab: nothing here waits. */
+const across = { locks: inProcessLocks(), timers: { schedule: () => () => undefined } };
 const deps = { rng: insecureSeededRng('applock'), clock: fixedClock(1_800_000_000) };
 
 /** A KeyStore that remembers one secret, as keystore-kit does. */
@@ -32,6 +38,7 @@ function fakeKs() {
       secret = null;
     },
     isProtected: () => secret !== null,
+    keyState: async () => (secret === null ? ('grace' as const) : ('protected' as const)),
   };
 }
 
@@ -57,45 +64,158 @@ describe('the app lock', () => {
     const { db, p, ks } = await world();
     await ks.setPin('123456', 'pin'); // a PIN under a row saying none
     expect((await db.profile(p.id))?.lock).toBe('none');
-    expect(await setLock(ks, db, p.id, '654321', 'pin')).toEqual({ ok: false, reason: 'error' });
+    expect(await setLock(ks, db, p.id, '654321', 'pin', across)).toEqual({ ok: false, reason: 'error' });
     expect(ks.secret).toBe('123456');
     expect((await db.profile(p.id))?.lock).toBe('none');
   });
 
   it('sets, changes (needing the current one) and turns off, and the registry row follows', async () => {
     const { db, p, ks } = await world();
-    expect(await setLock(ks, db, p.id, '123456', 'pin')).toEqual({ ok: true });
+    expect(await setLock(ks, db, p.id, '123456', 'pin', across)).toEqual({ ok: true });
     expect((await db.profile(p.id))?.lock).toBe('pin');
-    expect(await changeLock(ks, db, p.id, '000000', '654321', 'pin')).toEqual({ ok: false, reason: 'wrong' });
-    expect(await changeLock(ks, db, p.id, '123456', 'a long enough phrase', 'passphrase')).toEqual({ ok: true });
+    expect(await changeLock(ks, db, p.id, '000000', '654321', 'pin', across)).toEqual({ ok: false, reason: 'wrong' });
+    expect(await changeLock(ks, db, p.id, '123456', 'a long enough phrase', 'passphrase', across)).toEqual({ ok: true });
     expect((await db.profile(p.id))?.lock).toBe('passphrase');
     const row = (await db.profile(p.id))!;
-    expect(await turnLockOff(ks, db, row, 'wrong wrong wrong')).toEqual({ ok: false, reason: 'wrong' });
+    expect(await turnLockOff(ks, db, row, 'wrong wrong wrong', across)).toEqual({ ok: false, reason: 'wrong' });
     expect(ks.secret).toBe('a long enough phrase');
-    expect(await turnLockOff(ks, db, row, 'a long enough phrase')).toEqual({ ok: true });
+    expect(await turnLockOff(ks, db, row, 'a long enough phrase', across)).toEqual({ ok: true });
     expect((await db.profile(p.id))?.lock).toBe('none');
     expect(ks.secret).toBeNull();
   });
 
   it('refuses a weak secret and leaves the row alone', async () => {
     const { db, p, ks } = await world();
-    expect(await setLock(ks, db, p.id, '123', 'pin')).toEqual({ ok: false, reason: 'weak' });
+    expect(await setLock(ks, db, p.id, '123', 'pin', across)).toEqual({ ok: false, reason: 'weak' });
     expect((await db.profile(p.id))?.lock).toBe('none');
   });
 
   it('cannot be turned off while the profile is marked as required: a child profile on this device makes it mandatory (spec 15 §3)', async () => {
     const { db, p, ks } = await world(true);
-    await setLock(ks, db, p.id, '123456', 'pin');
-    expect(await turnLockOff(ks, db, (await db.profile(p.id))!, '123456')).toEqual({ ok: false, reason: 'required' });
+    await setLock(ks, db, p.id, '123456', 'pin', across);
+    expect(await turnLockOff(ks, db, (await db.profile(p.id))!, '123456', across)).toEqual({ ok: false, reason: 'required' });
     expect((await db.profile(p.id))?.lock).toBe('pin');
+  });
+
+  it('reads the row as it is now, not as the screen last saw it: a lock made mandatory in another tab stays on', async () => {
+    const { db, p, ks } = await world();
+    await setLock(ks, db, p.id, '123456', 'pin', across);
+    const stale = (await db.profile(p.id))!;
+    await updateProfile(db, p.id, { lockRequired: true }); // another tab added a child
+    expect(await turnLockOff(ks, db, stale, '123456', across)).toEqual({ ok: false, reason: 'required' });
+    expect(ks.secret).toBe('123456');
+    expect((await db.profile(p.id))?.lock).toBe('pin');
+  });
+
+  it('a lock that became mandatory while the PIN was being checked stays on, and the row goes back', async () => {
+    const { db, p, ks } = await world();
+    await setLock(ks, db, p.id, '123456', 'pin', across);
+    const slow = { ...ks, changePin: async (...a: Parameters<typeof ks.changePin>) => { const ok = await ks.changePin(...a); await updateProfile(db, p.id, { lockRequired: true }); return ok; } };
+    expect(await turnLockOff(slow, db, (await db.profile(p.id))!, '123456', across)).toEqual({ ok: false, reason: 'required' });
+    expect(ks.secret).toBe('123456');
+    expect(await db.profile(p.id)).toMatchObject({ lock: 'pin', lockRequired: true });
+  });
+
+  it('an old row that says a PIN is not proof of one: off in another tab already is off', async () => {
+    const { db, p, ks } = await world();
+    await setLock(ks, db, p.id, '123456', 'pin', across);
+    const stale = (await db.profile(p.id))!;
+    expect(await turnLockOff(ks, db, stale, '123456', across)).toEqual({ ok: true });
+    expect(await turnLockOff(ks, db, stale, '123456', across)).toEqual({ ok: true });
   });
 
   it('is the guardian\'s own choice again once the app has cleared the mark (the last child profile is gone)', async () => {
     const { db, p, ks } = await world(true);
-    await setLock(ks, db, p.id, '123456', 'pin');
+    await setLock(ks, db, p.id, '123456', 'pin', across);
     await updateProfile(db, p.id, { lockRequired: false }); // what removing the last child profile does (child-profile.ts)
-    expect(await turnLockOff(ks, db, (await db.profile(p.id))!, '123456')).toEqual({ ok: true });
+    expect(await turnLockOff(ks, db, (await db.profile(p.id))!, '123456', across)).toEqual({ ok: true });
     expect((await db.profile(p.id))?.lock).toBe('none');
+  });
+});
+
+describe('a lock change that stops half-way never leaves a row the right secret cannot answer (spec 15 §4)', () => {
+  /** The browser's own KeyStore for the profile, locked with the PIN 123456; `load` is a page load (a new KeyStore over the same storage). */
+  async function real() {
+    const { db, p } = await world();
+    const map = new Map<string, string>();
+    const at = { idb: new IDBFactory(), profileId: p.id, grace: memoryGraceSlots(), locks: inProcessLocks(), rp: { rpId: 'fathom.test', rpName: 'Fathom' }, strings: { getItem: (k: string) => map.get(k) ?? null, setItem: (k: string, v: string) => void map.set(k, v), removeItem: (k: string) => void map.delete(k) } };
+    const load = () => profileKeyStore(at);
+    const ks = load();
+    expect(await ks.unlockGrace()).toBe(true);
+    await ks.put('device', Uint8Array.of(1, 2, 3));
+    expect(await setLock(ks, db, p.id, '123456', 'pin', across)).toEqual({ ok: true });
+    return { db, p, ks, load };
+  }
+  /** The device database, with every profile write from `from` on refused (the app was killed, or the write failed). */
+  const failing = (db: DeviceDb, from: number): DeviceDb => {
+    let writes = 0;
+    return new Proxy(db, { get: (t, name, r) => (name === 'updateProfile' ? async (...a: Parameters<DeviceDb['updateProfile']>) => { if (++writes >= from) throw new Error('no write'); return t.updateProfile(...a); } : Reflect.get(t, name, r)) });
+  };
+  const lockOf = async (db: DeviceDb, id: string) => (await db.profile(id))!.lock;
+
+  it('turning it off: a row that cannot be written leaves the PIN in place, and it still opens', async () => {
+    const { db, p, ks, load } = await real();
+    expect(await turnLockOff(ks, failing(db, 1), (await db.profile(p.id))!, '123456', across)).toEqual({ ok: false, reason: 'error' });
+    expect(await lockOf(db, p.id)).toBe('pin');
+    expect(await load().unlockPin('123456')).toBe(true);
+  });
+  it('turning it off: the row says none before the PIN goes, so a stop in between is the state the open puts right', async () => {
+    const { db, p, ks, load } = await real();
+    let row = '';
+    const watched = Object.assign(Object.create(ks) as typeof ks, { clearPin: async () => { row = await lockOf(db, p.id); await new Promise<void>((_, reject) => reject(new Error('killed'))); }, keyState: async () => { throw new Error('killed'); } });
+    expect(await turnLockOff(watched, db, (await db.profile(p.id))!, '123456', across)).toEqual({ ok: false, reason: 'error' });
+    expect(row).toBe('none');
+    expect(await load().unlockPin('123456')).toBe(true);
+  });
+  it('turning it off: a PIN that would not go puts the old lock back', async () => {
+    const { db, p, ks, load } = await real();
+    const refusing = Object.assign(Object.create(ks) as typeof ks, { clearPin: async () => { throw new Error('no'); } });
+    expect(await turnLockOff(refusing, db, (await db.profile(p.id))!, '123456', across)).toEqual({ ok: false, reason: 'error' });
+    expect(await lockOf(db, p.id)).toBe('pin');
+    expect(await load().unlockPin('123456')).toBe(true);
+  });
+  it('a PIN changed to a passphrase: the row says passphrase before the secret changes, so a stop in between leaves a screen that takes any characters', async () => {
+    const { db, p, ks, load } = await real();
+    let row = '';
+    const watched = Object.assign(Object.create(ks) as typeof ks, { changePin: async (...a: Parameters<typeof ks.changePin>) => { row = await lockOf(db, p.id); return ks.changePin(...a); } });
+    // The app is killed once the secret has changed: no write after that one lands.
+    await changeLock(watched, failing(db, 2), p.id, '123456', 'a long enough phrase', 'passphrase', across);
+    expect(row).toBe('passphrase');
+    expect(await lockOf(db, p.id)).toBe('passphrase');
+    expect(await load().unlockPin('a long enough phrase')).toBe(true);
+  });
+  it('a PIN changed to a passphrase: a refused or failed change leaves the row as it was', async () => {
+    const { db, p, ks } = await real();
+    expect(await changeLock(ks, db, p.id, '654321', 'a long enough phrase', 'passphrase', across)).toEqual({ ok: false, reason: 'wrong' });
+    expect(await lockOf(db, p.id)).toBe('pin');
+    expect(await changeLock(ks, db, p.id, '123456', 'short', 'passphrase', across)).toEqual({ ok: false, reason: 'weak' });
+    expect(await lockOf(db, p.id)).toBe('pin');
+    const busy = Object.assign(Object.create(ks) as typeof ks, { changePin: async () => { throw Object.assign(new Error('busy'), { name: 'Busy' }); } });
+    expect(await changeLock(busy, db, p.id, '123456', 'a long enough phrase', 'passphrase', across)).toEqual({ ok: false, reason: 'busy' });
+    expect(await lockOf(db, p.id)).toBe('pin');
+  });
+  it('a passphrase changed to a PIN: the row still says passphrase when the secret changes', async () => {
+    const { db, p, ks } = await real();
+    expect(await changeLock(ks, db, p.id, '123456', 'a long enough phrase', 'passphrase', across)).toEqual({ ok: true });
+    expect(await changeLock(ks, failing(db, 1), p.id, 'a long enough phrase', '123456', 'pin', across)).toEqual({ ok: false, reason: 'error' });
+    expect(await lockOf(db, p.id)).toBe('passphrase'); // takes any characters, so the new PIN can be typed
+  });
+  it('turning it off with the PIN works under a row that says passphrase, where a change that stopped leaves it; a PIN too short to be one is only wrong', async () => {
+    const { db, p, ks, load } = await real();
+    await updateProfile(db, p.id, { lock: 'passphrase' });
+    expect(await turnLockOff(ks, db, p, '123', across)).toEqual({ ok: false, reason: 'wrong' });
+    expect(await turnLockOff(ks, db, p, 'short', across)).toEqual({ ok: false, reason: 'wrong' });
+    expect(await turnLockOff(ks, db, p, '654321', across)).toEqual({ ok: false, reason: 'wrong' });
+    expect(await turnLockOff(ks, db, p, '123456', across)).toEqual({ ok: true });
+    expect(await lockOf(db, p.id)).toBe('none');
+    expect(await load().unlockGrace()).toBe(true);
+  });
+  it('turning it off: a PIN that went before the store threw is not asked for again', async () => {
+    const { db, p, ks, load } = await real();
+    const late = Object.assign(Object.create(ks) as typeof ks, { clearPin: async () => { await ks.clearPin(); throw new Error('late'); } });
+    expect(await turnLockOff(late, db, (await db.profile(p.id))!, '123456', across)).toEqual({ ok: false, reason: 'error' });
+    expect(await lockOf(db, p.id)).toBe('none');
+    expect(await load().unlockGrace()).toBe(true);
   });
 });
 

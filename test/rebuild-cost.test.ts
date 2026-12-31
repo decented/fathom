@@ -72,7 +72,7 @@ describe('rebuild cost at 5,000 facts', () => {
     const caches = { verify: new Set<string>(), open: new Map() };
     const input = {
       events: s.events,
-      seedRecords: s.fx.recordEvents,
+      removals: [], seedRecords: s.fx.recordEvents,
       anchor: s.fx.people.mum.pubkey,
       familyId: s.fx.familyId,
       keys: (record: Parameters<typeof loadKeyRing>[0]['record']) => loadKeyRing({ records: [], keyStore, record, vaultConfigs: new Map() }),

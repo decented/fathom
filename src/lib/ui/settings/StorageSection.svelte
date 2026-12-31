@@ -8,6 +8,7 @@
   import { flowView } from './flow-errors';
   import { familyHost } from './family-host.svelte';
   import FlowStatus from './FlowStatus.svelte';
+  import LookForSync from './LookForSync.svelte';
   import StorageForm from './StorageForm.svelte';
   import StorageTargets from './StorageTargets.svelte';
   import WhereDataGoes from './WhereDataGoes.svelte';
@@ -69,12 +70,18 @@
     <p role="status">{t('common.loading')}</p>
   {:else if storage.mode === 1}
     <p><strong>{t('storage.mode1')}</strong></p>
-    <WhereDataGoes {storage} leftRelays={live.leftRelays} />
+    <details class="leaves">
+      <summary>{t('where.leaves')}</summary>
+      <WhereDataGoes {storage} leftRelays={live.leftRelays} />
+    </details>
     <p class="notice">{t('storage.syncStart')}</p>
   {:else}
     <p><strong>{storage.mode === 2 ? t('storage.mode2') : t('storage.mode3')}</strong></p>
     <p>{storage.mode === 2 ? t(personal('storage.syncsOnItsOwn', 'solo.storage.syncsOnItsOwn')) : t(personal('storage.backendUnavailable', 'solo.storage.backendUnavailable'))}</p>
-    <WhereDataGoes {storage} listed />
+    <details class="leaves">
+      <summary>{t('where.leaves')}</summary>
+      <WhereDataGoes {storage} listed />
+    </details>
     <StorageTargets {storage} prefix="storage-target" />
     <!-- Spec 05 §1: the signed family record that names media servers is the family's confirmation, on every device; with none named nothing is uploaded. -->
     {#if storage.mode === 2 && storage.media.length > 0}<p class="help">{t(personal('storage.mediaFromRecord', 'solo.storage.mediaFromRecord'))}</p>{/if}
@@ -85,6 +92,7 @@
 </section>
 
 {#if storage?.changesAvailable}<StorageForm {storage} />{/if}
+<LookForSync />
 
 <section aria-labelledby="keep-h">
   <h2 id="keep-h">{t('storage.keepTitle')}</h2>

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { escapeIcsText, exportCalendar, foldIcsLine, instantToWall, wallToInstant } from './index';
+import { escapeIcsText, exportCalendar, exportCalendarFile, foldIcsLine, instantToWall, UntilNotConvertible, wallToInstant } from './index';
 import type { CalendarEvent, CalendarTimeZoneDefinition } from './index';
 import { GOLDEN_VIEW, LONDON_ZONE } from './fixtures/calendar-view';
 
@@ -10,6 +10,31 @@ const exportEvents = (...events: CalendarEvent[]) => exportCalendar({ events, de
 const unfold = (value: string) => value.replace(/\r\n /g, '');
 
 describe('deterministic filtered ICS export', () => {
+  const LAST = '9999-12-31';
+  it('writes a one-day item on the last supported date without an end: a DATE start alone lasts that day', () => {
+    const output = exportCalendar({ events: [{ ...simple, start: { date: LAST } }, { ...simple, eventId: 'same', start: { date: LAST }, end: { date: LAST } }], deadlines: [{ kind: 'todo', itemId: 'i', date: LAST, summary: 'Someday' }] }, OPTIONS);
+    expect(output.match(/DTSTART;VALUE=DATE:99991231/g)).toHaveLength(3);
+    expect(output).not.toContain('DTEND'); expect(output).not.toContain('DURATION');
+  });
+
+  it('keeps every day of an all-day event that ends on the last supported date', () => {
+    const output = exportEvents({ ...simple, start: { date: '9999-12-29' }, end: { date: LAST } });
+    expect(output).toContain('DTSTART;VALUE=DATE:99991229\r\nDURATION:P3D\r\n'); expect(output).not.toContain('DTEND');
+  });
+
+  it.each([
+    // The last second of that day there; west of Greenwich part of the day is past the last instant a calendar can name, and Fathom draws nothing there either.
+    ['Europe/London', '99991231T235959Z'], ['Asia/Tokyo', '99991231T145959Z'], ['America/New_York', '99991231T235959Z'],
+  ])('repeats a timed event up to and on the last supported date (%s)', (tz, until) => {
+    const output = unfold(exportEvents({ ...simple, start: { date: '9999-12-29', time: '09:00', tz }, end: { date: '9999-12-29', time: '10:00', tz }, rrule: 'FREQ=DAILY;UNTIL=99991231' }));
+    expect(output).toContain(`RRULE:FREQ=DAILY;INTERVAL=1;UNTIL=${until}\r\n`);
+  });
+
+  it('writes the hour of a timed event that has no end, also past the last supported date', () => {
+    const output = exportEvents({ ...simple, start: { date: LAST, time: '23:30', tz: 'UTC' } });
+    expect(output).toContain('DURATION:PT3600S'); expect(output).not.toContain('DTEND');
+  });
+
   it('matches a checked-in golden byte vector with wall times, overrides, alarms, Unicode, and deadlines', () => {
     const actual = exportCalendar(GOLDEN_VIEW, OPTIONS);
     const expected = readFileSync(new URL('./fixtures/calendar.ics', import.meta.url));
@@ -141,5 +166,18 @@ describe('deterministic filtered ICS export', () => {
     expect(() => exportCalendar({ events: [], deadlines: [] }, { dtstamp: '20261018T250000Z' })).toThrow();
     expect(() => exportEvents({ ...simple, start: { date: '2026-10-18', time: '09:00', tz: 'Europe/London\r\nSUMMARY:injected' } })).toThrow();
     expect(() => exportEvents({ ...simple, rrule: 'FREQ=WEEKLY', overrides: [{ recurrenceId: '2026-10-19', summary: 'Not in series' }] })).toThrow(/does not identify/);
+  });
+
+  it('leaves out a series whose last day ends at a missing midnight, names it and exports the rest', () => {
+    // Cairo's clocks went from 00:00 to 01:00 on 26 April 2024, so the end of 25 April has no local midnight.
+    expect(wallToInstant({ date: '2024-04-26', time: '00:00', tz: 'Africa/Cairo' })).toBeNull();
+    const series: CalendarEvent = { eventId: 'cairo', summary: 'Swimming', start: { date: '2024-04-11', time: '17:00', tz: 'Africa/Cairo' }, rrule: 'FREQ=WEEKLY;UNTIL=20240425' };
+    const view = { events: [series, simple], deadlines: [] };
+    const file = exportCalendarFile(view, OPTIONS);
+    expect(file.skipped).toEqual([{ eventId: 'cairo', summary: 'Swimming' }]);
+    expect(file.ics).toBe(exportEvents(simple));
+    expect(() => exportCalendar(view, OPTIONS)).toThrow(UntilNotConvertible);
+    // Any other fault still fails the export.
+    expect(() => exportCalendarFile({ events: [{ ...series, rrule: 'FREQ=HOURLY' }], deadlines: [] }, OPTIONS)).toThrow();
   });
 });

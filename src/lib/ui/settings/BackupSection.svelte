@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PartFailed from '../shell/PartFailed.svelte';
   import { dateIn } from '../../views';
   import { longDate } from '../log/format';
   import { liveClock } from '../plan/clock.svelte';
@@ -56,7 +57,7 @@
 <!-- The build target is compared alone, so other builds drop the branch and its import (desktop/AutoBackupPanel.svelte). -->
 {#if import.meta.env.VITE_FATHOM_TARGET === 'desktop'}
   {#if !child}
-    {#await import('../desktop/AutoBackupPanel.svelte') then { default: AutoBackupPanel }}{#key shell.snap.session}<AutoBackupPanel />{/key}{/await}
+    {#await import('../desktop/AutoBackupPanel.svelte') then { default: AutoBackupPanel }}{#key shell.snap.session}<AutoBackupPanel />{/key}{:catch}<PartFailed />{/await}
   {/if}
 {/if}
 

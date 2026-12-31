@@ -40,6 +40,8 @@
   let saving = $state(false);
   let announce = $state('');
   let titleInput = $state<HTMLInputElement>();
+  // What the builder opened with (not reactive, its own copy): a save writes only what the person changed from it, so an edit made on another device meanwhile stays.
+  let opened: PortfolioValues | undefined;
 
   holdEditingWhile(() => ready);
 
@@ -74,6 +76,7 @@
         return;
       }
       const v = valuesOf(p);
+      opened = valuesOf(p);
       owner = who;
       title = v.title;
       from = v.dateFrom;
@@ -149,7 +152,7 @@
       target = newId(cryptoRng);
       ok = await actions.run((snap) => [newPortfolioRequest(snap, owner, target, values())]);
     } else {
-      ok = await actions.run((snap) => editPortfolioRequests(snap, owner, id, values(), viewer));
+      ok = await actions.editing(owner, id, 'portfolio', (snap) => editPortfolioRequests(snap, owner, id, values(), viewer, opened));
     }
     saving = false;
     if (ok) {

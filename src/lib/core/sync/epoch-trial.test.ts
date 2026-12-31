@@ -25,7 +25,7 @@ describe('canonical partial private epoch trial', () => {
     expect(result.ledger.facts.has(config.id)).toBe(true);
     expect(foldedConfigs(h.snapshot).size).toBe(0);
     expect(() => buildEpochTrial({ ...h.args(), vaultConfigs: foldedConfigs(h.snapshot) })).toThrow(expect.objectContaining({ reason: 'missing-proof' }));
-    const accepted = foldedConfigs({ records: h.snapshot.records, model: buildModel(result.ledger) });
+    const accepted = foldedConfigs({ records: h.snapshot.records, model: buildModel(result.ledger), ledger: result.ledger });
     expect([...buildEpochTrial({ ...h.args(), vaultConfigs: accepted }).ledger.status]).toEqual([...result.ledger.status]);
   });
 

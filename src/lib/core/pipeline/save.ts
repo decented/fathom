@@ -1,5 +1,6 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { carriedIdentityRemoval, parseRemovalEvent } from '../bindings/bindings';
+import { deviceItemId } from '../facts/fields';
 import { toHex } from '../bytes';
 import { pickEvent, type VerifiedEvent } from '../events/event';
 import { clampCreatedAt, type DeviceKey, readFactTags } from '../events/fact-event';
@@ -11,9 +12,13 @@ import { mediaRefs } from '../facts/media';
 import { isCanonicalL, MAX_JUMP, maxL, nextL } from '../facts/order';
 import type { Clock, Rng } from '../ports';
 import { blobMetadataReceipts, type BlobRow, type EventRow, META, outboxKeyOf, type OutboxRow, type Store, type Write } from '../store/store';
+import { type KeyWait, keyWait } from '../keys/epoch-standing';
 import { itemKey } from '../model/model';
+import { shownFacts } from '../model/dropped';
+import { pendingFactAuthority } from '../sync/pending-fact-authority';
 import type { Snapshot } from './rebuild';
 import type { FactTooLarge } from './save-errors';
+import { keepsWords, writtenOn } from './written-on';
 export { isFactTooLarge, type FactTooLarge } from './save-errors';
 
 export interface SaveRequest {
@@ -22,13 +27,19 @@ export interface SaveRequest {
   /** Explicit opaque tier id, for example one of several audience tiers. Must belong to this owner and class;
    * an invalid selection never falls back to a name. Omit to retain literal name-only selection. */
   tierId?: string;
+  /** The four exceptions to writing under the current epoch (spec 04 §6): a `device` edit that carries the identity's removal and nothing else, saved under an epoch that binds the device; a `vault.config` that
+   * names a new current root while the present one isn't here; what a device introduces itself with, its own `device` fact and its first batch; and, while the present root isn't here, the closing batch of a device
+   * whose removal by the identity is in the same save. Refused for anything else. */
+  epochId?: string;
   content: Omit<FactContent, 'v' | 'l'>;
   /** Media ciphertext this fact refers to, each with its SHA-256 (hex); stored with the fact (spec 05 §5). */
   blobs?: { sha256: string; bytes: Uint8Array }[];
 }
 
 export type SaveFailure =
-  | { ok: false; reason: 'no-family' | 'no-key' | 'lamport-ceiling' | 'refused' | 'blob-hash' | 'not-writer'; detail?: string }
+  | { ok: false; reason: 'no-family' | 'lamport-ceiling' | 'refused' | 'blob-hash' | 'not-writer'; detail?: string }
+  /** `waits`: whose keys are waited for, where that is known (spec 04 §6). */
+  | { ok: false; reason: 'no-key'; detail?: string; waits?: KeyWait }
   | FactTooLarge;
 
 export type SaveResult = { ok: true; event: VerifiedEvent; snapshot: Snapshot } | SaveFailure;
@@ -56,6 +67,8 @@ export interface SessionInternals {
   snapshot(): Snapshot | null;
   /** KeyRing.writeTier: the tier id, current write epoch and key, or null when this device holds no key for it. */
   writeTier(vaultOwner: string, tierName: TierName, tierId?: string): { tierId: string; epochId: string; key: Uint8Array } | null;
+  /** A copy of the key of a named epoch this device can open, for the exceptions above; null (or absent) when it has none. */
+  epochKey?(tierId: string, epochId: string): Uint8Array | null;
   /** Rebuild from the stored events plus `extra`, without storing them. */
   candidate(extra: readonly VerifiedEvent[]): Promise<Snapshot | null>;
   /**
@@ -88,7 +101,7 @@ async function relayTime(store: Store): Promise<number | null> {
  * binding, key, cut, sequence; spec 05 §6 steps 3-5) and the fold, where the authority rules and item state live
  * (spec 06 §3-4). `accepted` in the ledger alone does not mean the fold applied it.
  */
-function refusalFor(candidate: Snapshot, id: string, req: SaveRequest): string | null {
+function refusalFor(candidate: Snapshot, id: string, req: SaveRequest, keeps: boolean): string | null {
   const ledgerStatus = candidate.ledger.status.get(id);
   if (ledgerStatus?.kind !== 'accepted') return statusDetail(ledgerStatus);
   // A purge is judged on its own (a refused purge shows up in the model's status).
@@ -101,8 +114,12 @@ function refusalFor(candidate: Snapshot, id: string, req: SaveRequest): string |
   if (result.state?.factIds.includes(id)) return null;
   const refused = result.refused.find((r) => r.id === id);
   if (refused) return `fold:${refused.reason}`;
+  // What a take-back keeps of a share it ends is meant to be shown on no page: it is in the list of what the item left out. The save's own purge leaves it without a `create`, unless an older one is still held.
+  if (keeps && pendingFactAuthority(candidate, id)) return null;
   const held = result.held.find((h) => h.id === id);
   if (held) return held.reason === 'no-create' && countedRemoval(candidate, req) ? null : `held:${held.reason}`;
+  // It counts, but its tier isn't the item's present one (06 §3): no page would show it, and the item's readers would never get it. A deletion is for whoever holds the item, in any tier it had.
+  if (candidate.model.acceptedFactIds.has(id)) return keeps ? null : 'not-present-tier';
   return result.ignored.includes(id) ? 'ignored:after-tombstone' : 'not-folded';
 }
 
@@ -167,6 +184,19 @@ function lamportBase(snapshot: Snapshot, device: string, first: SaveRequest | un
   return snapshot.ledger.selfBindAnchor(first?.vaultOwner ?? '', version) ?? '0';
 }
 
+/** The room a self-bound device leaves above everything it holds where `placeUnknown`; far below MAX_JUMP. */
+const UNPLACED_ROOM = 2n ** 20n;
+
+/**
+ * Whether these saves begin with a self-bound device's own first `device` fact, and the place of the record version it names (spec 05 §3) isn't known here: that version came as a message, and the `family` fact that
+ * carries it isn't held or doesn't open yet. Where no version up to it lists a device for the person, its place is 0 for everybody.
+ */
+function placeUnknown(snapshot: Snapshot, device: string, first: SaveRequest | undefined): boolean {
+  const named = first?.content.set?.record_version, person = first?.vaultOwner ?? '', { ledger, records } = snapshot;
+  return typeof named === 'number' && ledger.sequenceTail(device) === null && !ledger.devices.has(device)
+    && records.some((r) => r.version <= named && (r.devices[person] ?? []).length > 0) && ledger.selfBindAnchor(person, named) === null;
+}
+
 /**
  * The next `l` after `floor` (spec 05 §3 "Choosing `l` when saving"), never more than MAX_JUMP above `base`. Throws at the
  * 78-digit ceiling.
@@ -177,8 +207,31 @@ function chooseL(floor: string, base: string): string {
   return BigInt(l) > BigInt(cap) ? cap : l;
 }
 
+/** The items these requests delete: the ones whose tombstone the candidate accepted, so by someone who may delete them (06 §4). */
+function itemsDeletedBy(reqs: readonly SaveRequest[], after: Snapshot): ReadonlySet<string> {
+  const keys = reqs.filter((r) => r.content.op === 'tombstone').map((r) => itemKey(r.vaultOwner, r.content.item, r.content.type));
+  return new Set(keys.filter((key) => after.model.items.get(key)?.result.state?.tombstoned === true));
+}
+
+/**
+ * Two things a person may ask for leave a move's purge refused, and undo nothing (05 §7). A purge is in its item's tier, so moving the item back out of that tier within the days before the old facts are
+ * erased refuses it; and a deleted item has nothing to purge, so deleting it does too (`deleting`: the items this very save deletes, and no other reason a purge could meet a deleted item). Either way every fact
+ * the purge dropped must still be dropped in the candidate: the move back names them again, a deletion drops all of its item's. If one would come back, the save is refused as for any other fact.
+ */
+function purgeTakenOver(id: string, before: Snapshot, after: Snapshot, deleting: ReadonlySet<string>): boolean {
+  const purge = before.ledger.facts.get(id), status = after.model.status.get(id), ids = purge?.content.set?.ids;
+  if (!purge || purge.content.type !== 'purge' || status?.kind !== 'refused' || !Array.isArray(ids)) return false;
+  const dropped = ids.flatMap((old) => {
+    const f = typeof old === 'string' && before.model.deleted.has(old) ? before.ledger.facts.get(old) : undefined;
+    return f && f.vaultOwner === purge.vaultOwner && f.content.item === purge.content.set?.item ? [f] : [];
+  });
+  if (dropped.some((f) => !after.model.deleted.has(f.id))) return false;
+  if (status.reason === 'purge-wrong-tier') return true;
+  return status.reason === 'purge-target-tombstoned' && dropped.length > 0 && dropped.every((f) => deleting.has(itemKey(f.vaultOwner, f.content.item, f.content.type)));
+}
+
 /** A fact of this device that was accepted before and is not in the candidate, or null (spec 05 §3: saves can't un-accept own facts). */
-function unacceptedOwn(before: Snapshot, after: Snapshot, device: string): string | null {
+function unacceptedOwn(before: Snapshot, after: Snapshot, device: string, deleting: ReadonlySet<string>): string | null {
   for (const f of before.ledger.facts.values()) {
     if (f.author !== device) continue;
     // spec 05 §7: a deleted fact the device has since erased takes no status in the candidate (it stands only as a predecessor); that is the
@@ -186,7 +239,7 @@ function unacceptedOwn(before: Snapshot, after: Snapshot, device: string): strin
     // (The session rebuilds after an erasing settle, so this is a defence against a snapshot adopted before an erase.)
     if (before.model.deleted.has(f.id) && !after.ledger.status.has(f.id)) continue;
     if (after.ledger.status.get(f.id)?.kind !== 'accepted') return f.id;
-    if (before.model.status.get(f.id)?.kind === 'accepted' && after.model.status.get(f.id)?.kind !== 'accepted') return f.id;
+    if (before.model.status.get(f.id)?.kind === 'accepted' && after.model.status.get(f.id)?.kind !== 'accepted' && !purgeTakenOver(f.id, before, after, deleting)) return f.id;
   }
   return null;
 }
@@ -206,7 +259,8 @@ async function nextPosition(s: SessionInternals, snapshot: Snapshot, first: Save
   // spec 05 §3: `l` is one more than the highest among the opened facts held, whatever their status (accepted, parked or
   // refused), but at most MAX_JUMP above this device's own previous fact (its binding for a first fact), so a bad device
   // far ahead can't make our next fact break the step rule.
-  const floor = maxL(maxL(storedHighWater, snapshot.highWater), snapshot.ledger.openedHighWater);
+  const held = maxL(maxL(storedHighWater, snapshot.highWater), snapshot.ledger.openedHighWater);
+  const floor = placeUnknown(snapshot, s.device.pubkey, first) ? (BigInt(held) + UNPLACED_ROOM).toString() : held;
   return { counter, storedHighWater, floor, base: lamportBase(snapshot, s.device.pubkey, first) };
 }
 
@@ -229,17 +283,65 @@ function clampAt(content: SaveRequest['content'], createdAt: number): SaveReques
   return { ...content, set: next };
 }
 
-/** Seal and sign `reqs` in memory with consecutive counters from `counter` and increasing `l` (spec 03 §2, 05 §3). */
+/** Where `req` is written: the tier's current epoch, or the epoch it names (`oldEpochAllowed`, `newRootAllowed`, `introduces`, `closesLost`; spec 04 §6), also where the current one can't be written. Null without a key for it. */
+function tierFor(req: SaveRequest, s: SessionInternals): ReturnType<SessionInternals['writeTier']> {
+  const tier = s.writeTier(req.vaultOwner, req.tierName, req.tierId);
+  if (req.epochId === undefined || req.epochId === tier?.epochId) return tier;
+  tier?.key.fill(0);
+  const tierId = tier?.tierId ?? (req.tierId === undefined ? s.snapshot()?.ledger.record.vaults.find((v) => v.pubkey === req.vaultOwner)?.tiers[req.tierName] : undefined);
+  const key = tierId === undefined ? null : s.epochKey?.(tierId, req.epochId) ?? null;
+  return key && { tierId: tierId!, epochId: req.epochId, key };
+}
+/** A save that has no key to be written under says whose keys it waits for. */
+function noKey(req: SaveRequest, s: SessionInternals, snapshot: Snapshot): SaveFailure {
+  const { ledger } = snapshot, waits = keyWait(ledger, { owner: req.vaultOwner, tierName: req.tierName, ...(req.tierId === undefined ? {} : { tierId: req.tierId }) }, ledger.devices.get(s.device.pubkey)?.person ?? null);
+  return { ok: false, reason: 'no-key', ...(waits ? { waits } : {}) };
+}
+const oldEpochAllowed = (c: SaveRequest['content']): boolean => c.type === 'device' && c.op === 'edit' && Object.keys(c.set ?? {}).join() === 'removal'
+  && carriedIdentityRemoval(c as FactContent, (raw, device) => parseRemovalEvent(raw, device)) !== null;
+/** Whether this is what `me` introduces itself with (spec 02 §2): its own `device` fact, or its first batch, which confirms that. */
+function introduces({ op, type, set }: SaveRequest['content'], me: string): boolean {
+  const [device, n] = type === 'batch' ? ((set?.['batch'] as { tags?: string[][] } | undefined)?.tags ?? []).map((tag) => tag[1]) : [type === 'device' ? set?.['device'] : null, '1'];
+  return op === 'create' && device === me && n === '1';
+}
+
+/** A configuration that names a new current root goes under an older root's epoch only where the current root isn't here, so that nothing could be written there otherwise (spec 04 §6 "A root nobody stands behind"). */
+function newRootAllowed(req: SaveRequest, s: SessionInternals): boolean {
+  const roots = req.content.type === 'vault.config' ? req.content.set?.['roots'] : undefined;
+  if (typeof roots !== 'object' || roots === null || !Object.values(roots).some((r) => (r as { current?: unknown } | null)?.current === true)) return false;
+  const now = s.writeTier(req.vaultOwner, req.tierName, req.tierId); now?.key.fill(0);
+  return now === null;
+}
+
+/** The closing batch of a device that a restore removes goes under an older root's epoch only where the current root isn't here, and only beside the identity's removal of that device (spec 04 §6 "The closing batches of a lost phone"). */
+function closesLost({ content: { op, type, set }, vaultOwner, tierName, tierId }: SaveRequest, reqs: readonly SaveRequest[], s: SessionInternals): boolean {
+  const device = type === 'batch' && op === 'create' ? (set?.['batch'] as { tags?: string[][] } | undefined)?.tags?.find((t) => t[0] === 'device')?.[1] : undefined;
+  if (device === undefined || device === s.device.pubkey || !reqs.some((r) => r.vaultOwner === vaultOwner && r.content.item === deviceItemId(device) && oldEpochAllowed(r.content))) return false;
+  const now = s.writeTier(vaultOwner, tierName, tierId); now?.key.fill(0);
+  return now === null;
+}
+
+/**
+ * Seal and sign `reqs` in memory with consecutive counters from `counter` and increasing `l` (spec 03 §2, 05 §3). Every fact this device writes comes through here, so here a private change gets its mark
+ * (06 §3): the item's latest `create` in `snapshot`, or the one an earlier request of this very save made. What a take-back keeps of a share it ends brings its own.
+ * Of many facts made in one go only the last FACTS_A_SECOND get `at.createdAt`, those before them the second before, and so on: a relay's page has room for all of any one second (05 §3, §6).
+ */
+const FACTS_A_SECOND = 16;
 function sealFrom(
   reqs: readonly SaveRequest[],
   s: SessionInternals,
+  snapshot: Snapshot,
   at: { counter: number; floor: string; base: string; createdAt: number },
 ): { ok: true; sealed: SealedFact[] } | SaveFailure {
   const sealed: SealedFact[] = [];
+  const created = new Map<string, string>();
   let { floor, base } = at;
   for (const [i, req] of reqs.entries()) {
-    const tier = s.writeTier(req.vaultOwner, req.tierName, req.tierId);
-    if (!tier) return { ok: false, reason: 'no-key' };
+    if (req.epochId !== undefined && !oldEpochAllowed(req.content) && !newRootAllowed(req, s) && !introduces(req.content, s.device.pubkey) && !closesLost(req, reqs, s)) return { ok: false, reason: 'refused', detail: 'named-epoch' };
+    const createdAt = Math.max(0, at.createdAt - Math.floor((reqs.length - 1 - i) / FACTS_A_SECOND));
+    const { type, item, op } = req.content, key = itemKey(req.vaultOwner, item, type);
+    const tier = tierFor(req, s);
+    if (!tier) return noKey(req, s, snapshot);
     let l: string;
     try {
       l = chooseL(floor, base);
@@ -253,9 +355,9 @@ function sealFrom(
         tierId: tier.tierId,
         epochId: tier.epochId,
         tierKey: tier.key,
-        content: { ...clampAt(req.content, at.createdAt), v: 1, l },
+        content: { ...(keepsWords(req, reqs, snapshot) ? clampAt(req.content, createdAt) : writtenOn(clampAt(req.content, createdAt), req.tierName, created.get(key) ?? shownFacts(snapshot, req.vaultOwner, item, type)[0]?.id ?? null)), v: 1, l },
         counter: at.counter + i,
-        createdAt: at.createdAt,
+        createdAt,
         rng: s.rng,
       });
       // spec 06 §4 size cap: receivers drop a fact event whose content is over MAX_CONTENT_CHARS (05 §6 step 5), so a fact
@@ -264,6 +366,7 @@ function sealFrom(
         return { ok: false, reason: 'fact-too-large', size: event.content.length, cap: MAX_CONTENT_CHARS };
       }
       sealed.push({ event, req, l });
+      if (op === 'create') created.set(key, event.id);
     } catch (e) {
       return { ok: false, reason: 'refused', detail: e instanceof Error ? e.message : 'seal failed' };
     } finally {
@@ -288,7 +391,7 @@ export async function sealMany(reqs: readonly SaveRequest[], s: SessionInternals
   if (reqs.length === 0) return { ok: false, reason: 'refused', detail: 'empty' };
   const at = await nextPosition(s, snapshot, reqs[0]);
   // spec 05 §3: created_at is a display hint, never later than the latest relay time plus 5 minutes.
-  return sealFrom(reqs, s, { ...at, createdAt: clampCreatedAt(s.clock.nowSeconds(), await relayTime(s.store)) });
+  return sealFrom(reqs, s, snapshot, { ...at, createdAt: clampCreatedAt(s.clock.nowSeconds(), await relayTime(s.store)) });
 }
 
 /**
@@ -321,8 +424,8 @@ export async function prepareSaveMany(reqs: readonly SaveRequest[], s: SessionIn
   const prior = opts.sealed ?? [];
   if (reqs.length + prior.length === 0) return { ok: false, reason: 'refused', detail: 'empty' };
   for (const req of reqs) {
-    const tier = s.writeTier(req.vaultOwner, req.tierName, req.tierId);
-    if (!tier) return { ok: false, reason: 'no-key' };
+    const tier = tierFor(req, s);
+    if (!tier) return noKey(req, s, snapshot);
     tier.key.fill(0); // only checked for here; sealing asks again (spec 15 §3-§4)
   }
 
@@ -337,7 +440,7 @@ export async function prepareSaveMany(reqs: readonly SaveRequest[], s: SessionIn
   // spec 05 §3: created_at is a display hint, never later than the latest relay time plus 5 minutes.
   const now = s.clock.nowSeconds();
   const createdAt = clampCreatedAt(now, await relayTime(s.store));
-  const fresh = sealFrom(reqs, s, {
+  const fresh = sealFrom(reqs, s, snapshot, {
     counter: firstCounter + prior.length,
     floor: lastPrior ? maxL(at.floor, lastPrior.l) : at.floor,
     base: lastPrior ? lastPrior.l : at.base,
@@ -353,11 +456,11 @@ export async function prepareSaveMany(reqs: readonly SaveRequest[], s: SessionIn
   const candidate = await s.candidate(events);
   if (!candidate) return { ok: false, reason: 'no-family' };
   for (const [i, ev] of events.entries()) {
-    const refusal = refusalFor(candidate, ev.id, allReqs[i]!);
+    const refusal = refusalFor(candidate, ev.id, allReqs[i]!, keepsWords(allReqs[i]!, allReqs, snapshot));
     if (refusal !== null) return { ok: false, reason: 'refused', detail: refusal };
   }
   // spec 05 §3: a save that would make one of the device's own accepted facts stop being accepted is refused.
-  const lost = unacceptedOwn(snapshot, candidate, s.device.pubkey);
+  const lost = unacceptedOwn(snapshot, candidate, s.device.pubkey, itemsDeletedBy(allReqs, candidate));
   if (lost !== null) return { ok: false, reason: 'refused', detail: `would-unaccept-own:${lost}` };
 
   // Blobs: re-check each supplied hash. A held blob keeps its bytes and any existing queue row.

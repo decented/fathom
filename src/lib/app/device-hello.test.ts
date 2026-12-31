@@ -80,17 +80,24 @@ describe('listHelloDevice, self-binding', () => {
     expect(await listHelloDevice(selfHost(), ports.onError, new AbortController().signal, one, offers, seen)).toEqual({ status: 'waiting' });
     expect(seen).toHaveBeenCalledTimes(1);
   });
-  it('offers a recovering device once every listed device was removed by the identity', async () => {
-    const offers: DeviceOffers = new Map();
-    expect(await run(selfHost({ listed: [hex(5)], cut: [hex(5)] }), offers)).toEqual({ status: 'waiting' });
+  it('offers a recovering device once every listed device was removed by the identity, and names the removals as what it waits on while nothing here binds it, so that its facts are fetched meanwhile', async () => {
+    const offers: DeviceOffers = new Map(), gone = { listed: [hex(5)], cut: [hex(5)] }, asked = { status: 'waiting', on: { on: 'removals', member: identity } }, one = hello();
+    const read = (h: SessionHost) => listHelloDevice(h, ports.onError, new AbortController().signal, one, offers, offered);
+    expect(await read(selfHost(gone))).toEqual(asked);
     expect(offers.has(sender)).toBe(true);
+    // The same hello, read again while the person hasn't answered.
+    expect(await read(selfHost(gone))).toEqual(asked);
+    // Once it is bound here the question comes from that, and there is nothing to fetch for.
+    expect(await read(selfHost({ ...gone, bound: identity }))).toEqual({ status: 'waiting' });
+    offers.get(sender)!.declined = true;
+    expect(await read(selfHost(gone))).toEqual({ status: 'done' });
   });
   it('waits while an old device\'s identity removal has not reached this device, then offers once it has (knowledge not yet held is not a refusal)', async () => {
     const offers: DeviceOffers = new Map();
     // It waits on the member's identity removals, not on the record: they arrive as facts, and the inbox judges it again once one does (05 §6).
     expect(await run(selfHost({ listed: [hex(5), hex(6)], cut: [hex(5)] }), offers)).toEqual({ status: 'waiting', on: { on: 'removals', member: identity } });
     expect(offers.size).toBe(0);
-    expect(await run(selfHost({ listed: [hex(5), hex(6)], cut: [hex(5), hex(6)] }), offers)).toEqual({ status: 'waiting' });
+    expect(await run(selfHost({ listed: [hex(5), hex(6)], cut: [hex(5), hex(6)] }), offers)).toEqual({ status: 'waiting', on: { on: 'removals', member: identity } });
     expect(offers.has(sender)).toBe(true);
   });
   it('settles without an offer: a batch not signed by the member, a device listed before, a device bound to someone else, a device the identity removed', async () => {

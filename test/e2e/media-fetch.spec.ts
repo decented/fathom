@@ -5,7 +5,7 @@ import { tempDir } from './fixtures/exports';
 import { makeMediaFamilyFixture } from './fixtures/media-family';
 import { createRelay, type RelayFixture } from './fixtures/relay';
 import { selfSignedTls } from './fixtures/tls';
-import { nav } from './helpers';
+import { nav, pressRestoreIt, restoreOver } from './helpers';
 
 // Spec 05 §6 (M4 task 8): a device in mode 2 whose entry names a photo it does not hold shows "on another device", fetches the photo from the family's media server by itself
 // and then shows it. The profile is seeded by restoring a file made in Node whose entry names a photo that is not in it; the photo's ciphertext is put on the Blossom fixture later.
@@ -43,8 +43,9 @@ test('an entry whose photo is on the media server shows "on another device", the
   const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button', { name: 'Choose your file' }).click()]);
   await chooser.setFiles(seed.path);
   await page.getByRole('button', { name: 'Restore', exact: true }).click();
+  await pressRestoreIt(page); // how old the backup is (05 §9)
   await expect(page.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
-  await expect(page.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0, { timeout: 60_000 });
+  await restoreOver(page);
 
   // The server does not have the photo yet: the device asks, is told no, and the entry says where the photo is.
   await nav(page, '/log');

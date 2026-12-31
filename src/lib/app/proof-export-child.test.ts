@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { addChild, familyWorld, type FamilyWorld, SAM, until } from '../../../test/fakes/family-world';
 import { signDeterministic } from '../../../test/deterministic-sign';
@@ -5,11 +6,13 @@ import { fromUtf8, newDeviceKey, utf8 } from '../core';
 import { insecureSeededRng } from '../core/ports';
 import type { ProofFile } from '../core/proof/format';
 import { verifyProof } from '../core/proof/verify';
-import { beginSetUpAgain, readRemoveChildProgress, runRemoveChildProfile } from './child-profile';
+import { proofEarlier } from '../core/proof/versions';
+import { beginSetUpAgain, readRemoveChildProgress, runRemoveChildProfile } from './child-removal';
 import { childProfileKeyName } from './key-names';
 import type { ProfileRow } from './profiles';
-import { makeProof } from './proof-export';
+import { exportProof, makeProof } from './proof-export';
 import type { ProfileSession } from './runtime';
+import { portfolioProofSelection } from '../views/portfolio';
 
 // spec 10 §4-5 for a child, through the real sessions of a family on one device (test/fakes/family-world): the child writes on their tablet profile; their guardian, who
 // holds a guardian link (4465) from the child, signs the batches that confirm that work and removes the old tablet device (spec 02 §2, §4 rule 7). The guardian then makes
@@ -106,5 +109,57 @@ describe('a child\'s evidence file made by their guardian (spec 10 §4-5, 03 §1
     const elsewhere = { ...file, links: [relink(sam, newDeviceKey(rng).pubkey)] };
     expect(kinds(elsewhere)).toEqual(['batch-signer', 'no-batch', 'not-linked', 'removal']);
     await s.close();
+  });
+});
+
+describe("a child's evidence file made in the child's own profile (spec 10 §4, 15 §3)", () => {
+  it('is made without a signer, checks out, and the session still refuses family operations', async () => {
+    const w = familyWorld();
+    const s = await w.open(w.main.runtime, await w.setUpGuardian());
+    await addChild(w, s, 'sam', SAM);
+    const sam = w.persona('sam').key;
+    const row = (await w.db.profiles()).find((p) => p.person === sam.pubkey)!;
+    await childWrites(w, row, 2);
+    // The guardian's profile confirms what the child wrote, then the device is handed over.
+    await w.clock.advance(25 * 3_600_000);
+    s.retry();
+    await s.settled();
+    await s.close();
+
+    const cs = await w.open(w.tab().runtime, row);
+    const r = await cs.fathom().save({ vaultOwner: row.person, tierName: 'own', content: { type: 'entry', item: entryItem(3), op: 'create', set: { date: '2026-01-02', mode: 'write', text: 'Sam 3' } } });
+    expect(r.ok).toBe(true);
+    expect(cs.signer()).toBeNull();
+    const made = await exportProof(cs, { person: sam.pubkey, name: 'Sam', items });
+    if (!made.ok) throw new Error(made.reason);
+    expect(made.summary).toMatchObject({ items: 2, disclosed: 2, unconfirmed: 1, leftOut: 0, skipped: 0 });
+    const report = verifyProof(made.bytes);
+    expect(report.items.map((i) => i.current?.text)).toEqual(['Sam 2', 'Sam 3']);
+    expect(report.items[0]!.versions.map((v) => v.state)).toEqual(['confirmed']);
+    expect(report.problems).toEqual([]);
+    // The same from a portfolio the child made: the selection it hands over, in its order (10 §3).
+    const saved = await cs.fathom().save({ vaultOwner: row.person, tierName: 'own', content: { type: 'portfolio', item: entryItem(9), op: 'create', set: { title: 'Winter', date_from: '2026-01-01', date_to: '2026-01-31', items: [entryItem(3), entryItem(2)] } } });
+    expect(saved.ok).toBe(true);
+    const selection = portfolioProofSelection(cs.snapshot()!, sam.pubkey, entryItem(9), sam.pubkey, 'UTC')!;
+    const fromPortfolio = await exportProof(cs, { person: sam.pubkey, name: 'Sam', items: selection.items });
+    if (!fromPortfolio.ok) throw new Error(fromPortfolio.reason);
+    expect(verifyProof(fromPortfolio.bytes).items.map((i) => i.current?.text)).toEqual(['Sam 2', 'Sam 3']);
+    // What the child took out of one is in the file, and the screen says it at that item alone.
+    const edited = await cs.fathom().save({ vaultOwner: row.person, tierName: 'own', content: { type: 'entry', item: entryItem(3), op: 'edit', set: { text: 'Sam' } } });
+    expect(edited.ok).toBe(true);
+    const again = await exportProof(cs, { person: sam.pubkey, name: 'Sam', items });
+    if (!again.ok) throw new Error(again.reason);
+    expect(verifyProof(again.bytes).items.map((i) => i.versions.map((v) => v.shown?.text))).toEqual([['Sam 2'], ['Sam 3', 'Sam']]);
+    expect(items.map((i) => proofEarlier(cs.snapshot()!, sam.pubkey, i.item, i.type).versions)).toEqual([false, true]);
+    // Only the reading is open to a child: what needs the family's keys is refused as before.
+    await expect(cs.withHost(async () => 'reached')).rejects.toThrow('a child profile has no family operations');
+    await cs.close();
+  });
+
+  it('is what the evidence screen does, from the timeline and from a portfolio', () => {
+    const screen = readFileSync(new URL('../ui/proof/ProofExport.svelte', import.meta.url), 'utf8');
+    expect(screen).toContain('proof.exportProof(session, { person, name, items })');
+    expect(screen).not.toContain('withHost');
+    expect(screen).toContain('proofEarlier(live.value, person, r.item, r.type)');
   });
 });

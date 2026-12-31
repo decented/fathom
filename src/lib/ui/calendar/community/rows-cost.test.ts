@@ -3,6 +3,7 @@ import { privateCommunityEvent } from '../../../app/private-calendars';
 import { addDays, expandWindow, weekday, type CalendarEvent } from '../../../core/calendar';
 import { EXPAND_REACH } from '../../../core/calendar/recurrence';
 import type { PcalEntry } from '../../../core/calendar/pcal-wire';
+import { LOOK_BACK_TOTAL } from '../../../views/calendar';
 import { eventKey, FOLLOW_WALK_ALLOWANCE, followWalkAllowance, privateLayer, privateRows } from './rows';
 
 // Drawing a followed private series costs work in proportion to the window, not to the series' age: the organiser (outside the family) controls the rule.
@@ -157,4 +158,35 @@ describe('a followed calendar\'s walks cost at most its allowance in a session (
     expect(again.tooLong).toEqual([]);
     expect(again.rows.filter((r) => r.summary === 'Last night')).toHaveLength(3);
   }, 120_000);
+});
+
+describe('changed dates that have an end of their own', () => {
+  // As many entries as fit a calendar, each with as many changed dates as an entry may hold, each with its own end: the look-back for long dates may not convert them all.
+  const packed = (end: (date: string, i: number) => string, rrule = 'FREQ=WEEKLY') => Array.from({ length: 142 }, () => {
+    const n = ++ids, start = addDays('2025-01-06', n % 7), time = `${String(6 + Math.floor(n / 60) % 12).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`, step = rrule === 'FREQ=DAILY' ? 1 : 7;
+    const overrides = Array.from({ length: 64 }, (_, i) => { const date = addDays(start, step * (i + 1)); return { recurrenceId: date, end: at(end(date, i), '21:00') }; });
+    return privateCommunityEvent(PUB, (700_000 + n).toString(16).padStart(32, '0'), { v: 1, summary: `Club ${n}`, start: at(start, time), end: at(start, '20:00'), status: 'confirmed', rev: 1, rrule, overrides }, 5)!;
+  });
+  const MONTH = { from: '2026-11-30', to: '2027-01-04' };
+  const drawn = (events: ReturnType<typeof packed>) => {
+    privateLayer(follow, events, MONTH, 'Europe/London'); // the checks of each entry are kept from here on
+    return conversions(() => privateLayer(follow, events, MONTH, 'Europe/London'));
+  };
+
+  it('outside the month cost nothing on a later draw', () => {
+    const { value, count } = drawn(packed((date) => date));
+    console.info(`privateLayer, 142 series of 64 changed dates, a month: ${count} conversions`);
+    expect(value.rows).toHaveLength(142 * 5);
+    expect(value.tooLong).toEqual([]);
+    expect(count).toBeLessThanOrEqual(142 * PER_SERIES);
+  });
+
+  it.each(['FREQ=WEEKLY', 'FREQ=DAILY'])('that end years later (%s) cost no more than one look-back for the whole calendar, and each such series says so', (rrule) => {
+    const { value, count } = drawn(packed((date, i) => (i === 0 ? '2037-01-01' : date), rrule));
+    console.info(`privateLayer, the same with one mistyped end a series (${rrule}): ${count} conversions`);
+    expect(value.tooLong).toHaveLength(142);
+    expect(value.tooLong.every((series) => series.long)).toBe(true);
+    // The month's own dates, and those looked back at once for all 142 series: a few conversions each.
+    expect(count).toBeLessThanOrEqual((142 * (rrule === 'FREQ=DAILY' ? 35 : 5) + LOOK_BACK_TOTAL) * 7 + 142 * 8);
+  });
 });

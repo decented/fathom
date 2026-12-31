@@ -39,7 +39,7 @@ async function makeCalendar(page: Page, name: string): Promise<void> {
   // The first calendar sets up its audience, as the first event does.
   const dialog = page.getByRole('dialog');
   await expect(async () => {
-    if (await dialog.isVisible()) await dialog.getByRole('button', { name: 'Create audience', exact: true }).click({ timeout: 2_000 });
+    if (await dialog.isVisible()) await dialog.getByRole('button', { name: 'Continue', exact: true }).click({ timeout: 2_000 });
     await expect(page.getByText('Calendar created.', { exact: true })).toBeVisible({ timeout: 2_000 });
   }).toPass({ timeout: 60_000, intervals: [500, 1000] });
 }
@@ -79,7 +79,7 @@ test('share a named calendar from Settings: the code and its QR, copy, a new cod
     // Mode 1: Share is disabled, with B.2's words.
     const row = page.locator('li.named').filter({ hasText: 'Swimming' });
     await expect(row.getByRole('button', { name: 'Share', exact: true })).toBeDisabled();
-    await expect(row.getByText('Sharing needs sync with relays. Turn on sync in Settings, Sync.', { exact: true })).toBeVisible();
+    await expect(row.getByText('Sharing needs sync with relays. Turn on sync in Settings, Storage.', { exact: true })).toBeVisible();
 
     // Mode 2: the Share screen lists the family's relays, all ticked (there are two), at least one stays ticked, and a host that is not suggested is named.
     await turnOnSync(page, relays);

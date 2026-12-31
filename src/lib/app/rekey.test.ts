@@ -1,18 +1,27 @@
 import { describe, expect, it, vi } from 'vitest';
-import { addChild, ADA, familyWorld, type FamilyWorld, GUARDIAN_ANSWERS, SAM, startAdd, until } from '../../../test/fakes/family-world';
+import { browserEndpointCodec } from '../platform/browser/sync-endpoint';
+import { addChild, ADA, familyWorld, type FamilyWorld, GUARDIAN_ANSWERS, receiveRecordHead, SAM, startAdd, until } from '../../../test/fakes/family-world';
+import { type ChildWorld, FLOWS, samHere, wayOn } from '../../../test/fakes/child-world';
 import { fakeSigner } from '../../../test/fake-signer';
 import { createRuntime } from './runtime';
-import { beginChildProfile, readChildProfileProgress, resetChildPin, runChildProfile } from './child-profile';
+import { beginChildProfile, readChildProfileProgress, resetChildPin, runChildProfile, unlistedChildProfile } from './child-profile';
+import { readDeviceRemoval } from './device-removal';
+import { rootsOwed } from './roots-after-restore';
+import { beginRemoveChildProfile, beginSetUpAgain, runRemoveChildProfile } from './child-removal';
 import { readFamilyMaking, writeFamilyMaking } from './family-making';
-import { readAddChild, type AddChildInput } from './family';
-import { buildRootLock, deviceItemId, itemKey, META, metaKeyName, memoryStore, newDeviceKey, readFactTags, type Store, type VerifiedEvent, wireJson } from '../core';
+import { type AddChildInput, beginAddChild, cancelAddChild, readAddChild, runAddChild } from './family';
+import { buildRootLock, type DeviceKey, deviceItemId, itemKey, META, metaKeyName, memoryStore, newDeviceKey, readFactTags, rootKeyName, type Store, toHex, type VerifiedEvent, wireJson } from '../core';
 import { buildMetaLock, createMetaVault } from '../core/keys/meta-seal';
 import { scenario } from '../../../test/fixtures/scenario';
+import { sealFact } from '../core/events/seal';
+import { sealRemovalNotice } from '../core/sync/removal-notice';
+import { signDeterministic } from '../../../test/deterministic-sign';
+import { epochId, tierKey } from '../core/keys/vault';
 import { insecureSeededRng } from '../core/ports';
 import { replayState } from './exchange';
-import { communitiesKey, communityCacheKey, familyMakingKey, notificationPreferencesKey, notificationDeliveredKey, lastExportKey, reminderDismissedKey, reminderOffKey, replayKey } from './device-db';
+import { communitiesKey, communityCacheKey, familyMakingKey, notificationPreferencesKey, notificationDeliveredKey, lastExportKey, reminderDismissedKey, reminderOffKey, replayKey, restoreTellKey } from './device-db';
 import { childProfileKeyName, writerLockName, readSignerConnection, SESSION_KEY_NAME } from './key-names';
-import { type ProfileRow, updateSetup } from './profiles';
+import { type ProfileRow, updateProfile, updateSetup } from './profiles';
 import { makeExport, restoreFromFile } from './backup';
 import { canCancelRekey, cancelRekey, escrowChildProfile, finishRekeyAnyway, findRekey, type RekeyPorts, type RekeyResult, rekeyOf, rekeyProfile, rekeyRoute, rekeyUnderWay, unescrowedChildren, unfinishedRekeys, withoutReadTimes } from './rekey';
 import { answerUsedBefore, canRemoveSetup, firstRunNeeds, readSetup, signIn, unfinishedSetups } from './first-run';
@@ -77,6 +86,7 @@ function rekeyPorts(w: FamilyWorld, o: Partial<RekeyPorts> & { lost?: Set<string
     pairSigner: w.signInPorts.pairSigner,
     reconnectSigner: w.main.ports.reconnectSigner,
     checkAllowAlways: w.signInPorts.checkAllowAlways,
+    outboxEndpoints: browserEndpointCodec, // gives a relay its name, as in the app
     onError: (e) => w.errors.push(e),
     ...rest,
     uris,
@@ -101,7 +111,22 @@ function androidKeyLost(p: RekeyPorts, id: string): { ports: RekeyPorts; destroy
   };
   return { ports: { ...p, keyStoreFor }, destroyed: () => gone };
 }
+/** The relay of the scenario's record. None is read in this file, so a re-key that would remove another device asks first whether to go on without it (spec 02 §2 "The relays are read before the cut"). */
+const RELAY = 'wss://relay.example';
 const opts = (uris: string[]) => ({ onUri: (u: string) => void uris.push(u) });
+/** A re-key in a family whose record came by `receiveRecordHead`: that adds one more device for the guardian, which no version lists, so the re-key has to name it before it signs anything (spec 02 §2 "Another device"), and the person says yes. */
+async function agreed(...[row, ports, o]: Parameters<typeof rekeyProfile>): ReturnType<typeof rekeyProfile> {
+  const asks = await rekeyProfile(row, ports, o);
+  expect(asks).toMatchObject({ ok: false, reason: 'stay-removed', stay: [], hidden: 0, added: [{ name: 'Phone' }] });
+  if (asks.ok || asks.reason !== 'stay-removed' || !asks.added) throw new Error('nothing was asked');
+  return rekeyProfile(row, ports, { ...o, acceptStay: { devices: asks.added.map((d) => d.device), hidden: 0 } });
+}
+/** Without relays a re-key names the children's profiles that this phone had set up and doesn't hold, before it signs anything (spec 02 §2): these and nothing else. The person goes on. */
+async function agreedKids(kids: string[], ...[row, ports, o]: Parameters<typeof rekeyProfile>): ReturnType<typeof rekeyProfile> {
+  const asks = await rekeyProfile(row, ports, o); if (asks.ok || asks.reason !== 'stay-removed') throw new Error(`nothing was asked: ${JSON.stringify(asks)}`);
+  expect([asks.kids?.named.map((k) => k.name), asks.kids?.more, asks.kids?.lived, asks.stay, asks.hidden, asks.added, asks.more]).toEqual([kids, [], true, [], 0, undefined, undefined]);
+  return rekeyProfile(row, ports, { ...o, acceptStay: { devices: asks.kids!.named.map((k) => k.device), hidden: 0 } });
+}
 
 /** The desktop app's KeyStore for `id` over a shell vault whose keychain item for it was deleted (M5 task 3): every load is `KeyLost`, and the shell destroys the
  * image only as unopenable (revision null). The world's KeyStore for `id` destroys through it first, so a re-key that removes `id` goes through the desktop path. */
@@ -755,6 +780,33 @@ describe('a guardian with child profiles (spec 15 §3, 15 §4)', () => {
 
 // ---- the saved progress and what the screens see ------------------------------------------------------------------------------------------------
 
+// The re-key reads no relay first (02 §2 asks that of a restore only): it holds all this device ever saved. What other devices wrote, it may not hold.
+describe('what a re-key still cuts without a word (spec 02 §2, 15 §4)', () => {
+  it('a child\'s own phone this device had set up is named and removed too, and what it wrote that had not come in is cut and not reported', async () => {
+    const w = familyWorld();
+    const { g0, sam } = await guardianWithChildren(w);
+    w.pins.delete(g0.id);
+    const s = await w.open(w.main.runtime, g0), phone = newDeviceKey(insecureSeededRng('own phone'));
+    const bound = await s.fathom().save({ vaultOwner: sam.person, tierName: 'own', content: { type: 'device', item: deviceItemId(phone.pubkey), op: 'create', set: { device: phone.pubkey, label: 'Sam\'s phone', platform: 'web' } } });
+    if (!bound.ok) throw new Error(bound.reason);
+    await s.settled();
+    const vault = s.snapshot()!.records.at(-1)!.vaults.find((v) => v.pubkey === sam.person)!, tier = vault.tiers['own']!;
+    const root = toHex((await s.withHost((h) => h.keyStore.get(rootKeyName(vault.vaultId, vault.rootFp))))!), epoch = epochId(1, root);
+    await s.close();
+    w.pins.set(g0.id, PIN);
+    const written = (n: number): unknown => JSON.parse(wireJson(sealFact({ key: phone, tierId: tier, epochId: epoch, tierKey: tierKey(root, epoch, tier), counter: n, createdAt: w.clock.nowSeconds(), rng: insecureSeededRng(`sam ${n}`),
+      content: { v: 1, l: String(900 + n), ...entry(sam.person, 60 + n, 'written on the phone', 'own').content } })));
+    const p = rekeyPorts(w, { askChildPin: async () => null, chooseLock: async () => ({ secret: PIN, kind: 'pin' }) });
+    const r = ok(await agreedKids(['Sam\'s phone'], g0, p, opts(p.uris)));
+    expect(r.willCut).toEqual([]);
+    const again = await w.open(w.main.runtime, r.profile, { pin: PIN }), late = written(1) as { id: string };
+    await again.fathom().receive([late]);
+    expect(again.snapshot()!.ledger.devices.get(phone.pubkey)?.by).toBe('identity');
+    expect(again.snapshot()!.ledger.status.get(late.id)?.kind).toBe('beyond-cut');
+    await again.close();
+  });
+});
+
 describe('progress, cancelling and a changed old profile', () => {
   async function stoppedAt(w: FamilyWorld, g0: ProfileRow, point: string) {
     let fired = false;
@@ -965,6 +1017,14 @@ describe('progress, cancelling and a changed old profile', () => {
     await native.wrap(rekeyPorts(w)).keyStoreFor(early.id).destroy();
     expect(await cancelRekey(native.wrap(rekeyPorts(w)), early.id)).toMatchObject({ ok: true });
     expect((await w.db.profiles()).map((x) => x.id)).toEqual([f.g0.id]);
+  });
+
+  it('is not stopped by a notice of a removal in the old database: it stays behind, and nothing is missing', async () => {
+    const w = familyWorld(), { g0 } = await forgotten(w), old = w.store(g0), removal = signDeterministic({ kind: 4469, created_at: 1_800_000_000, tags: [['p', 'ab'.repeat(32)], ['cut', '0'], ['app', 'fathom']], content: '' }, newDeviceKey(w.rng).secretKey);
+    const notice = sealRemovalNotice(removal, 'ab'.repeat(16), newDeviceKey(w.rng), 1_800_000_000, w.rng);
+    await old.commit({ events: { put: [{ id: notice.id, wire: wireJson(notice), kind: notice.kind, author: notice.pubkey, v: null, c: null, authored: false, storedAt: 1_800_000_000 }] } });
+    const p = rekeyPorts(w), { profile } = ok(await rekeyProfile(g0, p, opts(p.uris)));
+    expect((await w.store(profile).events()).some((e) => e.kind === 4470)).toBe(false);
   });
 
   it('refuses to destroy anything when the import is short of an event (nothing saved is lost)', async () => {
@@ -1993,10 +2053,11 @@ describe('a signer that does not answer, and an aborted run (spec 03 §3, 15 §3
  * device fact and batch, a `family` fact carrying only record version 1, entries before and after his last batch, one root lock to his identity, and the meta lock and sealed
  * chain a profile of his would hold (`chain`: how many record versions the accepted chain has).
  */
-async function lockedDad(w: FamilyWorld, chain: 1 | 2, o: { extraLive?: string; follows?: Record<string, string>; pub?: Record<string, string> } = {}) {
+async function lockedDad(w: FamilyWorld, chain: 1 | 2, o: { extraLive?: string; /** Devices his phone had added for him. */ added?: DeviceKey[]; /** Devices his phone had set up for Sam. */ kids?: DeviceKey[]; /** One more, which nothing speaks of yet: his, or `laterOf`'s. */ later?: DeviceKey; laterOf?: 'sam'; follows?: Record<string, string>; pub?: Record<string, string> } = {}) {
   const FAM = '27'.repeat(16);
-  const sc = scenario();
+  const sc = scenario(Object.fromEntries([...(o.added ?? []).map((key) => ({ key, owner: 'dad' as const })), ...(o.kids ?? []).map((key) => ({ key, owner: 'sam' as const })), ...(o.later ? [{ key: o.later, owner: o.laterOf ?? 'dad' as const }] : [])].map((x, i) => [`extra${i}`, x])));
   sc.standardFamily();
+  for (const key of [...(o.added ?? []), ...(o.kids ?? [])]) sc.bindChild('dadPhone', key);
   const { dad, mum } = sc.fx.people;
   const dadPhone = sc.fx.devices.dadPhone;
   // `extraLive`: version 2 also lists another device of Dad's, which nothing removed (a second live phone, spec 02 §2).
@@ -2212,16 +2273,57 @@ describe('the record lists the new device and a second re-key removes the previo
     }
   });
 
-  it('is refused while the record lists another live device of the person; nothing is stored, and the re-key can be cancelled', async () => {
+  // It asks about that device once the relays were read (spec 02 §2 "Another device", rekey-reads-relays.test.ts). Here none can be, and what would show that this device was removed itself can be there.
+  it('where no relay can be read, says so first, and doesn\'t go on while the record lists another live device of the person, whatever is answered; nothing is stored, and the re-key can be cancelled', async () => {
     const w = familyWorld();
-    const d = await lockedDad(w, 2, { extraLive: 'ab'.repeat(32) });
+    // Its own phone had set it up, so it counts here; one more that isn't listed changes nothing.
+    const other = newDeviceKey(insecureSeededRng('another live device')), d = await lockedDad(w, 2, { extraLive: other.pubkey, added: [other, newDeviceKey(insecureSeededRng('unlisted'))] });
     const p = d.ports();
-    const r = await rekeyProfile(d.old, p, opts(p.uris));
-    expect(r).toEqual({ ok: false, reason: 'refused', step: 'recovering', detail: 'other-device' });
+    expect(await rekeyProfile(d.old, p, opts(p.uris))).toEqual({ ok: false, reason: 'relays', step: 'recovering', relays: [RELAY] });
+    for (const more of [{ acceptUnread: [RELAY] }, { goneDevice: { device: other.pubkey } }]) expect(await rekeyProfile(d.old, p, { ...opts(p.uris), ...more })).toEqual({ ok: false, reason: 'refused', step: 'recovering', detail: 'other-unread' });
     const row = (await findRekey(w.db, d.old.id))!;
     expect(await canCancelRekey(p, row.id)).toBe(true);
     expect(await cancelRekey(p, row.id)).toMatchObject({ ok: true });
     expect(await inventory(d.oldStore)).toEqual(d.held);
+  });
+
+  it('goes on where other devices of the person count that the record doesn\'t list: the last eight added are named and the rest told by their number, before anything is signed, and all are removed with the replaced one', async () => {
+    const w = familyWorld(), extra = Array.from({ length: 10 }, (_, i) => newDeviceKey(insecureSeededRng(`unlisted ${i}`))), ids = extra.map((k) => k.pubkey), d = await lockedDad(w, 2, { added: extra }), p = d.ports(), run = (more: object = {}) => rekeyProfile(d.old, p, { ...opts(p.uris), acceptUnread: [RELAY], ...more });
+    const asks = await run(); if (asks.ok || asks.reason !== 'stay-removed') throw new Error(JSON.stringify(asks));
+    expect(asks.added).toEqual(ids.slice(2).reverse().map((device) => ({ name: 'Device', device }))); expect(asks.more).toEqual([ids[1], ids[0]]); expect([asks.stay, asks.hidden]).toEqual([[], 0]);
+    expect(await canCancelRekey(p, (await findRekey(w.db, d.old.id))!.id)).toBe(true);
+    expect(await run({ acceptStay: { devices: ids.slice(1), hidden: 0 } })).toMatchObject({ reason: 'stay-removed', added: asks.added });
+    const r = ok(await run({ acceptStay: { devices: ids, hidden: 0 } })), s = await w.open(w.tab().runtime, r.profile), { ledger } = s.snapshot()!;
+    expect(ids.map((k) => ledger.devices.get(k)?.by)).toEqual(ids.map(() => 'identity')); expect(ledger.devices.get(d.old.device)?.by).toBe('identity'); expect(ledger.devices.get(r.profile.device)).toMatchObject({ cut: null }); await s.close();
+  });
+
+  it('once their number was told, one more that turns up before the recovery is through goes with them, and nothing more is asked', async () => {
+    const w = familyWorld(), extra = Array.from({ length: 9 }, (_, i) => newDeviceKey(insecureSeededRng(`unlisted ${i}`))), later = newDeviceKey(insecureSeededRng('unlisted, later')), d = await lockedDad(w, 2, { added: extra, later }), ids = extra.map((k) => k.pubkey); let refuses = true;
+    const p = d.ports(), pair = p.pairSigner, run = (more: object = {}) => rekeyProfile(d.old, { ...p, pairSigner: async (o) => { const made = await pair(o), sign = made.signer.signEvent.bind(made.signer); return { ...made, signer: Object.assign(made.signer, { signEvent: async (t: Parameters<typeof sign>[0]) => { if (refuses) throw Object.assign(new Error('rejected'), { name: 'SignerRejected' }); return sign(t); } }) }; } }, { ...opts(p.uris), acceptUnread: [RELAY], ...more });
+    expect(await run()).toMatchObject({ reason: 'stay-removed', more: [ids[0]] }); expect(await run({ acceptStay: { devices: ids, hidden: 0 } })).toMatchObject({ reason: 'refused', detail: 'signer-refused' });
+    const said = d.sc.bindChild('dadPhone', later), tags = readFactTags(said)!, row = (await findRekey(w.db, d.old.id))!; refuses = false;
+    await w.stores.get(row.device)!.commit({ events: { put: [{ id: said.id, wire: wireJson(said), kind: said.kind, author: said.pubkey, v: tags.tierId, c: tags.counter, authored: false, storedAt: 0 }] } });
+    const r = ok(await run()), s = await w.open(w.tab().runtime, r.profile), { ledger } = s.snapshot()!; expect([...ids, later.pubkey].map((k) => ledger.devices.get(k)?.by)).toEqual([...ids, later].map(() => 'identity')); await s.close();
+  });
+
+  it('names the last eight of the children\'s devices that the family never confirmed and tells the number of the rest, before anything is signed; one more that turns up after that goes with them', async () => {
+    const w = familyWorld(), kids = Array.from({ length: 10 }, (_, i) => newDeviceKey(insecureSeededRng(`a child's, unconfirmed ${i}`))), later = newDeviceKey(insecureSeededRng('a child\'s, later')), ids = kids.map((k) => k.pubkey), d = await lockedDad(w, 2, { kids, later, laterOf: 'sam' }), p = d.ports(), pair = p.pairSigner; let refuses = true;
+    const run = (more: object = {}) => rekeyProfile(d.old, { ...p, pairSigner: async (o) => { const made = await pair(o), sign = made.signer.signEvent.bind(made.signer); return { ...made, signer: Object.assign(made.signer, { signEvent: async (t: Parameters<typeof sign>[0]) => { if (refuses) throw Object.assign(new Error('rejected'), { name: 'SignerRejected' }); return sign(t); } }) }; } }, { ...opts(p.uris), acceptUnread: [RELAY], ...more });
+    const asks = await run(); if (asks.ok || asks.reason !== 'stay-removed') throw new Error(JSON.stringify(asks));
+    expect(asks.kids?.named.map((k) => k.device)).toEqual(ids.slice(2).reverse()); expect(asks.kids?.named[0]).toMatchObject({ child: 'Sam' }); expect(asks.kids?.more).toEqual([ids[1], ids[0]]); expect([asks.added, asks.stay, asks.hidden]).toEqual([undefined, [], 0]);
+    expect(await canCancelRekey(p, (await findRekey(w.db, d.old.id))!.id)).toBe(true);
+    expect(await run({ acceptStay: { devices: ids.slice(1), hidden: 0 } })).toMatchObject({ reason: 'stay-removed', kids: asks.kids }); // one of the rest isn't answered for
+    expect(await run({ acceptStay: { devices: ids, hidden: 0 } })).toMatchObject({ reason: 'refused', detail: 'signer-refused' });
+    const said = d.sc.bindChild('dadPhone', later), tags = readFactTags(said)!, row = (await findRekey(w.db, d.old.id))!; refuses = false;
+    await w.stores.get(row.device)!.commit({ events: { put: [{ id: said.id, wire: wireJson(said), kind: said.kind, author: said.pubkey, v: tags.tierId, c: tags.counter, authored: false, storedAt: 0 }] } });
+    const r = ok(await run()), s = await w.open(w.tab().runtime, r.profile), { ledger } = s.snapshot()!; expect([...ids, later.pubkey].map((k) => ledger.devices.get(k)?.by)).toEqual([...ids, later].map(() => 'identity')); await s.close();
+  });
+
+  it('goes on where the record lists another device that is bound to nobody here: it is named, and removed by the identity along with the replaced one', async () => {
+    const w = familyWorld(), other = 'ab'.repeat(32), d = await lockedDad(w, 2, { extraLive: other }), p = d.ports(), asks = await rekeyProfile(d.old, p, { ...opts(p.uris), acceptUnread: [RELAY] });
+    expect(asks).toEqual({ ok: false, reason: 'stay-removed', step: 'recovering', stay: [], hidden: 0, added: [{ name: '', device: other }] });
+    const r = ok(await rekeyProfile(d.old, p, { ...opts(p.uris), acceptStay: { devices: [other], hidden: 0 } })), s = await w.open(w.tab().runtime, r.profile), { ledger } = s.snapshot()!;
+    expect(ledger.identityCuts(other, d.old.person)).toEqual(['0']); expect(ledger.devices.get(d.old.device)?.by).toBe('identity'); expect(ledger.devices.get(r.profile.device)).toMatchObject({ cut: null }); await s.close();
   });
 
   it('a member\'s new device that the record does not list is listed by the managing guardian\'s profile after the person confirms in Fathom (list-device); a decline asks no more in the session', async () => {
@@ -2262,7 +2364,8 @@ describe('the record lists the new device and a second re-key removes the previo
     await s.settled();
     expect(asked).toHaveLength(2);
     expect(s.snapshot()!.records.at(-1)!.devices[g0.person]).toEqual([g0.device, row.device]);
-    expect(s.snapshot()!.records.at(-1)!.version).toBe(3);
+    // The version after it gives the vault its new root, by itself (04 §6).
+    expect(s.snapshot()!.records.filter((r) => (r.devices[g0.person] ?? []).includes(row.device)).map((r) => r.version)[0]).toBe(3);
     // Nothing is left to ask about.
     s.retry();
     await s.settled();
@@ -2416,6 +2519,12 @@ describe('the old profile during a re-key, locks and carried settings (spec 15 �
     expect(await cancelRekey(p, row.id)).toMatchObject({ ok: true });
   });
 
+  it('carries over whom the person has still to tell that a restore removed their device', async () => {
+    const w = familyWorld(), { g0 } = await forgotten(w), device = 'ab'.repeat(32); await w.db.putSetting(restoreTellKey(g0.id), JSON.stringify([device]));
+    const p = rekeyPorts(w), r = ok(await rekeyProfile(g0, p, opts(p.uris)));
+    expect(JSON.parse((await w.db.setting(restoreTellKey(r.profile.id)))!)).toEqual([device]); expect(await w.db.setting(restoreTellKey(g0.id))).toBeNull();
+  });
+
   it('carries the followed communities without their read times, and not their cache, so the first Calendar open reads', async () => {
     const w = familyWorld();
     const { g0 } = await forgotten(w);
@@ -2518,6 +2627,8 @@ describe('an add-a-child or child profile that is half done when the lock is for
     const samP = w.persona('sam').key.pubkey;
     const s = await w.open(w.main.runtime, fresh, { pin: PIN });
     try {
+      // The new sign-in gives every vault one new root by itself (04 §6), once the record lists this device.
+      await until(async () => { await w.clock.advance(30_000); return rootsOwed(s.snapshot()!, fresh.person, fresh.device) === null && (await s.withHost((h) => readDeviceRemoval(h.keyStore))) === null; }, 'the new roots');
       const snap = s.snapshot()!;
       const rec = snap.records.at(-1)!;
       const vault = rec.vaults.find((v) => v.pubkey === samP)!;
@@ -2527,9 +2638,10 @@ describe('an add-a-child or child profile that is half done when the lock is for
       // core's root locks: to the guardian's identity and to the child's own (spec 04 §3, 05 §9).
       const tagged = (wire: string): string | undefined => (JSON.parse(wire) as { tags: string[][] }).tags.find((t) => t[0] === 'p')?.[1];
       const locks = (await w.store(fresh).events()).filter((e) => e.kind === 1059);
-      expect(locks.filter((l) => tagged(l.wire) === samP)).toHaveLength(1);
+      // One for the first root and one for the new one: a crash on the way never makes another.
+      expect(locks.filter((l) => tagged(l.wire) === samP)).toHaveLength(2);
       expect(locks.filter((l) => tagged(l.wire) === fresh.person).length).toBeGreaterThanOrEqual(2);
-      expect([...w.innerOf(fresh.id).names].filter((n) => n.startsWith(`root:${vault.vaultId}`))).toHaveLength(1);
+      expect([...w.innerOf(fresh.id).names].filter((n) => n.startsWith(`root:${vault.vaultId}`))).toHaveLength(2);
       expect(rec.devices[samP] ?? []).toHaveLength(o.profile ? 1 : 0);
       if (o.profile) {
         // The child's device fact is saved and the device is bound.
@@ -2642,6 +2754,134 @@ describe('an add-a-child or child profile that is half done when the lock is for
     await s.close();
     expect(await bindingOf(w, r.profile, dev)).toMatchObject({ person: samP, by: null });
     await expectSetUp(w, r.profile, { profile: true });
+  });
+
+  it('a record that lost the child while the add was under way: the profile the child has written in stays, marked, and the guardian can still remove it', async () => {
+    const w = familyWorld();
+    const g0 = await w.setUpGuardian(GUARDIAN_ANSWERS);
+    const s = await w.open(w.main.runtime, g0);
+    const signal = new AbortController().signal;
+    w.control.nextPersona = 'sam';
+    await s.withHost((h) => beginAddChild(h, w.familyPorts, SAM));
+    w.control.checkpoint = async (at) => { if (at === 'after-effect:child-profile:replayed') { w.control.checkpoint = null; throw Object.assign(new Error('stopped'), { name: 'AbortError' }); } };
+    await s.withHost((h) => runAddChild(h, w.familyPorts, signal));
+    const sam = (await w.db.profiles()).find((p) => p.role === 'child')!;
+    const c = await w.open(w.tab().runtime, sam);
+    expect((await c.fathom().save(entry(sam.person, 5, 'by Sam', 'own'))).ok).toBe(true);
+    await c.settled(); await c.close();
+    await s.withHost((h) => receiveRecordHead(w, h, (r) => {
+      const others = (l: unknown) => (l as { pubkey: string }[]).filter((x) => x.pubkey !== sam.person);
+      return { ...r, children: others(r['children']), vaults: others(r['vaults']), devices: Object.fromEntries(Object.entries(r['devices'] as Record<string, unknown>).filter(([p]) => p !== sam.person)) };
+    }));
+    await s.settled(); await s.close();
+    w.pins.set(g0.id, PIN);
+    const p = withLock(w);
+    const r = ok(await agreed((await w.db.profile(g0.id))!, p, opts(p.uris)));
+    expect(r.family).toEqual({ resumed: 0, undone: 0, kept: 1 }); // counted once, though the add and the profile it was making were both noted
+    const wrote = async () => (await (await w.familyPorts.openStore(sam.device)).events()).some((e) => e.authored && e.author === sam.device);
+    expect(await wrote()).toBe(true);
+    const t = await w.open(w.main.runtime, r.profile, { pin: PIN });
+    expect(unlistedChildProfile(t.snapshot()!, (await w.db.profile(sam.id))!)).toBe(true);
+    expect(await t.withHost((h) => beginSetUpAgain(h, w.familyPorts, { profileId: sam.id, label: 'x', platform: 'web' }))).toEqual({ ok: false, reason: 'not-a-child-profile' });
+    expect(await t.withHost((h) => beginRemoveChildProfile(h, w.familyPorts, { profileId: sam.id }))).toEqual({ ok: true });
+    expect(await t.withHost((h) => runRemoveChildProfile(h, w.familyPorts, sam.id, signal))).toEqual({ status: 'done' });
+    expect(w.confirms.at(-1)).toMatchObject({ kind: 'remove-child-profile', unlisted: true });
+    expect(await w.db.profile(sam.id)).toBeNull();
+    await t.close();
+  });
+
+  it.each(['after-effect:remove-child:destroyed', 'after-persist:child-profile:keyed', 'after-persist:child-profile:listed'])('a set-up-again that has deleted the old profile goes on after the re-key: the child gets one new profile (%s)', async (at) => {
+    const w = familyWorld();
+    const g0 = await w.setUpGuardian(GUARDIAN_ANSWERS);
+    const s = await w.open(w.main.runtime, g0);
+    const signal = new AbortController().signal;
+    await addChild(w, s, 'sam', SAM);
+    const sam = (await w.db.profiles()).find((p) => p.role === 'child')!;
+    expect(await s.withHost((h) => beginSetUpAgain(h, w.familyPorts, { profileId: sam.id, label: 'Tablet', platform: 'web' }))).toEqual({ ok: true });
+    w.control.checkpoint = async (point) => { if (point === at) { w.control.checkpoint = null; throw Object.assign(new Error('stopped'), { name: 'AbortError' }); } };
+    await until(async () => { await s.withHost((h) => runRemoveChildProfile(h, w.familyPorts, sam.id, signal)); return w.control.checkpoint === null; }, 'stopped');
+    expect(await w.db.profile(sam.id)).toBeNull();
+    await s.settled(); await s.close();
+    w.pins.set(g0.id, PIN);
+    const p = withLock(w);
+    // Stopped before the old profile's device was removed, it is still one that this phone had set up and no longer holds.
+    const old = (await w.db.profile(g0.id))!, r = ok(at === 'after-effect:remove-child:destroyed' ? await agreedKids(['Sam on the family tablet'], old, p, opts(p.uris)) : await rekeyProfile(old, p, opts(p.uris)));
+    expect(r.family).toEqual({ resumed: 1, undone: 0 });
+    const flows = (await readFamilyMaking(w.db, r.profile.id))!;
+    expect(flows).toEqual([expect.objectContaining({ kind: 'child-profile', child: sam.person, alone: true })]);
+    const t = await w.open(w.main.runtime, r.profile, { pin: PIN });
+    const id = flows[0]!.profile!;
+    await until(async () => (await t.withHost((h) => runChildProfile(h, w.familyPorts, id, signal))).status === 'done', 'the new profile is made');
+    expect((await w.db.profiles()).filter((x) => x.person === sam.person).map((x) => x.id)).toEqual([id]);
+    expect(await readFamilyMaking(w.db, r.profile.id)).toEqual([]);
+    expect(w.errors).toEqual([]);
+    await t.close();
+  });
+
+  it('what a given-up add left is not taken for the child\'s profile once the child has been added again: its PIN is not asked for and its key not kept', async () => {
+    const w = familyWorld();
+    const g0 = await w.setUpGuardian(GUARDIAN_ANSWERS);
+    const s = await w.open(w.main.runtime, g0);
+    const signal = new AbortController().signal;
+    w.control.nextPersona = 'sam';
+    await s.withHost((h) => beginAddChild(h, w.familyPorts, SAM));
+    w.control.checkpoint = async (at) => { if (at === 'after-effect:child-profile:replayed') { w.control.checkpoint = null; throw Object.assign(new Error('stopped'), { name: 'AbortError' }); } };
+    await s.withHost((h) => runAddChild(h, w.familyPorts, signal));
+    const left = (await w.db.profiles()).find((p) => p.role === 'child')!;
+    const c = await w.open(w.tab().runtime, left);
+    expect((await c.fathom().save(entry(left.person, 5, 'by Sam', 'own'))).ok).toBe(true);
+    await c.settled(); await c.close();
+    await s.withHost((h) => receiveRecordHead(w, h, (r) => {
+      const others = (l: unknown) => (l as { pubkey: string }[]).filter((x) => x.pubkey !== left.person);
+      return { ...r, children: others(r['children']), vaults: others(r['vaults']), devices: Object.fromEntries(Object.entries(r['devices'] as Record<string, unknown>).filter(([p]) => p !== left.person)) };
+    }));
+    expect(await s.withHost((h) => cancelAddChild(h, w.familyPorts))).toEqual({ ok: true });
+    expect(await s.withHost((h) => resetChildPin(w.familyPorts, h.keyStore, left.id, { secret: PIN, kind: 'pin' }))).toEqual({ ok: true });
+    await s.withHost((h) => beginAddChild(h, w.familyPorts, SAM));
+    expect(await s.withHost((h) => runAddChild(h, w.familyPorts, signal))).toEqual({ status: 'done' });
+    await s.settled(); await s.close();
+    w.pins.set(g0.id, PIN);
+    const asked: string[] = [];
+    const p = rekeyPorts(w, { chooseLock: async () => ({ secret: PIN, kind: 'pin' }), askChildPin: async ({ child }) => { asked.push(child.id); return null; } });
+    const r = ok(await agreed((await w.db.profile(g0.id))!, p, opts(p.uris)));
+    expect(asked).toEqual([]);
+    expect(r.unescrowed).toEqual([]);
+  });
+
+  it('a profile being made for a child who is already in the family, whose device the record has lost since: it stays, and can be set up again', async () => {
+    const w = familyWorld();
+    const g0 = await w.setUpGuardian(GUARDIAN_ANSWERS);
+    const s = await w.open(w.main.runtime, g0);
+    const signal = new AbortController().signal;
+    await addChild(w, s, 'sam', { ...SAM, profile: undefined });
+    const person = w.persona('sam').key.pubkey;
+    const made = await s.withHost((h) => beginChildProfile(h, w.familyPorts, { child: person, label: 'Tablet', platform: 'web' }));
+    if (!made.ok) throw new Error(made.reason);
+    w.control.checkpoint = async (at) => { if (at === 'after-effect:child-profile:replayed') { w.control.checkpoint = null; throw Object.assign(new Error('stopped'), { name: 'AbortError' }); } };
+    await s.withHost((h) => runChildProfile(h, w.familyPorts, made.profileId, signal));
+    const sam = (await w.db.profile(made.profileId))!;
+    const c = await w.open(w.tab().runtime, sam);
+    expect((await c.fathom().save(entry(person, 5, 'by Sam', 'own'))).ok).toBe(true);
+    await c.settled(); await c.close();
+    await s.withHost((h) => receiveRecordHead(w, h, (r) => ({ ...r, devices: Object.fromEntries(Object.entries(r['devices'] as Record<string, unknown>).filter(([p]) => p !== person)) })));
+    await s.settled(); await s.close();
+    w.pins.set(g0.id, PIN);
+    const p = withLock(w);
+    const r = ok(await agreed((await w.db.profile(g0.id))!, p, opts(p.uris)));
+    expect(r.family).toEqual({ resumed: 0, undone: 0, kept: 1 });
+    expect((await w.db.profile(sam.id))!.unlisted).not.toBe(true); // the family knows its device, so it is no leftover
+    const t = await w.open(w.main.runtime, r.profile, { pin: PIN });
+    expect(t.snapshot()!.records.at(-1)!.children.map((x) => x.name)).toEqual(['Sam']);
+    // The family knows this device from its accepted `device` fact, so it is an ordinary profile: "Set up again" cuts the old device and makes the profile anew.
+    expect(t.snapshot()!.ledger.devices.has(sam.device)).toBe(true);
+    expect(unlistedChildProfile(t.snapshot()!, (await w.db.profile(sam.id))!)).toBe(false);
+    expect(await t.withHost((h) => h.keyStore.get(childProfileKeyName(sam.id)))).not.toBeNull(); // its key was kept with it, as any child's
+    expect(await t.withHost((h) => beginSetUpAgain(h, w.familyPorts, { profileId: sam.id, label: 'Tablet', platform: 'web' }))).toEqual({ ok: true });
+    expect(await t.withHost((h) => runRemoveChildProfile(h, w.familyPorts, sam.id, signal))).toEqual({ status: 'done' });
+    const now = (await w.db.profiles()).filter((x) => x.role === 'child');
+    expect(now).toHaveLength(1); expect(now[0]!.id).not.toBe(sam.id); expect(now[0]!.person).toBe(person);
+    expect(w.errors).toEqual([]);
+    await t.close();
   });
 
   it('the rebuilt child device fact carries the child profile\'s label, not the guardian device\'s', async () => {
@@ -2989,4 +3229,89 @@ describe('the screen\'s re-key flow keeps the answer across the new lock\'s PIN 
     expect(w.deletedStores).toContain(g0.device);
     expect(await w.db.profile(g0.id)).toBeNull();
   }, 60_000);
+});
+
+describe('a child\'s profile and a re-key (spec 15 §3 "Family flows under way")', () => {
+  const PORTS = (w: FamilyWorld, o: Partial<RekeyPorts> = {}) => rekeyPorts(w, { chooseLock: async () => ({ secret: PIN, kind: 'pin' }), ...o });
+  /** The guardian forgets their lock and makes a new key, stopping once at `at`, and opens Fathom again. What the re-key left to finish is finished. `asks`: the record came by `receiveRecordHead`, so the re-key asks
+   * about the device that added (`agreed`); without it no question may come. */
+  async function rekeyed(c: ChildWorld, at: string | null = null, asks = false) {
+    const { w } = c;
+    w.control.checkpoint = null;
+    await c.s.settled(); await c.s.close();
+    const seen: string[] = [], old = (await w.db.profile(c.g.id))!;
+    w.pins.set(old.id, PIN);
+    let fired = false;
+    const p = PORTS(w, { checkpoint: (pt) => { if (!seen.includes(pt)) seen.push(pt); if (pt === at && !fired) { fired = true; throw new Error('the app stopped'); } } });
+    if (at !== null) { await rekeyProfile(old, p, opts(p.uris)).catch(() => undefined); expect(fired).toBe(true); }
+    const r = ok(await (asks ? agreed : rekeyProfile)(at === null ? old : (await w.db.profile(old.id)) ?? old, p, { ...opts(p.uris), ...(at === null ? {} : { pin: PIN }) }));
+    c.s = await w.open(w.main.runtime, r.profile, { pin: PIN });
+    if ((await w.db.profile(r.profile.id))!.lock === 'none') await updateProfile(w.db, r.profile.id, { lock: 'pin' }); // asked for before a child's profile is made
+    await c.time();
+    const finish = async (): Promise<void> => {
+      for (const f of (await readFamilyMaking(w.db, r.profile.id)) ?? []) if (f.kind === 'child-profile') expect(await c.untilDone(() => c.toDevice.run(f.profile!))).toEqual({ status: 'done' });
+      expect(await readFamilyMaking(w.db, r.profile.id)).toEqual([]);
+    };
+    return { r, seen, finish };
+  }
+
+  it('a removal the re-key made void is not taken for one the family has: the ordinary way is gone, and nothing is said to be lost', async () => {
+    const c = await samHere(), { w, row } = c;
+    await c.write(row, 'one'); await c.time();
+    await c.remove.begin(row.id);
+    await c.stopAt('after-effect:remove-child:removalSaved', () => c.remove.run(row.id));
+    await rekeyed(c);
+    expect(c.s.snapshot()!.ledger.devices.get(row.device)?.cuts).toEqual([]);
+    expect(await c.write(row, 'two')).toBe('ok');
+    await c.remove.begin(row.id);
+    expect(await c.untilDone(() => c.remove.run(row.id))).toEqual({ status: 'done' });
+    expect(c.asked().at(-1)).not.toHaveProperty('removed'); expect(c.asked().at(-1)).not.toHaveProperty('lost');
+    await c.time();
+    expect(c.s.snapshot()!.ledger.devices.get(row.device)?.cuts).toHaveLength(1);
+    expect(c.s.snapshot()!.ledger.status.get(c.written[1]!.id)?.kind).toBe('accepted');
+    await c.s.close(); void w;
+  });
+
+it.each(['the child', 'the device'])('a set-up-again whose new profile the child has written in, when the record has lost %s: the profile is kept, marked and counted, and can be removed', async (lost) => {
+    const c = await samHere(), { w, row } = c;
+    await c.again.begin(row.id);
+    await c.stopAt('after-persist:child-profile:rowed', () => c.again.run(row.id));
+    const [half] = await c.rows();
+    expect(half!.id).not.toBe(row.id);
+    await c.draft(half!);
+    if (lost === 'the child') await c.lose();
+    else await c.receive((r) => ({ ...r, devices: Object.fromEntries(Object.entries(r['devices'] as Record<string, unknown>).filter(([p]) => p !== c.sam)) }));
+    const { r } = await rekeyed(c, null, true);
+    expect(r.family).toEqual({ resumed: 0, undone: 0, kept: 1 });
+    if (lost === 'the child') {
+      expect((await w.db.profile(half!.id))!.unlisted).toBe(true);
+      expect(await c.remove.begin(half!.id)).toEqual({ ok: true });
+      expect(await c.untilDone(() => c.remove.run(half!.id))).toEqual({ status: 'done' });
+      expect(c.asked().at(-1)).toMatchObject({ unlisted: true, drafts: 1 });
+    }
+    await c.s.close();
+  });
+
+  it.each(Object.entries(FLOWS))('%s, stopped after any step it saves and then re-keyed: nothing lost unnamed, a way on, and the child can save', async (name, flow) => {
+    const points: string[] = [], clean = await flow.world(), run = await flow.begin(clean);
+    clean.w.control.checkpoint = (at) => { if (!points.includes(at)) points.push(at); };
+    await clean.untilDone(run); clean.w.control.checkpoint = null; await clean.s.close();
+    for (const point of points.filter((x) => x.startsWith('after-persist:'))) {
+      const c = await flow.world(), go = await flow.begin(c);
+      await c.stopAt(point, go);
+      try { await (await rekeyed(c, null, name === 'adding a child the record lost')).finish(); await wayOn(c); c.nothingLostUnnamed(); } catch (e) { throw new Error(`stopped at ${point}: ${(e as Error).message}`, { cause: e }); }
+      await c.s.close();
+    }
+  }, 600_000);
+
+  it('the re-key itself stopped after any step, with a set-up-again half done: nothing lost unnamed, a way on, and the child can save', async () => {
+    const half = async (): Promise<ChildWorld> => { const c = await FLOWS['setting up again']!.world(), go = await FLOWS['setting up again']!.begin(c); await c.stopAt('after-persist:child-profile:keyed', go); return c; };
+    const clean = await half(), { seen, finish } = await rekeyed(clean);
+    await finish(); await wayOn(clean); await clean.s.close();
+    for (const point of seen.filter((x) => x.startsWith('after-persist:') || x.includes('family'))) {
+      const c = await half();
+      try { await (await rekeyed(c, point)).finish(); await wayOn(c); c.nothingLostUnnamed(); } catch (e) { throw new Error(`stopped at ${point}: ${(e as Error).message}`, { cause: e }); }
+      await c.s.close();
+    }
+  }, 600_000);
 });

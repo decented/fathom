@@ -1,11 +1,12 @@
 import { createMetaVault, DEVICE_SETUP_META_PREFIX } from '../core/keys/meta-seal';
+import type { VerifyCache } from '../core/events/event';
 import { OpeningScope } from '../core/opening';
 import type { KeyStore } from '../core/ports';
 import { META } from '../core/store/store';
 import { createDeviceSetupMetadata } from '../core/sync/device-setup-metadata';
 import { DeviceSetupProtectedRead } from '../core/sync/device-setup-protected-read';
 import { captureDeviceSetupRemovalPhase, type DeviceSetupRemovalPhase } from '../core/sync/device-setup-removal-phase';
-import { DeviceSetupReads, loadDeviceSetupMetadata, type DeviceSetupStoredMetadata } from '../core/sync/device-setup-store';
+import { DEVICE_SETUP_IMAGE_LIMITS, DeviceSetupReads, loadDeviceSetupMetadata, type DeviceSetupStoredMetadata } from '../core/sync/device-setup-store';
 import { wireBytes } from '../core/sync/record-wrap';
 import { deviceSetupRemovalImageDigest, type DeviceSetupRemovalImage } from '../platform/idb/device-setup-removal-image';
 import { withDeviceSetupRemovalMaterial, withDiscoveredDeviceSetupRemovalMaterial, type DeviceSetupRemovalMaterial } from './device-setup-removal-material';
@@ -27,6 +28,8 @@ export interface DeviceSetupRemovalCapture {
   visit(): Promise<void>;
   /** Further row/carrier plaintext belongs to this SAME invocation's byte budget. */
   charge(bytes: number): void;
+  /** Signature checks this operation has passed (`DeviceSetupReads.verified`). */
+  readonly verified: VerifyCache;
   check(): void;
 }
 interface Args<T> {
@@ -55,7 +58,7 @@ export async function withDiscoveredDeviceSetupRemovalCapture<T>(args: Discovere
 async function captureOwned<T>(args: Args<T> | DiscoveredArgs<T>, logical: () => void, discover = false): Promise<{ value: T; finalCheck(): void }> {
   let failed = false, failure: unknown, active = true, result!: T;
   const scope = new OpeningScope();
-  let reads: DeviceSetupReads | null = null, reader: DeviceSetupProtectedRead | null = null;
+  let reads: DeviceSetupReads | null = null, rows: DeviceSetupReads | null = null, reader: DeviceSetupProtectedRead | null = null;
   const visits = new Set<Promise<void>>();
   const latch = (error: unknown): unknown => { if (!failed) { failed = true; failure = error; } return failure; };
   const finalCheck = (): void => { if (failed) throw failure; try { logical(); } catch (error) { throw latch(error); } };
@@ -77,15 +80,18 @@ async function captureOwned<T>(args: Args<T> | DiscoveredArgs<T>, logical: () =>
       },
     }, scope, current);
     const budget = reads;
+    // Reading every row of the image is counted apart: keys and journals keep the ordinary allowance whatever the image holds.
+    const imageBudget = rows = new DeviceSetupReads({ async meta() { return held('invalid-context'); }, async metaNames() { return held('invalid-context'); } }, scope, current, DEVICE_SETUP_IMAGE_LIMITS);
+    const chargeRow = (bytes: number): void => { try { current(); imageBudget.charge(bytes); current(); } catch (error) { throw latch(error); } };
     reader = new DeviceSetupProtectedRead({ source, reads: budget, scope, check: current });
     const charge = (bytes: number): void => { try { current(); budget.charge(bytes); current(); } catch (error) { throw latch(error); } };
     const visit = (): Promise<void> => {
       try {
-        current(); const pending = budget.read(current).catch(error => { throw latch(error); }).finally(() => { visits.delete(pending); });
+        current(); const pending = imageBudget.read(current).catch(error => { throw latch(error); }).finally(() => { visits.delete(pending); });
         visits.add(pending); void pending.catch(() => {}); return pending;
       } catch (error) { const rejected = Promise.reject<void>(latch(error)); void rejected.catch(() => {}); return rejected; }
     };
-    const drain = async (): Promise<void> => { while (visits.size) await Promise.allSettled([...visits]); await budget.drain(); };
+    const drain = async (): Promise<void> => { while (visits.size) await Promise.allSettled([...visits]); await imageBudget.drain(); await budget.drain(); };
     const prepareMaterial = <V>(work: (material: DeviceSetupRemovalMaterial) => Promise<V>): Promise<V> => {
       const base = { source: reader!, names, check: current, work };
       return discover ? withDiscoveredDeviceSetupRemovalMaterial({ ...base, expected: expected as DiscoveredArgs<T>['expected'], charge })
@@ -107,8 +113,8 @@ async function captureOwned<T>(args: Args<T> | DiscoveredArgs<T>, logical: () =>
           if (value !== undefined) { charge(wireBytes(name) + wireBytes(value)); ordinary[name] = value; }
         }
         const phase = captureDeviceSetupRemovalPhase({ bootstrap: material.bootstrap, stored, codec, floors: ordinary, device: material.device, metaKey: material.metaKey, check: current });
-        current(); const value = await work.call(args, Object.freeze({ image, imageSha256, material, phase, highWater: stored.index.highWater, visit, charge, check: current }));
-        await drain(); current(); budget.check(); reader!.check(); return value;
+        current(); const value = await work.call(args, Object.freeze({ image, imageSha256, material, phase, highWater: stored.index.highWater, visit, charge: chargeRow, verified: imageBudget.verified, check: current }));
+        await drain(); current(); budget.check(); imageBudget.check(); reader!.check(); return value;
       } catch (error) { throw latch(error); }
       finally {
         try { await drain(); } catch (error) { latch(error); }
@@ -122,6 +128,7 @@ async function captureOwned<T>(args: Args<T> | DiscoveredArgs<T>, logical: () =>
   finally {
     active = false;
     try { await reader?.close(); } catch (error) { latch(error); }
+    try { await rows?.drain(); } catch (error) { latch(error); }
     try { await reads?.drain(); } catch (error) { latch(error); }
     try { scope.cancel(); } catch (error) { latch(error); }
   }

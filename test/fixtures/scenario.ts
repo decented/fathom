@@ -27,16 +27,24 @@ export function scenario(extraDevices: Record<string, { key: DeviceKey; owner: P
   const isChild = (p: PersonName) => p === 'sam' || p === 'ada';
   const widest = (p: PersonName): TierName => (isChild(p) ? 'own' : 'family');
 
-  function fact(device: AnyDevice, owner: PersonName, tier: TierName, c: Omit<FactContent, 'v' | 'l'>): VerifiedEvent {
+  /** `l`: the fact's own Lamport value, where a device doesn't go by what it has seen. */
+  function fact(device: AnyDevice, owner: PersonName, tier: TierName, c: Omit<FactContent, 'v' | 'l'>, l?: string): VerifiedEvent {
     const k = keyOf(device);
     const counter = (counters.get(k.pubkey) ?? 0) + 1;
     counters.set(k.pubkey, counter);
-    const ev = fx.sealWith(k, owner, tier, { ...c, l: String(++lamport) }, counter);
+    const ev = fx.sealWith(k, owner, tier, { ...c, l: l ?? String(++lamport) }, counter);
     events.push(ev);
     const b = batched.get(k.pubkey) ?? { lastEnd: 0, n: 0, prev: null, ids: [] };
     b.ids.push(ev.id);
     batched.set(k.pubkey, b);
     return ev;
+  }
+
+  /** `count` facts of a device that nobody here holds: their counters and ids are used, so its next batch covers them, as a new device's packet has batches over facts it was not sent. */
+  function unheld(device: AnyDevice, count: number): void {
+    const k = keyOf(device), from = counters.get(k.pubkey) ?? 0, b = batched.get(k.pubkey) ?? { lastEnd: 0, n: 0, prev: null, ids: [] };
+    for (let i = 1; i <= count; i++) b.ids.push(k.pubkey.slice(0, 56) + (from + i).toString(16).padStart(8, '0'));
+    counters.set(k.pubkey, from + count); batched.set(k.pubkey, b);
   }
 
   /**
@@ -139,7 +147,18 @@ export function scenario(extraDevices: Record<string, { key: DeviceKey; owner: P
     keyFor: fx.keyFor,
     tierIndex: fx.tierIndex,
     records: fx.records,
+    removals: [],
   });
 
-  return { fx, events, fact, eventsWith, batch, closeBy, selfBind, bindChild, removeByIdentity, removeByDevice, standardFamily, input };
+  /** The Lamport clock goes on `by` further (or that much earlier) than it stands. */
+  const ahead = (by: number): void => void (lamport += by);
+
+  return { fx, events, fact, ahead, unheld, eventsWith, batch, closeBy, selfBind, bindChild, removeByIdentity, removeByDevice, standardFamily, input };
+}
+
+/** The next record version, signed by the managing guardian, lists `devices` for `who` too (spec 02 §2): only then are keys sent to them, or taken in from them (04 §5). */
+export function listDevices(s: Pick<ReturnType<typeof scenario>, 'fx'>, who: PersonName, ...devices: DeviceKey[]): void {
+  const { fx } = s, last = fx.recordEvents.at(-1)!, body = JSON.parse(last.content) as { version: number; devices: Record<string, string[]> }, person = fx.people[who].pubkey;
+  body.version += 1; body.devices[person] = [...(body.devices[person] ?? []), ...devices.map((d) => d.pubkey)];
+  fx.recordEvents.push(fx.signAs('mum', { kind: 4464, created_at: last.created_at + 1, tags: [], content: JSON.stringify(body) }));
 }

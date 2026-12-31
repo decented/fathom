@@ -2,12 +2,17 @@
   import { untrack } from 'svelte';
   import { page } from '$app/state';
   import { calendarBackTarget, withCalendarFrom } from '../calendar/navigation';
-  import { goto } from '$app/navigation';
+  import { beforeNavigate, goto } from '$app/navigation';
   import { HEX32 } from '../../core';
+  import ConfirmDialog from './ConfirmDialog.svelte';
   import EntryEditor from './EntryEditor.svelte';
+  import UnfinishedLine from './UnfinishedLine.svelte';
+  import { holdsFiles } from './drop';
+  import { guardLeave, type LeaveTo } from './leave';
   import { type EntryEditor as Editor, type EditorInit, initFromDraft, newEntryId, startEditor, storedEditInit } from './editor.svelte';
   import { liveSnapshot } from './live.svelte';
   import { shell } from '../shell/shell.svelte';
+  import { watchUnderWay } from '../shell/under-way';
   import { focusOnMount } from '../setup/focus';
   import { t } from '../t';
   import { guidanceContext } from '../../views/guidance';
@@ -48,6 +53,74 @@
     editor?.dispose();
     end?.();
     end = null;
+  });
+
+  // Leaving while something is recorded or made ready asks first (spec 07 §7, `leave.ts`). Every way out comes through here: a link, browser Back, Back on Android
+  // (shell/back-android.ts) and, with the browser's own question, closing the tab.
+  let asking = $state.raw<{ to: LeaveTo; recording: boolean; had: ReadonlySet<string> } | null>(null);
+  let keeping = $state(false);
+  beforeNavigate((navigation) => {
+    if (asking !== null) return navigation.cancel();
+    const next = guardLeave(editor, navigation);
+    if (next.act === 'go') return;
+    navigation.cancel();
+    if (next.act === 'ask' && editor !== null) asking = { to: next.to, recording: editor.recording !== null, had: new Set(editor.media.map((m) => m.ref.media_id)) };
+  });
+
+  function go(to: LeaveTo): void {
+    if (to.how === 'step') history.go(to.delta);
+    else if (to.how === 'load') location.assign(to.href);
+    else void goto(to.href, { replaceState: to.replace });
+  }
+
+  async function keepAndGo(): Promise<void> {
+    const mine = asking;
+    if (mine === null || editor === null || keeping) return;
+    keeping = true;
+    try {
+      const kept = await editor.keepUnfinished();
+      // The person chose to stay meanwhile, or the app locked.
+      if (asking !== mine || destroyed) return;
+      asking = null;
+      if (kept) go(mine.to);
+    } finally {
+      keeping = false;
+    }
+  }
+
+  function goWithout(): void {
+    const mine = asking;
+    if (mine === null) return;
+    asking = null;
+    editor?.dropUnfinished(mine.had);
+    go(mine.to);
+  }
+
+  // Photos are dropped anywhere on the page (spec 07 §5). A file dropped when none can be taken is refused here too, or the browser would open it in place of the editor.
+  let ownDrag = false; // a picture dragged from this page is already here
+  const takesDrop = (): boolean => editor !== null && !readOnly && asking === null && !ownDrag && editor.canDrop;
+  function dragOver(event: DragEvent): void {
+    if (event.dataTransfer === null || !holdsFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = takesDrop() ? 'copy' : 'none';
+  }
+  function dropped(event: DragEvent): void {
+    if (event.dataTransfer === null || !holdsFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    if (takesDrop()) void editor?.drop(Array.from(event.dataTransfer.files));
+    ownDrag = false;
+  }
+
+  // The lock waits for nothing, so a recording is finished into the draft shortly before it.
+  $effect(() => {
+    const open = editor;
+    if (open !== null) return shell.onLockSoon(() => void open.keepBeforeLock());
+  });
+
+  // Handing the device over is a press, so it can wait for a recording to be finished into the draft first (shell/HandoverDialog.svelte).
+  $effect(() => {
+    const open = editor;
+    if (open !== null) return watchUnderWay(() => open.underWay);
   });
 
   async function begin(s: NonNullable<typeof session>, snap: NonNullable<typeof live.value>): Promise<void> {
@@ -120,17 +193,24 @@
     editor?.dispose();
     end?.();
     end = null;
-    void goto(withCalendarFrom(`/log/${entry.id}?saved=1`, calendarBack));
+    // In the editor's place in the history: Back then goes to where the person was before writing, not to an empty new entry.
+    void goto(withCalendarFrom(`/log/${entry.id}?saved=1`, calendarBack), { replaceState: true });
+  }
+
+  // The draft is stored. The editor is still open, so a recording under way is asked about as on any other way out.
+  function later(): void {
+    void goto(withCalendarFrom('/log', calendarBack), { replaceState: true });
   }
 
   function discarded(): void {
     editor?.dispose();
     end?.();
     end = null;
-    void goto(back());
+    void goto(back(), { replaceState: true });
   }
 </script>
 
+<svelte:window ondragstart={() => (ownDrag = true)} ondragend={() => (ownDrag = false)} ondragover={dragOver} ondrop={dropped} />
 <svelte:head><title>{mode === 'new' ? t('session.begin') : t('entry.edit')}</title></svelte:head>
 
 {#if readOnly}
@@ -149,9 +229,16 @@
   <a href="/log">{t('common.back')}</a>
 {:else if editor}
   {#if lost > 0}<p class="notice" role="status">{t('log.draftMediaLost')}</p>{/if}
-  <EntryEditor {editor} onsaved={saved} ondiscarded={discarded} />
+  {#if mode === 'new' && draft === null && editor.step === 'write'}<UnfinishedLine besideLog />{/if}
+  <EntryEditor {editor} onsaved={saved} onlater={later} ondiscarded={discarded} />
 {:else}
   <p role="status">{t('common.loading')}</p>
+{/if}
+
+{#if asking}
+  <ConfirmDialog title={t(asking.recording ? 'editor.leaveRecordingTitle' : 'editor.leaveBusyTitle')} message={t(asking.recording ? 'editor.leaveRecordingBody' : 'editor.leaveBusyBody')}
+    cancelLabel={t('editor.leaveStay')} other={{ label: t('editor.leaveDiscard'), onpress: goWithout }} confirmLabel={keeping ? t('media.processing') : t('editor.leaveKeep')} busy={keeping}
+    onconfirm={() => void keepAndGo()} oncancel={() => (asking = null)} />
 {/if}
 
 <style>

@@ -1,5 +1,6 @@
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
+import { removalNamedDevices, removedHere } from '../bindings/signer-only';
 import { HEX64, utf8 } from '../bytes';
 import { type VerifiedEvent, verifySignedEvent } from '../events/event';
 import type { DeviceKey } from '../events/fact-event';
@@ -37,7 +38,13 @@ export interface RecordFanoutDeps {
   notifyOutbox(): void;
 }
 
-export function recordFanoutGuard(deps: Pick<RecordFanoutDeps, 'snapshot' | 'person' | 'device' | 'open' | 'writable' | 'scope'>, expectedRecord: string): { record: Snapshot['ledger']['record']; recipients: Recipient[]; senderBinding: string; waiting: number } {
+/**
+ * `recipients`: whose authority this device can prove. `listed`: guardians' devices that get the record, and nothing else, because the accepted record lists them, though their binding can't be
+ * read here (spec 05 §5): a restored device lacks the key to the other guardian's family tier, where that binding is, and the other device only gives that key to a device its record lists, so
+ * without this neither could go first. The list keeps removed devices too (01 §3), and a removal is under the same unreadable tier, so a guardian counts only when exactly one listed device is
+ * left after those known here to be removed: with more, nothing here tells a removed one from the one in use, and none gets anything.
+ */
+export function recordFanoutGuard(deps: Pick<RecordFanoutDeps, 'snapshot' | 'person' | 'device' | 'open' | 'writable' | 'scope'>, expectedRecord: string): { record: Snapshot['ledger']['record']; recipients: Recipient[]; listed: Recipient[]; senderBinding: string; waiting: number } {
   if (!deps.open()) fail('closed');
   if (!deps.writable()) fail('not-writer');
   if (deps.scope.signal.aborted) fail('aborted');
@@ -52,24 +59,31 @@ export function recordFanoutGuard(deps: Pick<RecordFanoutDeps, 'snapshot' | 'per
   const identities = new Set([...record.guardians, ...record.children].map((person) => person.pubkey));
   const childIdentities = new Set(record.children.map((person) => person.pubkey));
   if (identities.has(deps.device.pubkey) || record.guardians.some((person) => childIdentities.has(person.pubkey))) fail('ambiguous-recipient-role');
-  const recipients = new Map<string, Recipient>(), waiting = new Set<string>();
+  const recipients = new Map<string, Recipient>(), waiting = new Set<string>(), removing = removalNamedDevices(snap.ledger);
   for (const person of record.guardians) recipients.set(person.pubkey, { role: 'guardian-identity', key: person.pubkey, binding: null });
   for (const person of [...record.guardians, ...record.children]) for (const key of record.devices[person.pubkey] ?? []) {
     if (identities.has(key)) fail('ambiguous-recipient-role');
-    if (snap.ledger.conflicts.has(key)) continue;
+    if (snap.ledger.conflicts.has(key) || removing.has(key)) continue;
     const binding = snap.ledger.devices.get(key);
     if (!binding) { waiting.add(key); continue; }
-    if (binding.person !== person.pubkey || binding.cut !== null || binding.cuts.length) continue;
+    if (binding.person !== person.pubkey) continue;
     recipients.set(key, { role: 'device', key, binding: binding.bindingFactId });
   }
-  return { record, recipients: [...recipients.values()].sort((a, b) => compare(a.key, b.key)), senderBinding: sender.bindingFactId, waiting: waiting.size };
+  const listed: Recipient[] = [];
+  for (const { pubkey } of record.guardians) {
+    if (pubkey === deps.person) continue;
+    const left = [...new Set(record.devices[pubkey] ?? [])].filter((key) => !removedHere(snap.ledger, key));
+    // A key listed for two people is nobody's for this.
+    if (left.length === 1 && waiting.has(left[0]!) && Object.entries(record.devices).every(([who, keys]) => who === pubkey || !keys.includes(left[0]!))) listed.push({ role: 'listed-device', key: left[0]!, binding: null });
+  }
+  return { record, listed: listed.sort((a, b) => compare(a.key, b.key)), recipients: [...recipients.values()].sort((a, b) => compare(a.key, b.key)), senderBinding: sender.bindingFactId, waiting: waiting.size };
 }
 
 export async function stageRecordFanout(deps: RecordFanoutDeps, options: { expectedRecord: string; maxWraps: number }): Promise<RecordFanoutResult> {
   const { scope } = deps;
   const guard = () => recordFanoutGuard(deps, options.expectedRecord);
   try {
-    const authorityKey = (value: ReturnType<typeof guard>) => JSON.stringify([value.record.eventId, value.senderBinding, value.recipients, value.waiting]);
+    const authorityKey = (value: ReturnType<typeof guard>) => JSON.stringify([value.record.eventId, value.senderBinding, value.recipients, value.listed, value.waiting]);
     const initial = guard(), basis = authorityKey(initial);
     assertRecordSender(deps.device);
     const check = (): void => { if (authorityKey(guard()) !== basis) fail('invalid-local-state'); };
@@ -92,7 +106,7 @@ export async function stageRecordFanout(deps: RecordFanoutDeps, options: { expec
       const missing: { recipient: Recipient; tuple: Tuple; name: string }[] = [];
       let existing = 0;
       const existingIds: string[] = [];
-      for (const recipient of initial.recipients) {
+      for (const recipient of [...initial.recipients, ...initial.listed]) {
         const tuple: Tuple = ['family-record', 1, initial.record.familyId, source.id, deps.person, deps.device.pubkey, recipient.role, recipient.key];
         const name = intentNameOf(key, tuple), value = await scope.wait(() => deps.store.meta(name)); check();
         if (value === null) { missing.push({ recipient, tuple, name }); continue; }

@@ -172,7 +172,7 @@ test('a community event is read-only text, can be copied to the family calendar,
     await expect(page.locator('#event-location')).toHaveValue('Riverside Pool');
     await expect(page.getByLabel('Keep the original', { exact: false })).toHaveCount(0);
     await page.getByRole('button', { name: 'Save event', exact: true }).click();
-    await page.getByRole('dialog').getByRole('button', { name: 'Create audience' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Continue', exact: true }).click();
     await expect(page.getByRole('heading', { level: 1, name: 'Swim gala' })).toBeVisible();
     await expect(page.getByText('The community changed this event.')).toHaveCount(0);
     const family = new URL(page.url()).pathname;

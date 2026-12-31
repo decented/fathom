@@ -1,13 +1,18 @@
 <script lang="ts">
+  import PartFailed from '$lib/ui/shell/PartFailed.svelte';
   import { onMount } from 'svelte';
   import { t } from '$lib/ui/t';
   import { focusOnMount } from '$lib/ui/setup/focus';
   import RemovedNotice from '$lib/ui/setup/RemovedNotice.svelte';
   import TrialNotice from '$lib/ui/android/TrialNotice.svelte';
   import { canScanSetupCode } from '$lib/ui/setup/device-info';
+  import { shell } from '$lib/ui/shell/shell.svelte';
 
   // The welcome screen (spec 15 §2): new setup, another device, restore, invitation and a child's device. Web and Android accept the existing invitation
   // paste route (M4 task 11c); desktop keeps its browser notice. A child's device is set up from a guardian's code (M4 task 10).
+
+  // A person can come back here in the middle of a set-up: what is not finished is offered here as it is on the picker (spec 01 §4 "Resuming, in detail").
+  const unfinished = $derived(shell.snap.unfinished);
 
   let welcome: HTMLElement;
   let shortcut: HTMLDivElement;
@@ -70,7 +75,20 @@
   <p>{t('setup.welcome.line1')}</p>
   <p>{t('setup.welcome.line2')}</p>
   <p>{t('setup.welcome.line3')}</p>
+  <p>{t('setup.welcome.signet')}</p>
   {#if import.meta.env.VITE_FATHOM_TARGET === 'android'}<TrialNotice /><TrialNotice kind="signers" />{/if}
+
+  {#if unfinished.length > 0}
+    <div class="unfinished">
+      {#await import('$lib/ui/setup/UnfinishedSetups.svelte')}
+        <p role="status">{t('common.loading')}</p>
+      {:then panel}
+        <panel.default setups={unfinished} />
+      {:catch}
+        <PartFailed />
+      {/await}
+    </div>
+  {/if}
 
   <h2 class="visually-hidden">{t('setup.choices.label')}</h2>
   <ul id="setup-choices" class="choices">
@@ -101,6 +119,7 @@
     max-width: 100%;
   }
   .primary { scroll-margin-top: .5rem; }
+  .unfinished { margin-bottom: 1.5rem; }
 
   .device-choice { scroll-margin-top: var(--ring-room); }
   #add-device-help {

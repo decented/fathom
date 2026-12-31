@@ -86,7 +86,7 @@ async function classifyOwned<T>(capture: DeviceSetupRemovalCapture, work: (rows:
     for (const source of ['events', 'parked'] as const) for (const cell of stores[source]!) {
       current(); await capture.visit(); current(); const row = cell.value as Record<string, unknown>, wire = row.wire;
       if (typeof wire !== 'string') held('invalid-image'); capture.charge(wireBytes(wire)); current();
-      const event = verifySignedEvent(parseWire(wire)); current();
+      const event = verifySignedEvent(parseWire(wire), capture.verified); current();
       if (!event || event.id !== row.id || event.pubkey !== row.author || wireJson(event) !== wire) held('invalid-image');
       deepFreeze(event);
       const tags = event.kind === 4460 ? readFactTags(event) : null;

@@ -10,7 +10,8 @@
   // Remove a child's profile from this device (spec 02 §4, 15 §3): the guardian confirms, the child's closing batch is asked for first, the device removal is
   // written at that batch and the profile is destroyed. If the closing batch cannot be had, "Remove anyway" drops what the child wrote after their last
   // batch, and is offered only then.
-  let { profile }: { profile: ProfileRow } = $props();
+  // `device`: the profile's device by name, for a child with more than one profile here.
+  let { profile, device = null }: { profile: ProfileRow; device?: string | null } = $props();
 
   const under = $derived(familyHost.removing.includes(profile.id));
   let problem = $state<MessageId | null>(null);
@@ -32,6 +33,6 @@
 {#if under}
   <FlowStatus id={removeId(profile.id)} ondrop={() => void start(true)} />
 {:else}
-  <button type="button" class="danger" aria-disabled={busy} onclick={() => void start(false)}>{t('family.removeProfile', { name: profile.name })}</button>
+  <button type="button" class="danger" aria-disabled={busy} onclick={() => void start(false)}>{device === null ? t('family.removeProfile', { name: profile.name }) : t('family.removeProfileOn', { name: profile.name, device })}</button>
 {/if}
 {#if shown}<p class="problem" role="alert">{t(shown)}</p>{/if}

@@ -11,16 +11,16 @@ const s = scenario();
 let snapshot: Snapshot;
 beforeAll(async () => {
   s.standardFamily();
-  snapshot = (await rebuild({ events: s.events, seedRecords: s.fx.recordEvents, anchor: s.fx.people.mum.pubkey, familyId: s.fx.familyId,
+  snapshot = (await rebuild({ removals: [], events: s.events, seedRecords: s.fx.recordEvents, anchor: s.fx.people.mum.pubkey, familyId: s.fx.familyId,
     keys: async () => ({ keyFor: s.fx.keyFor, tierIndex: s.fx.tierIndex }), caches: { verify: new Set(), open: new Map() } }))!;
 });
 function harness() {
   let open = true, writable = true, now = 1_800_000_000.9, current: Snapshot | null = snapshot;
   let configuration: OutboxConfiguration = { mode: 2, revision: 'record-1', invalid: [], relays: [{ id: ENDPOINT, url: ENDPOINT, aliases: [ENDPOINT] }], media: [] };
-  let barrier: Promise<void> = Promise.resolve();
+  let barrier: Promise<void> = Promise.resolve(), restoring = false, before: readonly string[] = [];
   const auth = createDeviceAuth({ device: s.fx.devices.mumPhone, person: s.fx.people.mum.pubkey, open: () => open, writable: () => writable,
-    snapshot: () => current, configuration: () => configuration, nowSec: () => now, locked: async (fn) => { await barrier; return fn(); } });
-  return { auth, setOpen: (v: boolean) => { open = v; }, setWritable: (v: boolean) => { writable = v; }, setNow: (v: number) => { now = v; },
+    snapshot: () => current, configuration: () => configuration, nowSec: () => now, restoring: () => restoring, before: () => before, locked: async (fn) => { await barrier; return fn(); } });
+  return { auth, setOpen: (v: boolean) => { open = v; }, setWritable: (v: boolean) => { writable = v; }, setNow: (v: number) => { now = v; }, setBefore: (v: readonly string[]) => { before = v; }, setRestoring: (v: boolean) => { restoring = v; },
     setSnapshot: (v: Snapshot | null) => { current = v; }, setConfig: (v: OutboxConfiguration) => { configuration = v; },
     block: () => { let release!: () => void; barrier = new Promise<void>((done) => { release = done; }); return release; }, configuration };
 }
@@ -59,6 +59,21 @@ describe('device-only relay authentication', () => {
     expect(await h.auth({ ...input(), endpoint: OLD }, signal)).toEqual({ kind: 'unavailable', reason: 'unconfigured-relay' });
   });
 
+  // Spec 05 §1 "Sync turned off, and on again".
+  it('answers with sync off for a look alone, and only on the relays of the last version with sync on', async () => {
+    const h = harness(), signal = new AbortController().signal, off: OutboxConfiguration = { mode: 1, revision: 'record-2', invalid: [], relays: [], media: [] }, refused = { kind: 'unavailable', reason: 'unconfigured-relay' };
+    h.setConfig(off); h.setBefore([ENDPOINT]);
+    expect((await h.auth({ ...input(), looking: true }, signal)).kind).toBe('signed');
+    expect(await h.auth(input(), signal)).toEqual(refused);
+    expect(await h.auth({ ...input(), reading: true }, signal)).toEqual(refused);
+    expect(await h.auth({ ...input(), endpoint: 'wss://other.example', looking: true }, signal)).toEqual(refused);
+    // Sync was never on: there is no such relay.
+    h.setBefore([]); expect(await h.auth({ ...input(), looking: true }, signal)).toEqual(refused);
+    // With sync on it widens nothing.
+    h.setConfig({ ...h.configuration, relays: [] }); h.setBefore([ENDPOINT]);
+    expect(await h.auth({ ...input(), looking: true }, signal)).toEqual(refused);
+  });
+
   it('rechecks cancellation, close, writer and configuration after waiting for the writer lock', async () => {
     for (const change of ['cancel', 'close', 'writer', 'revision'] as const) {
       const h = harness(), release = h.block(), cancellation = new AbortController();
@@ -92,6 +107,41 @@ describe('device-only relay authentication', () => {
       const h = harness(); h.setSnapshot(value);
       expect(await h.auth(input(), new AbortController().signal)).toEqual({ kind: 'unavailable', reason: 'unbound-device' });
     }
+  });
+
+  // Spec 05 §6: the one unbound device that answers, a restored one reading the relays before its recovery.
+  const unbound = (): Snapshot => ({ ...snapshot, ledger: { ...snapshot.ledger, devices: new Map([...snapshot.ledger.devices].filter(([d]) => d !== s.fx.devices.mumPhone.pubkey)) } });
+  it('answers for an unbound device only on the read of a restore that is finishing, with the device key', async () => {
+    const h = harness(), signal = new AbortController().signal;
+    h.setSnapshot(unbound());
+    h.setRestoring(true);
+    const result = await h.auth({ ...input(), reading: true }, signal);
+    expect(result.kind).toBe('signed');
+    if (result.kind === 'signed') expect(verifySignedEvent(parseWire(result.eventWire))).toMatchObject({ pubkey: s.fx.devices.mumPhone.pubkey, kind: 22242, tags: [['relay', ENDPOINT], ['challenge', input().challenge]] });
+    // Anything that is not that read (a send, a repair, an upload's relay), and any time but a restore's.
+    expect(await h.auth(input(), signal)).toEqual({ kind: 'unavailable', reason: 'unbound-device' });
+    h.setRestoring(false);
+    expect(await h.auth({ ...input(), reading: true }, signal)).toEqual({ kind: 'unavailable', reason: 'unbound-device' });
+  });
+
+  it('refuses every other unbound device on that read: removed, conflicted, another person\'s, no member, and a relay the record does not name', async () => {
+    const device = s.fx.devices.mumPhone.pubkey, binding = snapshot.ledger.devices.get(device)!, bare = unbound(), signal = new AbortController().signal, OLD = 'wss://old.example';
+    const old = { id: OLD, url: OLD, aliases: [OLD] };
+    const h = harness();
+    h.setRestoring(true);
+    for (const value of [null, { ...snapshot, ledger: { ...snapshot.ledger, devices: new Map([[device, { ...binding, cut: '1' }]]) } },
+      { ...snapshot, ledger: { ...snapshot.ledger, devices: new Map([[device, { ...binding, person: s.fx.people.dad.pubkey }]]) } },
+      { ...bare, ledger: { ...bare.ledger, conflicts: new Set([device]) } },
+      { ...bare, ledger: { ...bare.ledger, record: { ...bare.ledger.record, guardians: [], children: [] } } }]) {
+      h.setSnapshot(value);
+      expect(await h.auth({ ...input(), reading: true }, signal)).toEqual({ kind: 'unavailable', reason: 'unbound-device' });
+    }
+    h.setSnapshot(bare);
+    // A relay a storage change left is answered by a bound device only (05 §1).
+    h.setConfig({ ...h.configuration, previous: [old] });
+    expect(await h.auth({ ...input(), endpoint: OLD, reading: true }, signal)).toEqual({ kind: 'unavailable', reason: 'unbound-device' });
+    h.setConfig({ ...h.configuration, mode: 1, relays: [], previous: [old], transitions: [{ record: 'ab'.repeat(32), relays: [OLD] }], farewell: true });
+    expect(await h.auth({ ...input(), endpoint: OLD, reading: true }, signal)).toEqual({ kind: 'unavailable', reason: 'unbound-device' });
   });
 
   it('bounds challenges and refuses invalid host time without accepting caller templates or timestamps', async () => {

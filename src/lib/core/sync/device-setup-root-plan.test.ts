@@ -135,7 +135,8 @@ describe('private ordinary historical-root declaration proposal', () => {
     const before = foldedConfigs(h.core.snapshot()!).get(h.v.vaultId) as Record<string, unknown>;
     const declaration = h.own().declaration!;
     expect(declaration.item).toBe(ITEM); expect(Object.keys(declaration.set)).toEqual(['roots']);
-    expect(declaration.set.roots).toEqual({ ...(before.roots as object), [OLD_FP]: {} });
+    // The successor's note is a copy here, so it says whose that root is (04 §6 "A copied note").
+    expect(declaration.set.roots).toEqual({ ...(before.roots as object), [successorFp]: { current: true, n: 3, created: 'old date', by: [h.s.fx.devices.mumPhone.pubkey] }, [OLD_FP]: {} });
     expect(before.roots).not.toHaveProperty(OLD_FP);
     const saved = await h.core.saveMany(h.requests()); expect(saved.ok, JSON.stringify(saved)).toBe(true);
     const after = foldedConfigs(h.core.snapshot()!).get(h.v.vaultId) as Record<string, unknown>;
@@ -161,10 +162,16 @@ describe('private ordinary historical-root declaration proposal', () => {
   it.each([
     { roots: { invalid: {} } },
     { roots: { [OLD_FP + '\n']: {} } },
-    { roots: { [OLD_FP]: { current: true } } },
+    { roots: { [OLD_FP]: { current: 'true', n: 2 } } },
   ])('refuses malformed winning config even when a safe losing item exists', async config => {
     const h = await harness({ config, secondConfig: { roots: {} } });
     expect(() => h.plan()).toThrow(expect.objectContaining({ reason: 'invalid-local-state' }));
+  });
+
+  // Spec 04 §6 "Which root notes count": such a note is none, and holds nothing else up.
+  it.each([{ current: true }, { current: true, n: 0 }, { current: true, n: 1.5 }, { current: true, n: Number.MAX_SAFE_INTEGER + 1 }])('passes over the note of a root whose number none can have (%j)', async note => {
+    const h = await harness({ config: { roots: { [OLD_FP]: note } } }), plan = h.own();
+    expect([plan.currentRoot, plan.roots.includes(OLD_FP)]).toEqual([rootFingerprint(h.v.root), true]);
   });
 
   it('refuses a newline in a selected explicit epoch fingerprint', async () => {

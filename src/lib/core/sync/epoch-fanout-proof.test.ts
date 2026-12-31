@@ -30,6 +30,8 @@ function nextRecord(s: Scenario, change: (body: Record<string, unknown>) => void
   body.version = (body.version as number) + 1; change(body);
   s.fx.recordEvents.push(s.fx.signAs('mum', { kind: 4464, created_at: last.created_at + 1, tags: [], content: JSON.stringify(body) }));
 }
+/** The next record version lists `device` for `person` too. */
+const lists = (s: ReturnType<typeof scenario>, person: string, device: string): void => { nextRecord(s, body => { const devices = body.devices as Record<string, string[]>; devices[person] = [...(devices[person] ?? []), device]; }); };
 async function setup(s = scenario(), includeRecipientKey = true) {
   if (!s.events.length) s.standardFamily();
   const store = memoryKeyStore(), own = s.fx.vaults.mum, other = s.fx.vaults.dad;
@@ -42,7 +44,7 @@ async function setup(s = scenario(), includeRecipientKey = true) {
   if (includeRecipientKey) await addRecipientKey();
   const record = parseFamilyRecord(s.fx.recordEvents.at(-1)!)!;
   const actual = await loadKeyRing({ records: [], keyStore: store, record, vaultConfigs: new Map(), recipientPerson: own.owner });
-  const snapshot = (await rebuild({ events: s.events, seedRecords: s.fx.recordEvents, anchor: own.owner, familyId: s.fx.familyId,
+  const snapshot = (await rebuild({ removals: [], events: s.events, seedRecords: s.fx.recordEvents, anchor: own.owner, familyId: s.fx.familyId,
     keys: async () => actual, caches: caches() }))!;
   const scope = new OpeningScope(), check = () => scope.check(), reads = new EpochProtectedReads(store, scope, check);
   cleanups.push(async () => { scope.cancel(); actual.close(); await reads.drain(); });
@@ -95,7 +97,7 @@ describe('private owner-family epoch disclosure readiness', () => {
 
   it('leaves out a device an accepted removal names before its batch makes it take effect, and before any rotation answers it (04 §6, M4 task 10)', async () => {
     const dad = extra('proof-removal-pending'), s = scenario({ dad: { key: dad, owner: 'dad' } });
-    s.standardFamily(); bind(s, 'dad', dad.pubkey);
+    s.standardFamily(); bind(s, 'dad', dad.pubkey); lists(s, s.fx.people.dad.pubkey, dad.pubkey);
     const before = await setup(s);
     expect(before.targets.recipients.map(target => target.device)).toContain(dad.pubkey);
     // Dad's phone writes the removal; no batch carries it yet, so the ledger still shows the device bound.
@@ -107,12 +109,21 @@ describe('private owner-family epoch disclosure readiness', () => {
     await after.run();
   });
 
-  it('includes actual accepted unlisted devices, excludes own-person devices, and sorts independently of directory order', async () => {
+  it('includes every listed, bound device, excludes own-person devices, and sorts independently of directory order', async () => {
     const dad = extra('proof-extra-dad'), mum = extra('proof-extra-mum'), s = scenario({ dad: { key: dad, owner: 'dad' }, mum: { key: mum, owner: 'mum' } });
-    s.standardFamily(); bind(s, 'dad', dad.pubkey); bind(s, 'mum', mum.pubkey);
+    s.standardFamily(); bind(s, 'dad', dad.pubkey); bind(s, 'mum', mum.pubkey); lists(s, s.fx.people.dad.pubkey, dad.pubkey);
     const h = await setup(s), recipients = h.targets.recipients;
     expect(recipients.map(target => target.device)).toEqual([dad.pubkey, s.fx.devices.dadPhone.pubkey].sort());
     expect(recipients.some(target => target.device === mum.pubkey)).toBe(false); await h.run();
+  });
+
+  it('leaves out a bound, live device the record does not list for its person, or lists for someone else (04 §5)', async () => {
+    const one = extra('proof-unlisted'), two = extra('proof-elsewhere'), s = scenario({ one: { key: one, owner: 'dad' }, two: { key: two, owner: 'dad' } });
+    s.standardFamily(); bind(s, 'dad', one.pubkey); bind(s, 'dad', two.pubkey); lists(s, s.fx.people.mum.pubkey, two.pubkey);
+    const h = await setup(s);
+    for (const device of [one, two]) expect(h.snapshot.ledger.devices.get(device.pubkey)).toMatchObject({ person: s.fx.people.dad.pubkey, cut: null });
+    expect(h.targets.recipients.map(target => target.device)).toEqual([s.fx.devices.dadPhone.pubkey]);
+    await h.run();
   });
 
   describe('attested devices of another guardian (the two-step join, M4 task 11c)', () => {
@@ -189,13 +200,13 @@ describe('private owner-family epoch disclosure readiness', () => {
 
   it('counts directory-only hints once as waiting and never grants them recipient authority', async () => {
     const s = scenario(), hint = extra('proof-unbound').pubkey; s.standardFamily();
-    nextRecord(s, body => { body.devices = { [s.fx.people.dad.pubkey]: [hint, hint], [s.fx.people.sam.pubkey]: [extra('proof-child-hint').pubkey] }; });
+    nextRecord(s, body => { body.devices = { [s.fx.people.mum.pubkey]: [s.fx.devices.mumPhone.pubkey], [s.fx.people.dad.pubkey]: [s.fx.devices.dadPhone.pubkey, hint, hint], [s.fx.people.sam.pubkey]: [extra('proof-child-hint').pubkey] }; });
     const h = await setup(s); expect(h.targets.waitingForBindings).toBe(1 + childWaiting(h.snapshot)); expect(h.targets.recipients.map(target => target.device)).toEqual([s.fx.devices.dadPhone.pubkey]); await h.run();
   });
 
   it('does not turn a known wrong-person directory entry into a target or waiting binding', async () => {
     const s = scenario(); s.standardFamily();
-    nextRecord(s, body => { body.devices = { [s.fx.people.dad.pubkey]: [s.fx.devices.mumPhone.pubkey] }; });
+    nextRecord(s, body => { body.devices = { [s.fx.people.mum.pubkey]: [s.fx.devices.mumPhone.pubkey], [s.fx.people.dad.pubkey]: [s.fx.devices.dadPhone.pubkey, s.fx.devices.mumPhone.pubkey] }; });
     const h = await setup(s); expect(h.targets.waitingForBindings).toBe(0); expect(h.targets.recipients).toHaveLength(1); await h.run();
   });
 
@@ -205,8 +216,8 @@ describe('private owner-family epoch disclosure readiness', () => {
     expect(h.snapshot.ledger.devices.has(h.s.fx.devices.dadPhone.pubkey)).toBe(false);
   });
 
-  it('refuses a newly held accepted unlisted target instead of silently extending the frozen target set', async () => {
-    const device = extra('proof-late-target'), s = scenario({ device: { key: device, owner: 'dad' } }); s.standardFamily();
+  it('refuses a newly held accepted listed target instead of silently extending the frozen target set', async () => {
+    const device = extra('proof-late-target'), s = scenario({ device: { key: device, owner: 'dad' } }); s.standardFamily(); lists(s, s.fx.people.dad.pubkey, device.pubkey);
     const h = await setup(s); bind(s, 'dad', device.pubkey); await expect(h.run()).rejects.toEqual(reason('state-not-ready'));
   });
 
@@ -229,7 +240,7 @@ describe('private owner-family epoch disclosure readiness', () => {
   });
 
   it('refuses a newly held cross-person conflict instead of omitting its previously accepted target', async () => {
-    const s = scenario(), device = extra('proof-conflicted-target'); s.standardFamily(); bind(s, 'dad', device.pubkey);
+    const s = scenario(), device = extra('proof-conflicted-target'); s.standardFamily(); bind(s, 'dad', device.pubkey); lists(s, s.fx.people.dad.pubkey, device.pubkey);
     const h = await setup(s); expect(h.targets.recipients.some(target => target.device === device.pubkey)).toBe(true);
     bind(s, 'mum', device.pubkey); await expect(h.run()).rejects.toEqual(reason('state-not-ready'));
     expect(h.snapshot.ledger.conflicts.has(device.pubkey)).toBe(false);
@@ -237,15 +248,15 @@ describe('private owner-family epoch disclosure readiness', () => {
 
   it('excludes already accepted cross-person conflicts without reviving a directory-only hint', async () => {
     const s = scenario(), device = extra('proof-existing-conflict'); s.standardFamily(); bind(s, 'dad', device.pubkey); bind(s, 'mum', device.pubkey);
-    nextRecord(s, body => { body.devices = { [s.fx.people.dad.pubkey]: [device.pubkey] }; });
+    nextRecord(s, body => { body.devices = { [s.fx.people.mum.pubkey]: [s.fx.devices.mumPhone.pubkey], [s.fx.people.dad.pubkey]: [device.pubkey] }; });
     const h = await setup(s); expect(h.snapshot.ledger.conflicts.has(device.pubkey)).toBe(true);
     expect(h.targets.recipients.some(target => target.device === device.pubkey)).toBe(false); expect(h.targets.waitingForBindings).toBe(0); await h.run();
   });
 
-  it('refuses the 257th actual eligible recipient before fresh protected reads', async () => {
+  it('leaves out 256 bound devices the record doesn\'t list, and they don\'t use up the room for the listed one', async () => {
     const s = scenario(); s.standardFamily();
     for (let index = 0; index < 256; index++) bind(s, 'dad', extra(`proof-recipient-limit-${index}`).pubkey);
-    await expect(setup(s)).rejects.toEqual(reason('scope-too-large'));
+    const h = await setup(s); expect(h.targets.recipients.map(target => target.device)).toEqual([s.fx.devices.dadPhone.pubkey]); await h.run();
   });
 
   it('refuses a held changed vault configuration without adopting the private model', async () => {

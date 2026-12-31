@@ -22,7 +22,7 @@ function memberRow(page: Page, name: string): Locator {
 
 function colourControl(page: Page, row: Locator): Locator {
   return new URL(page.url()).pathname === '/settings/me'
-    ? row.getByRole('button', { name: 'Your colour', exact: true })
+    ? row.getByRole('button', { name: 'Name and colour', exact: true })
     : row.getByRole('button', { name: /^Edit .*name and colour$/ });
 }
 
@@ -187,6 +187,69 @@ test('the Family panel previews a duplicate colour, confirms the signed change a
   await expect(page.locator('.frame')).toHaveAttribute('data-colour', 'blue');
   await openMe(page);
   await expect(page.getByText('Alex looks after colours.', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Your colour', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Name and colour', exact: true })).toHaveCount(0);
   await expect(page.getByRole('radio', { name: 'Blue', exact: true })).toHaveCount(0);
+});
+
+test('a profile left by an add that was not finished stands beside the child\'s own in the picker and in Settings, told apart in each', async ({ page }) => {
+  test.setTimeout(120_000);
+  await firstRun(page, { name: 'Alex', family: true });
+  await addChildWithProfile(page, { name: 'Sam', birth: '2017-04' });
+  await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((done, fail) => { const q = indexedDB.open('fathom-device'); q.onsuccess = () => done(q.result); q.onerror = () => fail(q.error); });
+    const tx = db.transaction('profiles', 'readwrite'), all = tx.objectStore('profiles');
+    all.getAll().onsuccess = (e) => { for (const row of (e.target as IDBRequest<{ role: string }[]>).result) if (row.role === 'child') all.put({ ...row, id: 'cd'.repeat(16), device: 'ab'.repeat(32), unlisted: true }); };
+    await new Promise<void>((done, fail) => { tx.oncomplete = () => done(); tx.onerror = () => fail(tx.error); });
+    db.close();
+  });
+  await page.reload();
+  const sams = page.getByRole('main').getByRole('listitem').filter({ has: page.getByRole('button', { name: /^Sam/ }) });
+  await expect(sams).toHaveCount(2);
+  const left = sams.filter({ hasText: "The family doesn't have this profile." });
+  await expect(left).toHaveCount(1);
+  await expect(left.getByRole('button', { name: /^Sam\s+Not in the family/ })).toBeVisible();
+  await expect(sams.filter({ hasText: "Sam's Fathom has their own day" })).toHaveCount(1);
+  await expectNoSeriousViolations(page, 'the picker with an unfinished profile');
+  await page.getByRole('button', { name: /^Alex/ }).first().click();
+  await page.locator('#lock-secret').fill('123456');
+  await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+  await openFamily(page);
+  const members = page.locator('section[aria-labelledby="members-h"]');
+  await expect(members.getByText("The family doesn't have this profile of Sam's.")).toHaveCount(1);
+  await expect(members.getByText('Sam has a profile on this device.')).toHaveCount(1);
+  await expect(members.getByRole('button', { name: "Remove Sam's profile from this device" })).toHaveCount(2);
+});
+
+test('a profile left by an add that was not finished is listed as one, and is deleted only after a yes that says so', async ({ page }) => {
+  test.setTimeout(120_000);
+  await firstRun(page, { name: 'Alex', family: true });
+  await addChildWithProfile(page, { name: 'Sam', birth: '2017-04' });
+  // The state such an add leaves: a child profile whose device the family knows nothing of.
+  await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((done, fail) => { const q = indexedDB.open('fathom-device'); q.onsuccess = () => done(q.result); q.onerror = () => fail(q.error); });
+    const tx = db.transaction('profiles', 'readwrite'), all = tx.objectStore('profiles');
+    all.getAll().onsuccess = (e) => { for (const row of (e.target as IDBRequest<{ role: string; device: string }[]>).result) if (row.role === 'child') all.put({ ...row, device: 'ab'.repeat(32), unlisted: true }); };
+    await new Promise<void>((done, fail) => { tx.oncomplete = () => done(); tx.onerror = () => fail(tx.error); });
+    db.close();
+  });
+  await page.reload();
+  const pick = page.getByRole('button', { name: /^Alex/ }).first();
+  await expect(pick.or(page.locator('#lock-secret')).first()).toBeVisible();
+  if (await pick.isVisible()) await pick.click();
+  await page.locator('#lock-secret').fill('123456');
+  await page.getByRole('button', { name: 'Unlock', exact: true }).click();
+  await openFamily(page);
+  const left = page.locator('section[aria-labelledby="members-h"] li').filter({ hasText: "The family doesn't have this profile of Sam's." });
+  await expect(left).toHaveCount(1);
+  await expect(page.getByText('Sam has a profile on this device.')).toHaveCount(0);
+  const remove = left.getByRole('button', { name: "Remove Sam's profile from this device" });
+  await remove.click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toContainText('what is written in it may be only on this device');
+  await expectNoSeriousViolations(page, 'removing an unfinished add');
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(left).toHaveCount(1);
+  await remove.click();
+  await dialog.getByRole('button', { name: 'Remove the profile', exact: true }).click();
+  await expect(left).toHaveCount(0);
 });

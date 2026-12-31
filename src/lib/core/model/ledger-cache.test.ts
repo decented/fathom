@@ -36,14 +36,16 @@ describe('ledger caches (spec 05 §4)', () => {
     spy.mockClear();
     const second = buildLedger(input, { verifyCache, openCache });
     expect(spy.mock.calls.length).toBe(0);
-    expect(second).toEqual({ ...first, chainFor: second.chainFor, deviceFactSeen: second.deviceFactSeen, identityCuts: second.identityCuts, selfBindAnchor: second.selfBindAnchor, sequenceTail: second.sequenceTail, heldFacts: second.heldFacts });
+    expect(second).toEqual({ ...first, chainFor: second.chainFor, deviceFactSeen: second.deviceFactSeen, identityCuts: second.identityCuts, selfBindAnchor: second.selfBindAnchor, sequenceTail: second.sequenceTail, heldFacts: second.heldFacts, unopened: second.unopened, unopenedEpochs: second.unopenedEpochs });
     const dev = s.fx.devices.samPhone.pubkey;
     expect(second.chainFor(dev, s.fx.people.sam.pubkey)).toEqual(first.chainFor(dev, s.fx.people.sam.pubkey));
     expect(second.heldFacts(dev)).toEqual(first.heldFacts(dev));
+    const tier = s.fx.vaults.sam.tiers.own!;
+    expect([second.unopened(tier), first.unopened(tier)]).toEqual([new Set(), new Set()]);
 
     // And the same as a build with no caches at all.
     const bare = buildLedger(input);
-    expect(bare).toEqual({ ...first, chainFor: bare.chainFor, deviceFactSeen: bare.deviceFactSeen, identityCuts: bare.identityCuts, selfBindAnchor: bare.selfBindAnchor, sequenceTail: bare.sequenceTail, heldFacts: bare.heldFacts });
+    expect(bare).toEqual({ ...first, chainFor: bare.chainFor, deviceFactSeen: bare.deviceFactSeen, identityCuts: bare.identityCuts, selfBindAnchor: bare.selfBindAnchor, sequenceTail: bare.sequenceTail, heldFacts: bare.heldFacts, unopened: bare.unopened, unopenedEpochs: bare.unopenedEpochs });
   });
 
   it('only ok open results are cached', () => {

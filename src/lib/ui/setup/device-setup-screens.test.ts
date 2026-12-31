@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { render } from 'svelte/server';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -319,5 +320,29 @@ describe('a removal that did not finish', () => {
   it('before anything was marked, it still says the removal did not finish', () => {
     const { html } = after(new Error('refused'), null);
     expect(html).toContain(DIDNT); expect(html).not.toContain('Nothing is lost');
+  });
+});
+
+describe('one clear way to leave, and no empty camera box', () => {
+  const adult = (phase: string): string => target({ phase, pending: null, input: null });
+  it('the new device offers no Cancel before anything has begun or once it is closed; Back is below', () => {
+    for (const phase of ['idle', 'closed']) expect(buttons(adult(phase))).not.toContain('Cancel');
+    for (const phase of ['camera', 'sign-in', 'pending', 'held']) expect(buttons(adult(phase))).toContain('Cancel');
+  });
+  it('the preview takes no room until the camera plays', () => {
+    expect(adult('idle')).toMatch(/<video[^>]*class="camera-preview waiting/);
+    const css = readFileSync(new URL('./setup.css', import.meta.url), 'utf8');
+    const at = css.indexOf('.setup-page .camera-preview.waiting {'), rule = css.slice(at, css.indexOf('}', at));
+    expect(at).toBeGreaterThan(-1);
+    expect(rule).toContain('opacity: 0');
+    expect(rule).toContain('position: absolute');
+    for (const file of ['DeviceSetupTarget', 'ChildDeviceSetupTarget']) {
+      expect(readFileSync(new URL(`./${file}.svelte`, import.meta.url), 'utf8')).toMatch(/class:waiting=\{!playing\}/);
+    }
+  });
+  it('buttons sit in a row with the usual gap, and the frame keeps its Back clear of them', () => {
+    expect(adult('camera')).toMatch(/<div class="actions">[\s\S]*?Cancel/);
+    const frame = readFileSync(new URL('../shell/DeviceSetupFrame.svelte', import.meta.url), 'utf8');
+    expect(frame).toMatch(/\.actions \{ margin-top: 0?\.75rem; \}/);
   });
 });

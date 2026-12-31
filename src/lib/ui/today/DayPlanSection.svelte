@@ -6,7 +6,7 @@
   import { cryptoRng, newId, type SaveRequest, type Snapshot } from '../../core';
   import { clockLabel } from '../log/format';
   import { createPlanActions, type PlanActions } from '../plan/actions.svelte';
-  import { addBlockRequest, editBlockRequest, moveBlockRequests, type NewBlock, removeBlockRequests, splitBlockRequests } from '../plan/day-plan-requests';
+  import { addBlockRequest, type BlockValues, editBlockRequest, moveBlockRequests, type NewBlock, removeBlockRequests, splitBlockRequests } from '../plan/day-plan-requests';
   import { habitCheckRequests } from '../plan/habit-requests';
   import { lengthText } from '../plan/length-format';
   import { shell } from '../shell/shell.svelte';
@@ -26,6 +26,7 @@
   const MODE_KEY = 'day-plan-mode';
 
   const own = $derived(owner === viewer);
+  const childName = $derived(own ? null : (shell.snap.people.find((m) => m.pubkey === owner)?.name ?? null));
   const canEdit = $derived(own && !readOnly);
   const plan = $derived(dayPlan(snap, owner, clock, viewer, shell.weekStart));
   const blocks = $derived([...plan.untimed, ...plan.timed]);
@@ -106,10 +107,9 @@
     openId = null;
     void rendered().then(() => (document.getElementById(`plan-${id}-edit`) ?? heading)?.focus());
   }
-  async function saveEdit(b: PlanBlock, v: { start: string | null; minutes: number; title?: string }): Promise<void> {
-    // A length that is only the usual one stays unsaid, so changing the habit's own length still reaches this block.
-    const { minutes, ...rest } = v;
-    if (await save((s) => [editBlockRequest(s, owner, b.id, minutes === b.minutes ? rest : v)])) close(b.id);
+  async function saveEdit(b: PlanBlock, v: { start: string | null; minutes: number; title?: string }, base: BlockValues): Promise<void> {
+    // Only what was changed since the form opened is written: a length that is only the usual one stays unsaid, so changing the habit's own length still reaches this block.
+    if (await save((s) => [editBlockRequest(s, owner, b.id, v, base)])) close(b.id);
   }
   async function split(b: PlanBlock): Promise<void> {
     const { date } = plan;
@@ -128,7 +128,7 @@
 
 {#snippet editor(b: PlanBlock)}
   {#key b.id}
-    <DayBlockEdit block={b} error={mine.error} onsave={(v) => saveEdit(b, v)} onsplit={() => split(b)} onremove={() => remove(b)} oncancel={() => close(b.id)} />
+    <DayBlockEdit block={b} error={mine.error} onsave={(v, base) => saveEdit(b, v, base)} onsplit={() => split(b)} onremove={() => remove(b)} oncancel={() => close(b.id)} />
   {/key}
 {/snippet}
 
@@ -140,7 +140,7 @@
   <li class="planned">
     <div class="line">
       {#if canEdit}
-        <input id={`plan-${b.id}`} type="checkbox" checked={b.done} onchange={(e) => void setDone(b, e.currentTarget)} />
+        <input id={`plan-${b.id}`} data-tick={b.refId} type="checkbox" checked={b.done} onchange={(e) => void setDone(b, e.currentTarget)} />
         <label class="title" class:done={b.done} for={`plan-${b.id}`}>{b.title}</label>
         <span class="buttons">
           {#if b.start === null && count > 1}
@@ -158,9 +158,9 @@
 
 <section class="your-day" aria-labelledby="your-day-h">
   <div class="head">
-    <h2 id="your-day-h" tabindex="-1" bind:this={heading}>{t('day.title')}</h2>
+    <h2 id="your-day-h" tabindex="-1" bind:this={heading}>{childName === null ? t('day.title') : t('day.titleFor', { name: childName })}</h2>
     {#if started}
-      <div class="modes" role="group" aria-label={t('day.showAs')}>
+      <div class="modes" role="group" aria-label={childName === null ? t('day.showAs') : t('day.showAsFor', { name: childName })}>
         <button type="button" aria-pressed={mode === 'list'} onclick={() => show('list')}>{t('day.list')}</button>
         <button type="button" aria-pressed={mode === 'blocks'} onclick={() => show('blocks')}>{t('day.blocks')}</button>
       </div>

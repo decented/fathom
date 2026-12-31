@@ -28,6 +28,10 @@ describe('local queue status without transport attachment', () => {
     wrap.row = { ...wrap.row, relays: { 'wss://one': ok, 'wss://two': ok } };
     expect(localQueueView(queue([wrap, row(2)]), 100).events).toMatchObject({ total: 2, acceptedEnough: 1, blocked: [] });
   });
+  it('counts a purge that waits for what its take-back kept as one more to be sent, and names no other wait (spec 05 §5)', () => {
+    const kept = row(1), purge = row(2, 'event', { source: { kind: 'blocked', reason: 'awaiting-kept-words' } }), ids = [kept.row.ref, purge.row.ref];
+    expect(localQueueView(queue([kept, purge]), 100).events).toMatchObject({ total: 2, acceptedEnough: 0, blocked: [] }); expect(savedFactsState(queue([kept, purge]), ids)).toBe('pending');
+  });
   it('shows a row too few relays take at its size as too large for the relays, naming the ones that refused (spec 05 §5)', () => {
     const big = row(1, 'event', { tooLarge: ['wss://one', 'wss://two'] }), fine = row(2, 'event', { tooLarge: ['wss://one'] }), wrap = row(3, 'event', { source: { kind: 'blocked', reason: 'unknown-wrap-provenance' }, tooLarge: ['wss://three', 'wss://two'] });
     big.row = { ...big.row, relays: { 'wss://three': ok } };
@@ -55,6 +59,11 @@ describe('local queue status without transport attachment', () => {
       { endpoint: 'wss://two', note: 'rate-limited: slow' },
     ]);
     expect(localQueueView(queue([row(1)]), 100).keyDeliveryRefusals).toEqual([]);
+    // A later attempt that failed another way leaves its code on the refused row: that is no reason the relay gave.
+    accepted.row = { ...accepted.row, relays: { 'wss://two': refused('connection') } }; fact.row = { ...fact.row, relays: { 'wss://three': refused('timeout') } };
+    const later = localQueueView(queue([accepted, fact]), 100);
+    expect(later.keyDeliveryRefusals).toEqual([{ endpoint: 'wss://two', note: null }]);
+    expect(later.servers.flatMap(server => server.notes)).toEqual([]);
   });
   it('never reports zero-target success and counts canonical aliases once', () => {
     const zero = localQueueView(queue([row(1)], configuration({ relays: [] })), 100);
@@ -74,6 +83,11 @@ describe('local queue status without transport attachment', () => {
       ['bb'.repeat(32), { kind: 'uploadable', localBytes: true, accepted: [] }],
     ]) });
     expect(localQueueView(queue([event]), 100).events.blocked).toEqual([{ reason: 'media-delivery', count: 1 }]);
+  });
+  it('shows no wait for a note whose photo is only on another device while there is nowhere to upload it', () => {
+    const dependencies = (reason: 'no-media-servers' | 'child-media-declined') => new Map([['aa'.repeat(32), { kind: 'device-only' as const, reason, localBytes: false }]]);
+    expect(localQueueView(queue([row(1, 'event', { dependencies: dependencies('no-media-servers') })], configuration({ media: [] })), 100).events.blocked).toEqual([]);
+    expect(localQueueView(queue([row(1, 'event', { dependencies: dependencies('child-media-declined') })]), 100).events.blocked).toEqual([]);
   });
   it('leaves an unfamiliar media wait generic instead of claiming bytes are missing', () => {
     const blob = row(1, 'blob', { media: { kind: 'blocked', reason: 'future-policy' } });

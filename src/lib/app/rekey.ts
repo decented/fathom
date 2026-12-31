@@ -38,10 +38,16 @@ import {
   type WillCut,
 } from '../core';
 import { createMetaVault, PCAL_FOLLOW_META_PREFIX } from '../core/keys/meta-seal';
-import { childDevicesBoundBy, pendingCuts, type PendingCut } from './child-devices';
-import { type ChildProfileProgress, readChildProfileProgress, Stop, signAndSaveVersion, writeChildProfileProgress } from './child-profile';
+import { childDevicesBoundBy, childrenLeft, pendingCuts, type PendingCut, toTell } from './child-devices';
+import type { StaysRemovedList } from './confirm';
+import { signStaying, stayingRemoved } from './stays-removed';
+import { type ChildProfileProgress, profileOf, readChildProfileProgress, Stop, signAndSaveVersion, unlistedChildProfile, vaultFor, writeChildProfileProgress } from './child-profile';
 import { CHUNK_BYTES, publishOwn, replayState, takeFor, replayTo } from './exchange';
-import { otherLiveDevices, readRecoverNote } from './backup';
+import { addedAs, kidsNamed, namedKid, otherLiveDevices, readBeforeCut, readRecoverNote, UNLISTED_NAMED } from './backup';
+import { removalNamedDevices } from '../core/bindings/signer-only';
+import { cannotKeep } from './child-writing';
+import { type KidsNamed, readRestoreWait } from './restore-wait';
+import { readRelays, type ReadingPorts, type RelaysRead } from './rekey-reading';
 import { carriedSettingKeys, communitiesKey, type DeviceDb, profileSettingKeys, replayKey, restoreRecoverKey } from './device-db';
 import { finishChild } from './family';
 import { heldDevices, type MakingFlow, readFamilyMaking, settingUpDevices, writeFamilyMaking } from './family-making';
@@ -52,7 +58,7 @@ import { listingContent, sealedSlot } from './list-device';
 import { createProfile, type ProfileRow, recordRole, removeProfile, updateProfile, updateSetup } from './profiles';
 import { acceptedRecordChain } from './records';
 import { RECONNECT_MS } from './runtime';
-import type { SessionHost, SessionKeyStore, SessionSigner } from './runtime-ports';
+import type { RuntimePorts, SessionHost, SessionKeyStore, SessionSigner } from './runtime-ports';
 import { createSignerLane, type LaneProxy } from './signer-lane';
 import { REKEY_STEPS, type RekeyProgress, type RekeyStep, type SkippedChild, type SkippedWhy, findRekey, rekeyOf } from './rekey-state';
 
@@ -66,7 +72,8 @@ import { REKEY_STEPS, type RekeyProgress, type RekeyStep, type SkippedChild, typ
 //   recovering  `recover` naming the old device key (02 §2 "Recovery also removes the key it replaces"): a closing batch over the old chain's remaining facts, the
 //               identity's removal of the old device key whether the record lists it or not, self-binding (02 §4); then, for the managing guardian, the record version
 //               that lists the new device and keeps the old key listed as removed (the recovery is the confirmation). Another member's new device is listed by the managing
-//               guardian's profile, which asks in Fathom (list-device.ts). Refused while the record lists another live device of the person (the camera flow is used);
+//               guardian's profile, which asks in Fathom (list-device.ts). In mode 2 the relays are read first (rekey-reading.ts).
+//               Another live device of the person that the record lists is asked about, and never where this device was removed itself;
 //   exchanging  the rows the old profile had not taken yet, the new profile's own facts, and a replay to every other profile on the device (05 §4);
 //   escrowing   a managing guardian keeps each child profile's key again (15 §3): the child's PIN is asked once through a port, none for a child in grace mode;
 //   cleaning    only now the old KeyStore namespace, the old database and the old row go; then the new profile's setup is `done`.
@@ -111,7 +118,7 @@ export interface ChildPinRequest {
   wrong: boolean;
 }
 
-export interface RekeyPorts {
+export interface RekeyPorts extends Omit<ReadingPorts, 'locks' | 'clock' | 'onError'>, Pick<RuntimePorts, 'outboxEndpoints'> {
   db: DeviceDb;
   locks: Locks;
   clock: Clock;
@@ -163,6 +170,15 @@ export interface RekeyOptions {
   setAsideFamily?: boolean;
   /** The person has seen the `many-damaged` or `too-many-damaged` question for this many blobs and carries on without them. Any other count asks again. Read only when the import begins and at the cleaning's last look. */
   acceptDamaged?: number;
+  /** The person has seen the `stay-removed` question for these devices and this many hidden items, and goes on (spec 02 §2, §4). Anything more asks again. */
+  acceptStay?: { devices: readonly string[]; hidden: number; lost?: number; /** The person was told that this device had been removed (`removedHere`). */ removedHere?: boolean };
+  /** The person's answer to the `child-device` question: the child still uses this device, or it is removed with the old one (spec 02 §2). Kept with the progress. */
+  childAnswer?: { device: string; remove: boolean; /** As the question said (`hidden`). */ hidden?: number };
+  /** The person's yes to the `own-device` question: they no longer have this device of theirs, and it is removed with the old one (spec 02 §2). `hidden`: how many items the question said would be hidden; where it is
+   * more by now, it is asked again. Kept with the progress. */
+  goneDevice?: { device: string; hidden?: number };
+  /** The person's yes to going on without these relays, as the `relays` question named them (spec 02 §2). Kept with the progress; another one is asked about again. */
+  acceptUnread?: readonly string[];
 }
 
 export interface UnescrowedChild {
@@ -179,12 +195,14 @@ export type RekeyResult =
       draftsLost: boolean;
       /** Photos and recordings that couldn't be carried over, because their bytes in the old database no longer matched their names (spec 15 §4). The screen says how many. */
       damaged: number;
-      /** What was done with the add-a-child and child-profile flows the old profile had under way (spec 15 §3 "Family flows under way"): finished, or cleanly undone. */
-      family: { resumed: number; undone: number };
+      /** What was done with the add-a-child and child-profile flows the old profile had under way (spec 15 §3 "Family flows under way"): finished, cleanly undone, or left on the device (`kept`). */
+      family: { resumed: number; undone: number; kept?: number };
       /** Child devices the recovery left because this guardian has no link from the child: the count of facts a removal would cut (02 §2); Settings → Devices removes them after a confirmation. */
       cuts: PendingCut[];
       /** Facts the recovery cut for another reason (a hole in a chain, 03 §3), as core reported them. */
       willCut: WillCut[];
+      /** The children's devices removed on the person's word, which don't learn of it: the child is to be told (02 §2). */
+      tell: StaysRemovedList;
     }
   | { ok: false; reason: 'child-profile' | 'no-profile' | 'no-family' | 'setup-unfinished' | 'open-elsewhere' | 'no-rekey' }
   /**
@@ -202,6 +220,18 @@ export type RekeyResult =
    * carries on without them with `acceptDamaged: count`, which loses them for good. Giving up isn't offered: the old key has gone. Until they answer, every run comes back here.
    */
   | { ok: false; reason: 'too-many-damaged'; step: RekeyStep; count: number }
+  /** Nothing is signed yet. Going on leaves these devices removed (spec 02 §4), and `hidden` items the old device wrote after its own removal stay hidden: the person is told and goes on with `acceptStay`.
+   * `added`: devices of the person that the record doesn't list or nothing binds here, which are removed with the old one (spec 02 §2 "Another device"), the last ones added by name; `more`: the rest. */
+  | { ok: false; reason: 'stay-removed'; step: RekeyStep; stay: StaysRemovedList; hidden: number; added?: StaysRemovedList; more?: string[]; kids?: KidsNamed; /** Items of the devices that go which can't be kept, because something before them isn't here. */ lost?: number; /** This device was removed itself, so one of `added` can be the one in use: that is said before the yes. */ removedHere?: true }
+  /** Nothing is signed yet. A replaced device had set up this one, called `label`, for the child `name`, who may still use it: the person says so with `childAnswer` (spec 02 §2). `here`: it was set up on this
+   * device, by the profile whose lock is forgotten. One after the other. */
+  | { ok: false; reason: 'child-device'; step: RekeyStep; device: string; label: string; name: string; here: boolean; /** How many of its latest items a removal hides, since something before them isn't here. */ hidden?: number; /** A relay wasn't read, so all that was written on it since the old profile was last open may be hidden. */ unread?: true }
+  /** Nothing is signed yet. The record lists another device of the person, `device`, called `label`: they no longer have it and say so with `goneDevice`, and it is removed too, or they still have it and give this up (spec 02 §2 "Another
+   * device"). Never asked where this device was removed itself (`refused`, `removed-here`). `children`: whose devices it set up. `hidden` as above; `unread`: the relays that weren't read. One after the other. */
+  | { ok: false; reason: 'own-device'; step: RekeyStep; device: string; label: string; children: string[]; hidden?: number; unread?: string[] }
+  /** Nothing is signed yet. These relays couldn't be read to the end (`inbox`: the messages to the person's identity; `part`: they gave all they can, and not everything), so what was written elsewhere since this profile was last open
+   * may be hidden by what comes next. The person tries again, or goes on with `acceptUnread` (spec 02 §2). */
+  | { ok: false; reason: 'relays'; step: RekeyStep; relays: string[]; part?: true }
   /** The signer is not this profile's person (spec 15 §4: the same person). The new keys are gone; the person disconnects the new key in My Signet. */
   | { ok: false; reason: 'different-identity'; disconnect: Disconnect }
   | { ok: false; reason: 'pairing-failed'; error: PairingErrorName }
@@ -256,7 +286,18 @@ interface Ctx {
   proxy: LaneProxy | null;
   store: Store | null;
   fathom: Fathom | null;
+  reading: RelaysRead | null;
+  /** The relays this run hasn't read to the end, and goes on without. */
+  unread: string[];
+  /** None of the family's relays was read to the end in this run, so nothing here would show that this device was removed. */
+  blind: boolean;
+  /** How often more of an old device came in while My Signet was asked. */
+  moves: number;
+  /** The devices the recovery itself named as not asked about yet (`unasked`), in this run. */
+  named: Set<string>;
 }
+/** After this many the relays aren't read on: the person was told that nothing written on those devices from now on counts, so one that never stops writing goes all the same. */
+const MOVES = 5;
 
 const cp = async (c: Ctx, point: string): Promise<void> => {
   await c.ports.checkpoint?.(point);
@@ -417,7 +458,7 @@ async function run(ports: RekeyPorts, opts: RekeyOptions, signal: AbortSignal, r
     return { ok: false, reason: 'needs-pin', wrong: opts.pin !== undefined };
   }
   let device: DeviceKey | null = null;
-  const c: Ctx = { anyway, ports, opts, signal, id: row.id, row, p: rekeyOf(row)!, kc, device: null as unknown as DeviceKey, signer: null, proxy: null, store: null, fathom: null };
+  const c: Ctx = { anyway, ports, opts, signal, id: row.id, row, p: rekeyOf(row)!, kc, device: null as unknown as DeviceKey, signer: null, proxy: null, store: null, fathom: null, reading: null, unread: [], blind: false, moves: 0, named: new Set() };
   let lane: ReturnType<typeof createSignerLane> | null = null;
   const onAbort = (): void => c.proxy?.abort();
   try {
@@ -440,6 +481,11 @@ async function run(ports: RekeyPorts, opts: RekeyOptions, signal: AbortSignal, r
     signal.removeEventListener('abort', onAbort);
     c.proxy?.abort();
     lane?.close();
+    try {
+      await c.reading?.close();
+    } catch {
+      // closing is best effort
+    }
     try {
       await c.fathom?.close();
       await c.store?.close();
@@ -490,7 +536,7 @@ async function drive(c: Ctx, lane: ReturnType<typeof createSignerLane>): Promise
         await ensureSigner(c);
         await stepImporting(c);
         await cp(c, 'after-effect:importing');
-        await move(c, { step: 'recovering' });
+        await move(c, { step: 'recovering', imported: F(c).snapshot()!.records.at(-1)!.eventId });
         break;
       case 'recovering':
         await ensureSigner(c);
@@ -587,8 +633,8 @@ async function ensureOpen(c: Ctx, lane: ReturnType<typeof createSignerLane>): Pr
   if (c.fathom !== null) return;
   c.proxy = lane.proxy(c.row.person);
   c.store = await c.ports.openStore(c.device.pubkey);
-  // `signer: null`: this flow hands its signer to `restore` and `recover` itself, one request at a time through the lane.
-  c.fathom = await openFathom({ checkProfileOpening: async () => { await readOrdinaryProfile(c.ports.db, c.row); }, store: c.store, keyStore: c.kc, locks: c.ports.locks, clock: c.ports.clock, rng: c.ports.rng, device: c.device, person: c.row.person, signer: null });
+  // The signer goes through the lane, one request at a time. `restoring`: a relay is read, and a root to the person's identity is taken, before this device is bound, as on a restored one (05 §6, 04 §3).
+  c.fathom = await openFathom({ checkProfileOpening: async () => { await readOrdinaryProfile(c.ports.db, c.row); }, store: c.store, keyStore: c.kc, locks: c.ports.locks, clock: c.ports.clock, rng: c.ports.rng, device: c.device, person: c.row.person, signer: c.proxy, restoring: () => true, ...(c.ports.outboxEndpoints ? { outboxEndpoints: c.ports.outboxEndpoints } : {}) });
   if (!c.fathom.writable) return halt({ ok: false, reason: 'open-elsewhere' });
 }
 
@@ -656,7 +702,8 @@ async function importGap(c: Ctx, contents: ExportContents<BlobEntries> | null): 
   for (const id of (await sealedRecordIds(store, c.kc)) ?? []) have.add(id);
   if ((c.p.recordVersions ?? []).some((id) => !have.has(id))) return 'incomplete-record-chain';
   // spec 04 §3: the person holds the root of their own vault and, as a guardian, of each child's vault (the roots arrive as locks to the identity, opened by `restore`).
-  const record = snap.records[snap.records.length - 1]!;
+  // Of a version that only a relay brought, a root can still be on its way: the new profile waits for it once it is open, as a restored one does.
+  const record = snap.records.find((r) => r.eventId === c.p.imported) ?? snap.records[snap.records.length - 1]!;
   const guardian = recordRole(record, c.row.person) === 'guardian';
   const children = new Set(record.children.map((x) => x.pubkey));
   for (const v of record.vaults) {
@@ -850,6 +897,37 @@ function replacedKeys(c: Ctx, snap: ReturnType<Fathom['snapshot']>): string[] {
 /** Every replaced key is removed by the identity (it is never assumed from the new device being bound). */
 const allRemoved = (c: Ctx, snap: NonNullable<ReturnType<Fathom['snapshot']>>): boolean => replacedKeys(c, snap).every((d) => removedByIdentity(snap, d));
 
+/** How long a relay may take before the person is asked, as in a restore (backup.ts `READING_SAID_AFTER_SEC`), and before one they agreed to go on without is left for this run. */
+const READ_WITHIN_SEC = 120;
+/**
+ * The relays are read to the end before anything is asked or signed (spec 02 §2 "The relays are read before the cut"): what the old profile holds ends where it was last open, and only they can show that this
+ * device was removed since, or what the devices that go have written. Where that can't be done the person is asked, if any other device could go. Returns those that weren't read.
+ */
+async function readFirst(c: Ctx): Promise<string[]> {
+  const person = c.row.person, snap = F(c).snapshot(), clock = c.ports.clock;
+  if (snap?.records.at(-1)?.storage.mode !== 2 || snap.ledger.devices.get(c.device.pubkey)?.person === person || c.moves >= MOVES) return c.unread;
+  const reading = (c.reading ??= readRelays({ fathom: F(c), keyStore: c.kc, device: c.device.pubkey, connected: () => c.signer !== null }, c.ports)), begun = clock.nowSeconds();
+  const host = { profile: c.row, fathom: () => F(c), store: c.store!, device: c.device };
+  for (;;) {
+    if (c.signal.aborted) return waiting(c);
+    const without = c.p.without ?? [], sec = reading.able() ? clock.nowSeconds() - begun : Infinity;
+    // One the person agreed to go on without gets a pass all the same: it may answer by now.
+    if (without.length > 0 && reading.passes() === 0 && sec < READ_WITHIN_SEC) { await ask(c, reading.next()); continue; }
+    // What is missing is counted for each device where it is asked about, not here.
+    const wait = await readBeforeCut({ restoreReading: () => reading.now() }, host, c.ports, { from: c.p.oldDevice, label: '', platform: '', without, missing: Number.MAX_SAFE_INTEGER, unsure: true, ...(c.p.gone ? { gone: c.p.gone } : {}) }, { sec, passes: reading.passes() });
+    if (wait?.status === 'waiting') { await ask(c, reading.next()); continue; }
+    const found = wait?.status === 'refused' ? readRestoreWait(wait.detail) : null, relays = found?.kind === 'relays' ? found.relays : [];
+    if (relays.length > 0) {
+      if (relays.every((x) => c.opts.acceptUnread?.includes(x))) { await move(c, { step: 'recovering', without: [...new Set([...without, ...relays])] }); continue; }
+      const at = F(c).snapshot()!, mine = [c.p.oldDevice, ...(c.p.restoreFrom !== undefined ? [c.p.restoreFrom] : [])], here = new Set((await c.ports.db.profiles()).map((p) => p.device));
+      if (mine.length > 1 || otherLiveDevices(at, person, [...mine, c.device.pubkey]).length > 0 || childDevicesBoundBy(at, mine, here).length > 0) return halt({ ok: false, reason: 'relays', step: c.p.step, relays, ...(found?.kind === 'relays' && found.part ? { part: true as const } : {}) });
+    }
+    const through = reading.now()?.through ?? [];
+    c.blind = through.length === 0;
+    return (c.unread = [...new Set([...relays, ...without])].filter((x) => x !== 'inbox' && !through.includes(x)));
+  }
+}
+
 /**
  * `recovering`: the closing batch, the identity's removal of the OLD device key (named to `recover`, so it goes whether or not the record lists it, spec 02 §2 "Recovery
  * also removes the key it replaces") and, for a restored profile that had not finished its recovery, of the device the file came from, self-binding, until it returns ok; then the
@@ -857,7 +935,11 @@ const allRemoved = (c: Ctx, snap: NonNullable<ReturnType<Fathom['snapshot']>>): 
  */
 async function stepRecovering(c: Ctx): Promise<void> {
   const person = c.row.person;
-  const before = F(c).snapshot();
+  const unread = await readFirst(c);
+  const before = F(c).snapshot(), deleted = await c.store!.deletedRows();
+  /** How many items of a device can't be kept when it goes (spec 03 §3), and how many the person was told of. A yes covers what was said, so more than that is asked about again. */
+  const lost = (d: string): number => { const of = before?.ledger.devices.get(d)?.person; return before === null || of === undefined ? 0 : cannotKeep(before, deleted, d, of); }, toldHidden = (d: string): number => c.p.toldHidden?.find((x) => x.device === d)?.count ?? 0;
+  const told = (ds: readonly string[]): Pick<RekeyProgress, 'toldHidden'> => { const now = [...(c.p.toldHidden ?? []).filter((x) => !ds.includes(x.device)), ...ds.map((device) => ({ device, count: lost(device) })).filter((x) => x.count > 0)]; return now.length > 0 || c.p.toldHidden ? { toldHidden: now } : {}; };
   // spec 02 §2 "A guardian's recovery also removes the child devices the replaced device set up": the child devices bound by a replaced key and held by no profile on this
   // device. A re-key of a forgotten lock replaces THIS device's key, and the child profiles it made go on living here (their escrow is kept again below), so they are not named;
   // the devices of a lost device an unfinished restore came from are.
@@ -865,17 +947,69 @@ async function stepRecovering(c: Ctx): Promise<void> {
   // spec 15 §3 "Family flows under way": a child device whose set-up is under way (its `device` fact is written, its profile not yet made) is kept, never removed by the recovery.
   const here = new Set((await c.ports.db.profiles()).map((p) => p.device));
   for (const d of settingUpDevices(await oldFlows(c))) here.add(d);
-  const args = { label: c.opts.deviceLabel ?? 'This device', platform: c.opts.platform ?? 'web', replaces: [...own, ...childDevicesBoundBy(before, own, here)] };
-  if (before?.ledger.devices.get(c.device.pubkey)?.person !== person) {
-    // spec 02 §2: refused while the record lists another live device of the person: recovery would remove the person's other phone. Nothing is stored yet, so the
-    // person can still cancel and use the add-a-device camera flow (01 §6).
-    const except = [c.p.oldDevice, c.device.pubkey, ...(c.p.restoreFrom !== undefined ? [c.p.restoreFrom] : [])];
-    if (before && otherLiveDevices(before, person, except).length > 0) return refused(c, 'other-device');
+  const except = [c.p.oldDevice, c.device.pubkey, ...(c.p.restoreFrom !== undefined ? [c.p.restoreFrom] : [])];
+  const open = before !== null && before.ledger.devices.get(c.device.pubkey)?.person !== person;
+  // With those the recovery named itself: it removes a device that only removed itself as well, so that one is asked about like any other the record lists.
+  const inRecord = before?.records.at(-1)?.devices[person] ?? [], others = open ? otherLiveDevices(before, person, except) : [];
+  if (open) for (const d of c.named) if (!except.includes(d) && !others.some((o) => o.device === d) && (before.ledger.devices.get(d)?.person ?? person) === person) others.push({ device: d, listed: inRecord.includes(d) });
+  const bound = (d: string): boolean => before?.ledger.devices.get(d)?.person === person;
+  // spec 02 §2 "Another device": the recovery would remove it. One that the record lists and that counts here is asked about, by itself. One the record doesn't list, or that nothing binds here, is told below.
+  const listed = others.filter((d) => d.listed && bound(d.device)).map((d) => d.device), agreed = c.p.gone ?? [];
+  // Never where this very device was removed: then the other one is most likely the one in use, and a yes would remove it. A removal that isn't in force yet counts too, whoever signed it, and so does one that
+  // came after a yes: here it is better to refuse once too often. The way back is on the other device (15 §1).
+  const removed = before !== null && removalNamedDevices(before.ledger).has(c.p.oldDevice);
+  if (listed.length > 0 && removed) return refused(c, 'removed-here');
+  const next = listed.find((d) => !agreed.includes(d) || lost(d) > toldHidden(d));
+  if (next !== undefined) {
+    // What would show that this device was removed can be on the relays alone.
+    if (c.blind) return refused(c, 'other-unread');
+    if (c.opts.goneDevice?.device === next && lost(next) <= (c.opts.goneDevice.hidden ?? 0)) { await move(c, { step: 'recovering', gone: [...new Set([...agreed, next])], ...told([next]) }); return stepRecovering(c); }
+    const record = before!.records.at(-1)!, theirs = new Set((record.storage.mode === 2 ? [] : childDevicesBoundBy(before, [next], here)).map((d) => before!.ledger.devices.get(d)!.person)), hidden = lost(next);
+    return halt({ ok: false, reason: 'own-device', step: c.p.step, device: next, label: addedAs(before!, person, next), children: record.children.filter((k) => theirs.has(k.pubkey) && k.links.some((l) => l.guardian === person)).map((k) => k.name), ...(hidden > 0 ? { hidden } : {}), ...(unread.length > 0 ? { unread } : {}) });
   }
+  const unsure = others.map((d) => d.device).filter((d) => !listed.includes(d)), gone = [...new Set([...(c.p.added ?? []), ...unsure])], leaving = [...new Set([...own, ...agreed.filter(bound), ...gone.filter(bound)])];
+  // spec 02 §2: with relays a child's device can be the child's own phone, so the person is asked about each. What they said in a restore this re-key takes over stands.
+  const noted = c.p.restoreFrom === undefined ? null : readRecoverNote(await c.ports.db.setting(restoreRecoverKey(c.id))), said = noted === 'corrupt' ? null : noted;
+  let kidsKept = [...new Set([...(said?.kidsKept ?? []), ...(c.p.kidsKept ?? [])])], kidsGone = [...new Set([...(said?.kidsGone ?? []), ...(c.p.kidsGone ?? [])])];
+  const relays = before?.records.at(-1)?.storage.mode === 2, left = () => (before === null ? null : childrenLeft(before, person, leaving, here, { kept: kidsKept, gone: kidsGone.filter((d) => !relays || lost(d) <= toldHidden(d)) }, UNLISTED_NAMED));
+  let kids = left();
+  if (kids !== null && before !== null && before.ledger.devices.get(c.device.pubkey)?.person !== person) {
+    const answer = c.opts.childAnswer;
+    if (answer && kids.ask.includes(answer.device) && !(answer.remove && lost(answer.device) > (answer.hidden ?? 0))) {
+      if (answer.remove) kidsGone = [...new Set([...kidsGone, answer.device])]; else kidsKept = [...kidsKept, answer.device];
+      await move(c, { step: 'recovering', ...(kidsKept.length > 0 ? { kidsKept } : {}), ...(kidsGone.length > 0 ? { kidsGone } : {}), ...(answer.remove ? told([answer.device]) : {}) });
+      kids = left()!;
+    }
+    const next = kids.ask[0];
+    if (next !== undefined) {
+      const { name: label, child: name } = namedKid(before, next), hidden = lost(next);
+      return halt({ ok: false, reason: 'child-device', step: c.p.step, device: next, label, name, here: before.ledger.facts.get(before.ledger.devices.get(next)!.bindingFactId)?.author === c.p.oldDevice, ...(hidden > 0 ? { hidden } : {}), ...(unread.length > 0 ? { unread: true as const } : {}) });
+    }
+  }
+  const goes = kids?.goes ?? [], tell = kids?.tell ?? [];
+  const args = { label: c.opts.deviceLabel ?? 'This device', platform: c.opts.platform ?? 'web', replaces: [...leaving, ...goes], asked: [...except, ...agreed, ...gone], leaves: (kids?.all ?? []).filter((d) => !goes.includes(d)) };
   // Every re-key run is a person's press (Begin, Continue, Try again: ui/backup/rekey-flow.svelte.ts), and this profile's core is not the session's, which the
   // signer task re-arms: a refusal from an earlier run is asked again here, with templates built anew (03 §3; review G1-01).
-  await ask(c, F(c).retryRefusedSigning(c.proxy!));
-  let r = await ask(c, F(c).recover(c.proxy!, args));
+  await ask(c, F(c).retryRefusedSigning(c.proxy!, true));
+  const unsigned = async (saved: boolean): Promise<void> => {
+    const why = await ask(c, signStaying(F(c), c.p.stay ?? [], person, c.proxy!, saved));
+    if (why === 'waiting-for-signer') return waiting(c);
+    if (why !== null) return refused(c, why === 'signer-refused' ? why : 'removal-not-signed');
+  };
+  if (before && before.ledger.devices.get(c.device.pubkey)?.person !== person) {
+    // spec 02 §4: what the replaced devices had removed stays removed. The person is told first, then it is signed and kept before the recovery asks for anything.
+    const { now, question } = stayingRemoved(before, args.replaces, person, c.device.pubkey, { stay: c.p.stay ?? [], hidden: c.p.hidden ?? 0 }), yes = c.opts.acceptStay;
+    // As a restore does (backup.ts `UNLISTED_NAMED`): once the number of the rest was told, one that turns up after that goes with them.
+    const named = c.p.added ?? [], /* A yes from before this device's own removal was known doesn't count: all of them are named again. */ warn = removed && c.p.removedSaid !== true && unsure.length > 0, fresh = warn ? unsure : named.length > UNLISTED_NAMED ? [] : unsure.filter((d) => !named.includes(d) || lost(d) > toldHidden(d)), lostHere = relays ? [...fresh, ...tell].reduce((sum, d) => sum + lost(d), 0) : 0;
+    if ((question !== null || fresh.length > 0 || tell.length > 0) && !(yes && (question === null || question.hidden <= yes.hidden && question.names.every((d) => yes.devices.includes(d.device))) && [...fresh, ...tell].every((d) => yes.devices.includes(d)) && lostHere <= (yes.lost ?? 0) && (!warn || yes.removedHere === true))) {
+      const more = fresh.slice(UNLISTED_NAMED);
+      return halt({ ok: false, reason: 'stay-removed', step: c.p.step, stay: question?.names ?? [], hidden: question?.hidden ?? 0, ...(fresh.length > 0 ? { added: fresh.slice(0, UNLISTED_NAMED).map((device) => ({ name: addedAs(before, person, device), device })) } : {}), ...(more.length > 0 ? { more } : {}), ...(tell.length > 0 ? { kids: kidsNamed(before, tell, kids!.lived) } : {}), ...(lostHere > 0 ? { lost: lostHere } : {}), ...(removed && fresh.length > 0 ? { removedHere: true as const } : {}) });
+    }
+    kidsGone = [...new Set([...kidsGone, ...tell])];
+    if (warn || JSON.stringify([now.stay, now.hidden, gone, kidsGone]) !== JSON.stringify([c.p.stay ?? [], c.p.hidden ?? 0, c.p.added ?? [], c.p.kidsGone ?? []])) await move(c, { step: 'recovering', stay: now.stay, hidden: now.hidden, ...(gone.length > 0 ? { added: gone } : {}), ...(kidsGone.length > 0 ? { kidsGone } : {}), ...told([...fresh, ...tell]), ...(warn ? { removedSaid: true as const } : {}) });
+    await unsigned(false);
+  }
+  let r = await ask(c, F(c).recover(c.proxy!, { ...args, ...(c.p.stay && c.p.stay.length > 0 ? { stay: c.p.stay.map((d) => d.device) } : {}) }));
   // A restored profile that had never bound, with no other device listed or named: this is the person's first device (02 §2 case 1), which binds itself.
   if (!r.ok && r.reason === 'nothing-to-recover' && c.p.restoreFrom !== undefined) {
     const s = await ask(c, F(c).selfBind({ label: args.label, platform: args.platform }));
@@ -885,13 +1019,27 @@ async function stepRecovering(c: Ctx): Promise<void> {
     const snap = F(c).snapshot();
     if (snap?.ledger.devices.get(c.device.pubkey)?.person !== person) return refused(c, 'not-bound');
     // The replaced keys are removed by the identity (spec 02 §2, 15 §4); never assumed from the bound new one.
-    if (!allRemoved(c, snap)) return refused(c, 'old-not-removed');
+    if (!allRemoved(c, snap) || agreed.some((d) => snap.ledger.devices.get(d)?.person === person && !removedByIdentity(snap, d))) return refused(c, 'old-not-removed');
     await cp(c, 'after-recovered');
     if (r.willCut !== undefined && r.willCut.length > 0 && c.p.willCut === undefined) await move(c, { step: 'recovering', willCut: r.willCut });
+    // This device can save in the vaults now, so those removals are stored where every phone can read them.
+    await unsigned(true);
     await listNewDevice(c, replacedKeys(c, snap));
     // The recovery a restore had left to do is done by this one: its note is not needed any more.
     if (c.p.restoreFrom !== undefined) await c.ports.db.putSetting(restoreRecoverKey(c.id), null);
     return;
+  }
+  // One that turned up since the look above: it is told, or refuses, before anything more is signed.
+  if (r.unasked) {
+    // Once for each: one named again was asked about in vain, and going round for it would never end.
+    if (r.unasked.every((d) => c.named.has(d))) return refused(c, 'recover: unasked');
+    for (const d of r.unasked) c.named.add(d);
+    return stepRecovering(c);
+  }
+  // spec 02 §2 "The cut moves on": more of what goes came in while My Signet was asked, so it is covered first.
+  if (r.moved && c.moves < 2 * MOVES) {
+    if (++c.moves === MOVES) await c.reading?.close();
+    return stepRecovering(c);
   }
   if (r.reason === 'waiting-for-signer') return waiting(c);
   if (r.reason === 'signer-refused') return halt({ ok: false, reason: 'refused', step: c.p.step, detail: 'signer-refused' });
@@ -973,9 +1121,9 @@ async function stepExchanging(c: Ctx): Promise<void> {
 
 /** The child profiles whose keys the managing guardian keeps (spec 15 §3): those on this device whose person the accepted record lists as a child. */
 async function escrowChildren(c: Ctx): Promise<{ record: FamilyRecord; children: ProfileRow[] } | null> {
-  const record = F(c).snapshot()?.records.at(-1) ?? null;
-  if (!record || record.managing !== c.row.person || recordRole(record, c.row.person) !== 'guardian') return null;
-  const children = (await c.ports.db.profiles()).filter((p) => p.role === 'child' && recordRole(record, p.person) === 'child');
+  const snap = F(c).snapshot(), record = snap?.records.at(-1) ?? null;
+  if (!snap || !record || record.managing !== c.row.person || recordRole(record, c.row.person) !== 'guardian') return null;
+  const children = (await c.ports.db.profiles()).filter((p) => p.role === 'child' && recordRole(record, p.person) === 'child' && !unlistedChildProfile(snap, p)); // what a given-up add left needs no key
   return { record, children };
 }
 
@@ -1015,16 +1163,24 @@ async function oldFlows(c: Ctx): Promise<MakingFlow[]> {
 type ChildPart = { flow: MakingFlow } | 'left';
 
 /**
- * A child profile's KeyStore that no flow can finish any more: burned (it was made in grace mode and nothing but the flow's escrow ever held a copy of its key). Never one that has
- * a registry row (that profile is a real one, left to "Set up again"). A repeat after a crash finds it gone.
+ * A child profile that no flow can finish any more. Without a registry row its KeyStore is burned (it was made in grace mode and nothing but the flow's escrow ever held a copy of its
+ * key); a repeat after a crash finds it gone. With one it is kept, and marked where the family does not know it.
  */
-async function burnChildKeyStore(c: Ctx, profile: string | null): Promise<void> {
-  if (profile === null || (await c.ports.db.profile(profile)) !== null) return;
+async function undoChildProfile(c: Ctx, profile: string | null): Promise<'undone' | 'kept'> {
+  if (profile === null) return 'undone';
+  // Its row was made once a record had listed the child, and that record has been replaced: the child can have written in it, so it stays, marked as a given-up add leaves one (01 §5).
+  // One whose device the family knows from its `device` fact is an ordinary profile, and gets no mark.
+  const row = await c.ports.db.profile(profile), snap = F(c).snapshot();
+  if (row !== null) {
+    if (snap !== null && unlistedChildProfile(snap, { ...row, unlisted: true })) await updateProfile(c.ports.db, profile, { unlisted: true });
+    return 'kept';
+  }
   try {
     await c.ports.keyStoreFor(profile).destroy();
   } catch (e) {
     if (nameOf(e) !== 'Destroyed') throw e;
   }
+  return 'undone';
 }
 
 /**
@@ -1051,7 +1207,7 @@ async function resumeChildProfile(c: Ctx, a: { profile: string; child: string; d
       const rec = F(c).snapshot()?.records.at(-1);
       const member = rec?.children.find((m) => m.pubkey === a.child);
       if (!rec || !member) return refused(c, 'no-family-record');
-      await createProfile(db, { rng: c.ports.rng, clock: c.ports.clock }, { id: a.profile, person: a.child, device: a.device, role: 'child', name: member.name, colour: member.colour, lock: why === 'unknown-pin' ? 'pin' : 'none', setup: null, familyId: rec.familyId, anchor: rec.managing });
+      await createProfile(db, { rng: c.ports.rng, clock: c.ports.clock }, { id: a.profile, person: a.child, device: a.device, role: 'child', name: member.name, colour: member.colour, lock: why === 'unknown-pin' ? 'pin' : 'none', setup: null, familyId: rec.familyId, anchor: rec.managing, ...vaultFor(rec, a.child) });
       return 'left';
     }
   }
@@ -1074,7 +1230,7 @@ async function resumeChildProfile(c: Ctx, a: { profile: string; child: string; d
  *    the roots (`finishChild`: root locks to every guardian and the child, `vault.config`, the child's `device` fact, the exchange), and a child profile that was part of it is left
  *    for this profile's open to finish: its key is kept again here and its sealed progress is written (`runChildProfile` makes the row, the epoch keys and the replay);
  *    A flow whose device or vault the record lists is always finished, never undone: where a child profile's key cannot be kept, its row is made and the child is reported ("Set up again");
- *  - otherwise nothing of it reached the family: the child profile's KeyStore, if one was made, is burned and the flow ends (a vault with no record entry settles as stale on
+ *  - otherwise nothing of it reached the family: a child profile that has a row stays, and is counted as kept; one without has its KeyStore, if one was made, burned; and the flow ends (a vault with no record entry settles as stale on
  *    restore, 05 §9).
  * The result is the new profile's own `family-making` setting. A refusal or a wait stops the step; a repeat decides the same way.
  */
@@ -1088,28 +1244,38 @@ async function stepFamilyFlows(c: Ctx): Promise<void> {
   const out: MakingFlow[] = [];
   let resumed = 0;
   let undone = 0;
+  let kept = 0;
   // An add-a-child that reached its child profile has both flows in the setting; the profile is dealt with once.
   const handled = new Set<string>();
+  /** Each profile is counted once, as undone or as kept. An add with no profile is undone. */
+  const undo = async (profile: string | null): Promise<void> => {
+    if (profile !== null) handled.add(profile);
+    if ((await undoChildProfile(c, profile)) === 'kept') kept++;
+    else undone++;
+  };
   const count = (part: ChildPart): void => {
     if (part !== 'left') {
       resumed++;
       out.push(part.flow);
     }
   };
+  // Set-ups-again whose old profile is gone already: the new one is all that is left to make. (With the old one still here, nothing is lost: the guardian starts it again.)
+  const agains: MakingFlow[] = [];
+  for (const f of flows) if (f.kind === 'remove-child' && f.again !== undefined && f.profile !== null && (await db.profile(f.profile)) === null) agains.push(f);
   try {
     for (const f of flows) {
       if (f.kind === 'add-child') {
         const entry = f.vault === null ? undefined : record.vaults.find((v) => v.vaultId === f.vault);
         const member = entry === undefined ? undefined : record.children.find((m) => m.pubkey === entry.pubkey);
         if (entry === undefined || member === undefined) {
-          await burnChildKeyStore(c, f.profile);
-          undone++;
+          await undo(f.profile);
           continue;
         }
         const listed = f.profile !== null && f.device !== null && (record.devices[member.pubkey] ?? []).includes(f.device);
         const now = F(c).snapshot()!;
         await finishChild({
           db,
+          clock: c.ports.clock,
           profile: (await db.profile(c.id))!,
           fathom: F(c),
           store: c.store!,
@@ -1129,22 +1295,37 @@ async function stepFamilyFlows(c: Ctx): Promise<void> {
           if (typeof part !== 'string') out.push(part.flow);
         } else {
           // The vault part is finished (counted above); a profile part the record does not list never reached the family and is undone, and reported as such.
-          await burnChildKeyStore(c, f.profile);
-          if (f.profile !== null) undone++;
+          if (f.profile !== null) await undo(f.profile);
         }
       } else if (f.kind === 'child-profile') {
         if (f.profile !== null && handled.has(f.profile)) continue;
         const member = f.child === null ? undefined : record.children.find((m) => m.pubkey === f.child);
         const listed = member !== undefined && f.device !== null && f.profile !== null && (record.devices[member.pubkey] ?? []).includes(f.device);
         if (!listed) {
-          await burnChildKeyStore(c, f.profile);
-          undone++;
+          if (agains.some((a) => a.again === f.profile)) continue; // made anew, undone or kept below
+          await undo(f.profile);
           continue;
         }
         handled.add(f.profile!);
         count(await resumeChildProfile(c, { profile: f.profile!, child: member!.pubkey, device: f.device!, name: member!.name }));
       }
-      // A removal under way (`remove-child`) is not carried: its sealed progress was in the old KeyStore, and the profile it was removing is still here, so the guardian starts it again.
+      // Any other removal under way (`remove-child`) is not carried: its sealed progress was in the old KeyStore, and the profile it was removing is still here, so the guardian starts it again.
+    }
+    for (const f of agains) {
+      const member = record.children.find((m) => m.pubkey === f.child);
+      if (handled.has(f.again!)) continue;
+      const keyed = flows.some((x) => x.kind === 'child-profile' && x.profile === f.again);
+      // Not made anew: the child is not in the family, or has a profile here already, which can be the new one itself. What was begun is undone, or kept and marked, as for any other flow.
+      if (member === undefined || (await profileOf(db, snap, member.pubkey)) !== null) {
+        if (keyed) await undo(f.again!);
+        continue;
+      }
+      // Keys made for the new profile are under the old escrow, which is never opened: they go, and the request begins again with an id of its own.
+      if (keyed) await undoChildProfile(c, f.again!);
+      await ensureGuardianLock(c);
+      const id = keyed ? newId(c.ports.rng) : f.again!;
+      await writeChildProfileProgress(c.kc, { v: 1, state: 'begun', profileId: id, child: member.pubkey, label: member.name.slice(0, 64), platform: c.opts.platform ?? 'web', device: null, confirmed: false, record: null });
+      count({ flow: { kind: 'child-profile', step: 'begun', vault: null, child: member.pubkey, profile: id, device: null, alone: true } });
     }
   } catch (e) {
     if (e instanceof Stop) {
@@ -1154,7 +1335,7 @@ async function stepFamilyFlows(c: Ctx): Promise<void> {
     throw e;
   }
   await writeFamilyMaking(db, c.id, out);
-  await move(c, { step: 'escrowing', family: { resumed, undone } });
+  await move(c, { step: 'escrowing', family: { resumed, undone, ...(kept > 0 ? { kept } : {}) } });
 }
 
 /** spec 15 §3: the guardian's own app lock comes before any child key is kept; a re-keyed guardian starts without one. */
@@ -1355,7 +1536,7 @@ async function stepCleaning(c: Ctx): Promise<RekeyResult> {
     return { ok: false, reason: 'no-profile' };
   }
   const names = new Map((await ports.db.profiles()).map((p) => [p.id, p.name]));
-  const cuts = pendingCuts(F(c).snapshot(), c.row.person, await heldDevices(ports.db, c.id));
+  const after = F(c).snapshot(), cuts = pendingCuts(after, c.row.person, await heldDevices(ports.db, c.id));
   return {
     ok: true,
     profile: r.row,
@@ -1365,6 +1546,7 @@ async function stepCleaning(c: Ctx): Promise<RekeyResult> {
     family: c.p.family ?? { resumed: 0, undone: 0 },
     cuts,
     willCut: c.p.willCut ?? [],
+    tell: toTell(after, c.p.kidsGone ?? []).map((d) => namedKid(after!, d)),
   };
 }
 

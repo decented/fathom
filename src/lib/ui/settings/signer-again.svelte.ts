@@ -14,6 +14,7 @@ export type SignerAgainPhase =
   | { kind: 'failed'; error: MessageId }
   | { kind: 'done' };
 
+// "Nothing was saved" (`failed.unknown`) is said only of a pairing that failed: after anything else what was kept is not known here.
 const FAILED: Record<string, MessageId> = {
   TimeoutError: 'setup.signin.failed.timeout',
   SignerUnavailable: 'setup.signin.failed.unavailable',
@@ -68,7 +69,7 @@ export function createSignerAgain(ports: SignerAgainPorts) {
       await work;
     } catch {
       // A chunk that did not load: an attempt that ended, so the screen says so and offers Try again.
-      if (mine === attempt) phase = { kind: 'failed', error: 'setup.signin.failed.unknown' };
+      if (mine === attempt) phase = { kind: 'failed', error: 'setup.signin.failed.unclear' };
     }
   }
 
@@ -84,7 +85,7 @@ export function createSignerAgain(ports: SignerAgainPorts) {
       else if (r && !r.ok && 'disconnect' in r && r.disconnect) await remember(r.disconnect);
       return;
     }
-    if (r === null) phase = { kind: 'failed', error: 'setup.signin.failed.unknown' };
+    if (r === null) phase = { kind: 'failed', error: 'setup.signin.failed.unclear' };
     else if (r.ok) phase = { kind: 'done' };
     else if ('retry' in r) phase = { kind: r.reason === 'allow-always-off' ? 'allow-always-off' : 'unreachable', stuck: r };
     else if (r.reason === 'different-identity') {
@@ -92,7 +93,7 @@ export function createSignerAgain(ports: SignerAgainPorts) {
       phase = { kind: 'wrong-person', npub: r.disconnect.shortNpub };
     } else if (r.reason === 'pairing-failed' || r.reason === 'closed') {
       if (r.disconnect) await remember(r.disconnect);
-      phase = { kind: 'failed', error: r.reason === 'pairing-failed' ? (FAILED[r.error] ?? 'setup.signin.failed.unknown') : 'setup.signin.failed.unknown' };
+      phase = { kind: 'failed', error: r.reason === 'pairing-failed' ? (FAILED[r.error] ?? 'setup.signin.failed.unknown') : 'setup.signin.failed.unclear' };
     } else phase = { kind: 'starting' }; // not needed, or another tab holds it: the screen says so from the session's state.
   }
 
@@ -119,7 +120,7 @@ export function createSignerAgain(ports: SignerAgainPorts) {
       try {
         await settle(await p.stuck.retry(), mine);
       } catch {
-        if (mine === attempt) phase = { kind: 'failed', error: 'setup.signin.failed.unknown' };
+        if (mine === attempt) phase = { kind: 'failed', error: 'setup.signin.failed.unclear' };
       } finally {
         busy = false;
       }

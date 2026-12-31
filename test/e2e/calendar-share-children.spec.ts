@@ -118,7 +118,7 @@ test('a guardian shares a followed calendar with a child: events wait, are share
     await expect(page.getByText("Anything the organiser writes will appear in Sam's calendars without you seeing it first.")).toBeVisible();
     await page.getByRole('radio', { name: 'Let me check each event first' }).check();
     await page.getByRole('button', { name: 'Share with these children' }).click();
-    await page.getByRole('dialog').getByRole('button', { name: 'Create audience', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Continue', exact: true }).click();
     await expect(page.getByText('Shared with Sam. Let me check each event first.')).toBeVisible({ timeout: 60_000 });
 
     // C.4 check-first: both events wait, and a count shows on the Calendar screen. Nothing is on the family calendar yet.
@@ -242,7 +242,7 @@ test('a guardian shares a private calendar with a child, check-first: Share puts
     await expect(page.getByText(/will appear in Sam's calendars without you seeing it first/)).toHaveCount(0);
     await page.getByRole('radio', { name: 'Let me check each event first' }).check();
     await page.getByRole('button', { name: 'Share with these children' }).click();
-    await page.getByRole('dialog').getByRole('button', { name: 'Create audience', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Continue', exact: true }).click();
     await expect(page.getByText('Shared with Sam. Let me check each event first.')).toBeVisible({ timeout: 60_000 });
 
     // Both entries wait; sharing one puts it on the family calendar (the rule survived being saved on a private follow, X-1).

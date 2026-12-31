@@ -82,7 +82,7 @@ describe('the chain copies for a joining guardian', () => {
     expect(seen.sort()).toEqual(h.records().map((event) => event.id).sort());
   });
 
-  it('retires the copies once the record lists a device for the guardian, and stores none after', async () => {
+  it('retires the copies once the record lists a device for the guardian, and stores none for their identity after', async () => {
     const h = await harness();
     await h.f.ensureGuardianChains({ expectedRecord: h.f.snapshot()!.ledger.record.eventId });
     expect(await h.staged()).toHaveLength(2);
@@ -90,7 +90,10 @@ describe('the chain copies for a joining guardian', () => {
     const expectedRecord = h.f.snapshot()!.ledger.record.eventId;
     expect(await h.f.wrapPublication().retireSuperseded({ expectedRecord })).toEqual({ kind: 'retired', count: 2 });
     expect(await h.staged()).toEqual([]);
-    expect(await h.f.ensureGuardianChains({ expectedRecord })).toEqual({ kind: 'stored', count: 0 });
+    // Their device, which named the first version when it bound itself, gets the one after it (record-versions.ts).
+    expect(await h.f.ensureGuardianChains({ expectedRecord })).toEqual({ kind: 'stored', count: 1 });
+    const [copy] = (await h.store.events()).filter((value) => value.kind === 1059).filter((value) => value.wire.includes(h.s.fx.devices.dadPhone.pubkey));
+    expect(await h.staged()).toEqual([copy!.id]);
   });
 
   it('keeps each version\'s marker after retirement: a guardian whose devices are all removed later is sent only the versions not sent before', async () => {

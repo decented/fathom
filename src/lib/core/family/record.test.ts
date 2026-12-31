@@ -121,13 +121,14 @@ describe('record rejection rules and caps', () => {
     ['more than 16 relays', { storage: { mode: 2, relays: Array.from({ length: 17 }, (_, i) => `wss://r${i}.example`), media: [] } }],
     ['more than 16 media servers', { storage: { mode: 2, relays: [], media: Array.from({ length: 17 }, (_, i) => `https://m${i}.example`) } }],
     ['more than 32 vaults', { vaults: Array.from({ length: 33 }, () => ({ pubkey: sam.pubkey, vault_id: '1a'.repeat(16), root_fp: '2b'.repeat(32), root_n: 1, tiers: {} })) }],
-    ['more than 32 device keys for a member', { devices: { [sam.pubkey]: Array.from({ length: 33 }, (_, i) => key(i + 1)) } }],
+    ['more than 64 device keys for a member', { devices: { [sam.pubkey]: Array.from({ length: 65 }, (_, i) => key(i + 1)) } }],
+    ['more than 32 legacy keys', { legacy_keys: Array.from({ length: 33 }, (_, i) => key(i + 1)) }],
     ['a tier named __proto__', { vaults: [{ pubkey: sam.pubkey, vault_id: '1a'.repeat(16), root_fp: '2b'.repeat(32), root_n: 1, tiers: JSON.parse(`{"__proto__":"${'3c'.repeat(16)}"}`) }] }],
   ])('refuses %s', (_name, extra) => {
     expect(parseWith(extra)).toBeNull();
   });
   it('accepts the caps exactly', () => {
-    expect(parseWith({ devices: { [sam.pubkey]: Array.from({ length: 32 }, (_, i) => key(i + 1)) } })).not.toBeNull();
+    expect(parseWith({ devices: { [sam.pubkey]: Array.from({ length: 64 }, (_, i) => key(i + 1)) } })).not.toBeNull();
   });
 });
 

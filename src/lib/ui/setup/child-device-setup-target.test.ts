@@ -15,17 +15,45 @@ vi.mock('../../core/sync/child-device-setup', () => ({ proveChildDeviceSetup: ()
 const install = vi.hoisted(() => vi.fn());
 vi.mock('../../app/child-device-setup', () => ({ installChildDevice: install }));
 
-describe('a child\'s set-up target when the install fails', () => {
-  it('an install that throws leaves no install under way, so the hidden limit applies again', async () => {
-    install.mockRejectedValue(new Error('the store refused'));
-    const target = createChildDeviceSetupTarget({ collect: (async ({ accept }: { accept(wire: string): void }) => { accept('wire'); }) as never,
-      install: { rng: insecureSeededRng('child-target'), clock: fixedClock(1_800_000_000) } as never });
+describe('a child\'s set-up target when receiving fails', () => {
+  const make = (collect: (input: { accept(wire: string): void }) => Promise<void>) => createChildDeviceSetupTarget({ collect: collect as never, install: { rng: insecureSeededRng('child-target'), clock: fixedClock(1_800_000_000) } as never });
+  const gives = async ({ accept }: { accept(wire: string): void }): Promise<void> => { accept('wire'); };
+  it('an install that throws leaves no install under way, so the hidden limit applies again, and the step is not left on Receiving: Receive works again', async () => {
+    install.mockReset(); install.mockRejectedValueOnce(new Error('the store refused')).mockResolvedValueOnce({ ok: true, profile: {} });
+    const target = make(gives);
     await target.start({ video: {} as HTMLVideoElement });
-    expect(target.state.phase).toBe('words');
+    expect(target.state.phase).toBe('words'); const words = target.state.words;
     await expect(target.receive()).rejects.toThrow('the store refused');
-    expect(install).toHaveBeenCalled();
-    expect(target.state.installing).toBe(false);
+    expect(target.state).toMatchObject({ phase: 'not-saved', installing: false, words });
     expect(childTargetLimited(target.state)).toBe(true);
+    await target.receive();
+    expect(install).toHaveBeenCalledTimes(2); expect(target.state).toMatchObject({ phase: 'done', words: null });
+    await target.close();
+  });
+  it('a read that failed is not told as data that has not arrived yet', async () => {
+    let fails = true;
+    const target = make(async () => { if (fails) throw new Error('no relay'); });
+    await target.start({ video: {} as HTMLVideoElement });
+    await target.receive(); expect(target.state.phase).toBe('not-fetched');
+    fails = false;
+    await target.receive(); expect(target.state.phase).toBe('none');
+    await target.close();
+  });
+  it('a guardian\'s unfinished request ends the step with that guardian\'s name', async () => {
+    install.mockReset(); install.mockResolvedValue({ ok: false, reason: 'being-made', by: 'Alex' });
+    const target = make(gives);
+    await target.start({ video: {} as HTMLVideoElement }); await target.receive();
+    expect(target.state).toMatchObject({ phase: 'being-made', by: 'Alex', words: null, installing: false });
+    await target.close();
+  });
+  it('a failure right after the scan puts the scan back, rather than staying on Loading with the camera off', async () => {
+    let fails = true;
+    const steady = insecureSeededRng('child-target-key');
+    const target = createChildDeviceSetupTarget({ collect: (async () => {}) as never, install: { rng: { bytes: (n: number) => { if (fails) throw new Error('no randomness'); return steady.bytes(n); } }, clock: fixedClock(1_800_000_000) } as never });
+    await expect(target.start({ video: {} as HTMLVideoElement })).rejects.toThrow('no randomness');
+    expect(target.state).toMatchObject({ phase: 'idle', words: null });
+    fails = false;
+    await target.start({ video: {} as HTMLVideoElement }); expect(target.state.phase).toBe('words');
     await target.close();
   });
 });

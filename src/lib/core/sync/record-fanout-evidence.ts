@@ -6,7 +6,8 @@ import { wireBytes, RecordFanoutError } from './record-wrap';
 
 /** Shared record retry schema/naming only. Plaintext must already have been
  * authenticated; neither these decoders nor creation evidence grant publication. */
-export type RecordFanoutRole = 'guardian-identity' | 'device';
+/** `listed-device`: a guardian's device the accepted record lists whose binding this device can't read (`recordFanoutGuard`). */
+export type RecordFanoutRole = 'guardian-identity' | 'device' | 'listed-device';
 export type RecordFanoutTuple = ['family-record', 1, string, string, string, string, RecordFanoutRole, string];
 export interface RecordFanoutRecipient { role: RecordFanoutRole; key: string; binding: string | null }
 export interface RecordFanoutIntent { v: 1; tuple: RecordFanoutTuple; sourceDigest: string; wrapId: string; proofName: string }
@@ -19,7 +20,7 @@ const exactObject = (value: unknown, fields: readonly string[]): value is Record
   && Object.keys(value).length === fields.length && fields.every((key) => Object.hasOwn(value, key));
 const tupleOk = (value: unknown): value is RecordFanoutTuple => Array.isArray(value) && value.length === 8 && value[0] === 'family-record' && value[1] === 1
   && typeof value[2] === 'string' && value[2].length === 32 && HEX32.test(value[2]) && [3, 4, 5, 7].every((i) => typeof value[i] === 'string' && value[i].length === 64 && HEX64.test(value[i]))
-  && (value[6] === 'guardian-identity' || value[6] === 'device');
+  && (value[6] === 'guardian-identity' || value[6] === 'device' || value[6] === 'listed-device');
 function parseMetadata(value: string, fields: readonly string[]): Record<string, unknown> {
   if (typeof value !== 'string' || value.length > METADATA_MAX_CHARS || wireBytes(value) > METADATA_MAX_CHARS) invalid();
   let parsed: unknown;
@@ -38,7 +39,7 @@ export function decodeRecordFanoutProof(value: string, key: Uint8Array, name: st
   if (parsed.stage !== 'staged-no-dispatch' || typeof parsed.wrapId !== 'string' || parsed.wrapId.length !== 64 || !HEX64.test(parsed.wrapId)
     || typeof parsed.sourceDigest !== 'string' || parsed.sourceDigest.length !== 64 || !HEX64.test(parsed.sourceDigest) || typeof parsed.wireDigest !== 'string' || parsed.wireDigest.length !== 64 || !HEX64.test(parsed.wireDigest)
     || typeof parsed.senderBinding !== 'string' || parsed.senderBinding.length !== 64 || !HEX64.test(parsed.senderBinding)
-    || (parsed.tuple as RecordFanoutTuple)[6] === 'guardian-identity' && parsed.recipientBinding !== null
+    || (parsed.tuple as RecordFanoutTuple)[6] !== 'device' && parsed.recipientBinding !== null
     || (parsed.tuple as RecordFanoutTuple)[6] === 'device' && (typeof parsed.recipientBinding !== 'string' || parsed.recipientBinding.length !== 64 || !HEX64.test(parsed.recipientBinding))
     || parsed.intentName !== recordFanoutIntentName(key, parsed.tuple as RecordFanoutTuple) || name !== recordFanoutProofName(key, parsed.wrapId)) invalid();
   return parsed as unknown as RecordFanoutProof;

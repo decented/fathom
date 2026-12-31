@@ -96,6 +96,8 @@ export interface Drafts {
   touch(id: string): void;
   /** Writes the tracked editor now (all of them without an id). */
   flush(id?: string): Promise<void>;
+  /** After `flush`: true when nothing the tracked editor handed over is still waiting to be stored. False when it is no longer tracked (its draft was removed or erased), or this tab cannot write. */
+  kept(id: string): boolean;
   /** Deletes the draft and its media rows. Explicit discards also reject on failure so the screen can offer a retry. */
   remove(id: string, options?: { explicit: boolean }): Promise<void>;
   /**
@@ -472,6 +474,11 @@ export function createDrafts(deps: DraftsDeps): Drafts {
     async flush(id) {
       const ids = id === undefined ? [...tracked.keys()] : tracked.has(id) ? [id] : [];
       await Promise.all(ids.map((i) => run(i, tracked.get(i)!)));
+    },
+
+    kept(id) {
+      const t = tracked.get(id);
+      return t !== undefined && key !== null && !closing && deps.writable() && t.pending.size === 0 && (t.clear === undefined || t.clear.done);
     },
 
     async remove(id, options) {

@@ -8,7 +8,7 @@ const ID = '11'.repeat(16), DEVICE = '22'.repeat(32), INNER = '33'.repeat(32);
 const BINDING = { fact: '44'.repeat(32), head: '55'.repeat(32), frontier: '66'.repeat(32) };
 async function harness() {
   const s = scenario(); s.standardFamily();
-  const build = () => rebuild({ events: s.events, seedRecords: s.fx.recordEvents, anchor: s.fx.people.mum.pubkey, familyId: s.fx.familyId,
+  const build = () => rebuild({ removals: [], events: s.events, seedRecords: s.fx.recordEvents, anchor: s.fx.people.mum.pubkey, familyId: s.fx.familyId,
     keys: async () => ({ keyFor: s.fx.keyFor, tierIndex: s.fx.tierIndex }), caches: { verify: new Set(), open: new Map() } });
   let context: SourceLeaseContext | null = { snapshot: (await build())!, session: 'actual-session-nonce', revision: 'actual-session-nonce:0' };
   let capture = () => context;

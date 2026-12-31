@@ -1,17 +1,18 @@
 <script lang="ts">
-  import { openableProfiles } from '../profile/openable-profiles';
+  import { childHere as hasProfileHere } from '../profile/openable-profiles';
   import type { Snippet } from 'svelte';
   import { MediaQuery } from 'svelte/reactivity';
   import { innerHeight as viewportHeight, innerWidth as viewportWidth } from 'svelte/reactivity/window';
   import { page } from '$app/state';
-  import { RESTORE_RECOVER_ID } from '../../app/device-db';
-  import { finishingView } from '../backup/finishing';
-  import { type MessageId, t } from '../t';
-  import type { familyHost } from '../settings/family-host.svelte';
+  import { t } from '../t';
   import { watchArrivals } from '../log/blob-arrivals';
+  import { liveSnapshot } from '../log/live.svelte';
   import { isActive, PRIMARY_NAV, SETTINGS_NAV } from './nav';
+  import { removedAs } from './removed-line';
+  import { waitsHere } from './waits-here';
   import { lazyParts, part } from './lazy-part.svelte';
   import { shell } from './shell.svelte';
+  import { question } from '../share/asking.svelte';
   import RemovedNotice from '../setup/RemovedNotice.svelte';
   import SignerAgainLine from '../settings/SignerAgainLine.svelte';
   import SignerAskLine from '../settings/SignerAskLine.svelte';
@@ -25,36 +26,21 @@
 
   // Spec 05 §6: blobs fetched from the media servers reach the views that show them.
   const openSession = $derived(shell.snap.session);
+  const live = liveSnapshot();
+  const removed = $derived(removedAs(live.value, shell.snap.profile));
+  const waits = $derived(waitsHere(live.value));
   $effect(() => watchArrivals(openSession));
+  // A question about sharing never outlives the page or the frame it was asked in: going back, or locking the app, shares nothing.
+  const path = $derived(page.url.pathname);
+  $effect(() => {
+    void path;
+    return () => question.now?.answer({ kind: 'close' });
+  });
   const readOnly = $derived(shell.snap.sessionState?.readOnly === true);
-  // Spec 01 §4 "Resuming, in detail": until a restored profile's recovery has finished the app says so and holds new saves; what it waits for is named.
-  const finishing = $derived(shell.finishingRestore ? finishingView(shell.snap.sessionState?.scheduler.waiting.find((w) => w.what === RESTORE_RECOVER_ID)) : null);
-  // The unreadable recovery note's way out (spec 01 §4 "Resuming, in detail"): Stop finishing warns first, then clears the note.
-  let confirmingStop = $state(false);
-  let stopFailed = $state(false);
-  async function stopFinishing(): Promise<void> {
-    try {
-      const { familyHost } = await import('../settings/family-host.svelte');
-      stopFailed = !(await familyHost.stopFinishingRestore());
-    } catch (e) {
-      console.error(e); // the code could not load
-      stopFailed = true;
-    }
-    confirmingStop = false;
-  }
-  // The refused-for-good restore's way out (spec 01 §4 "A refusal there offers giving up"): Give this restore up asks first, then `abandonRestore`.
-  let confirmingGiveUp = $state(false);
-  let giveUpFailed = $state<MessageId | null>(null);
-  async function giveUp(): Promise<void> {
-    let r: Awaited<ReturnType<typeof familyHost.giveUpFinishingRestore>> | null = null;
-    try { const { familyHost } = await import('../settings/family-host.svelte'); r = await familyHost.giveUpFinishingRestore(); } catch { /* shown as the failure below */ }
-    confirmingGiveUp = false;
-    giveUpFailed = r === null ? 'restore.finishing.giveUpFailed' : r === 'gone' ? null : r === 'too-late' ? 'setup.restore.giveUpRefused' : r === 'open-elsewhere' ? 'setup.restore.problem.openElsewhere' : 'restore.finishing.giveUpFailed';
-  }
   const childView = $derived(shell.snap.profile?.role === 'guardian'
     ? shell.snap.people.find(person => person.pubkey === shell.snap.viewing && person.role === 'child')
     : undefined);
-  const childHere = $derived(childView && openableProfiles(shell.snap).some(profile => profile.person === childView?.pubkey && profile.role === 'child'));
+  const childHere = $derived(childView && hasProfileHere(shell.snap, childView.pubkey));
   let handingOver = $state(false);
   // Reserve scroll margins for the parts of the frame that actually stay pinned (WCAG 2.4.11).
   // At large text sizes, or with the keyboard open, the bars can fill the entire window. Let the top
@@ -177,32 +163,8 @@
   {#await part(import('../settings/CutsBanner.svelte')) then banner}{#if banner}<banner.default />{/if}{/await}
   <!-- spec 09 B.6: a removed device could read a shared calendar, so its code needs replacing (Settings, Calendars asks). -->
   {#if shell.snap.profile && shell.snap.profile.role !== 'child'}{#await part(import('../settings/CompromisedBanner.svelte')) then banner}{#if banner}<banner.default />{/if}{/await}{/if}
-  {#if finishing}
-    <div class="banner" role="status">
-      {#if finishing.id === 'restore.finishing.waiting' || finishing.id === 'restore.finishing.final'}{t(finishing.id, { reason: t(finishing.reason) })}{:else}{t(finishing.id)}{/if}
-      {#if finishing.retry}<button type="button" onclick={() => shell.retryWork()}>{t('restore.finishing.retry')}</button>{/if}
-      {#if 'giveUp' in finishing}
-        {#if confirmingGiveUp}
-          <p>{t('setup.restore.giveUpBody')}</p>
-          <button type="button" onclick={() => void giveUp()}>{t('setup.restore.giveUpConfirm')}</button>
-          <button type="button" onclick={() => (confirmingGiveUp = false)}>{t('setup.remove.keep')}</button>
-        {:else}
-          <button type="button" onclick={() => (confirmingGiveUp = true)}>{t('setup.restore.giveUp')}</button>
-        {/if}
-        {#if giveUpFailed}<p role="alert">{t(giveUpFailed)}</p>{/if}
-      {/if}
-      {#if 'stop' in finishing}
-        {#if confirmingStop}
-          <p>{t('restore.finishing.stopWarning')}</p>
-          <button type="button" onclick={() => void stopFinishing()}>{t('restore.finishing.stopConfirm')}</button>
-          <button type="button" onclick={() => (confirmingStop = false)}>{t('restore.finishing.stopKeep')}</button>
-        {:else}
-          <button type="button" onclick={() => (confirmingStop = true)}>{t('restore.finishing.stop')}</button>
-        {/if}
-        {#if stopFailed}<p role="alert">{t('restore.finishing.stopFailed')}</p>{/if}
-      {/if}
-    </div>
-  {/if}
+  <!-- Spec 01 §4 "Resuming, in detail": until a restored profile's recovery has finished the app says so and holds new saves; what it waits for is named. -->
+  {#if shell.finishingRestore}{#await part(import('../backup/RestoreBanner.svelte')) then banner}{#if banner}<banner.default />{/if}{/await}{/if}
 
   <nav class="nav" class:scrolling={scrollDock} aria-label={t('nav.primary')} bind:offsetHeight={dockHeight}>
     <ul>
@@ -222,6 +184,10 @@
   </nav>
 
   <main id="main" tabindex="-1" onfocusin={handleMainFocus}>
+    <!-- spec 15 §1, 02 §4: this device was removed and says so on every page. In the page and not the banner row, where another banner would lie over it. -->
+    {#if removed}{#await part(import('../settings/RemovedHereLine.svelte')) then line}{#if line}<line.default as={removed} />{/if}{/await}{/if}
+    <!-- spec 15 §1, 04 §5: this device waits for the managing guardian's yes and says so on every page. -->
+    {#if waits}{#await part(import('../settings/WaitsLine.svelte')) then line}{#if line}<line.default by={waits.by} />{/if}{/await}{/if}
     <RemovedNotice />
     {#if import.meta.env.VITE_FATHOM_TARGET === 'android'}
       {#await part(import('../calendar/capture/AndroidShare.svelte')) then share}{#if share}<share.default />{/if}{/await}
@@ -237,6 +203,11 @@
     {#await part(import('./HandoverDialog.svelte')) then hand}
       {#if hand}<hand.default confirm={onhandover} cancel={() => (handingOver = false)} />{/if}
     {/await}
+  {/if}
+  <!-- The one question before anything gets new readers (spec 08 §4). -->
+  {#if question.now}
+    {@const asking = question.now}
+    {#await part(import('../share/ShareQuestion.svelte'), () => asking.answer({ kind: 'close' })) then ask}{#if ask}{#key asking}<ask.default {asking} />{/key}{/if}{/await}
   {/if}
   <!-- The reminder scheduler (calendar recurrence and the notification plumbing) loads after the frame is up; it is not part of the first screen. -->
   {#await part(import('../reminders/ReminderHost.svelte')) then host}

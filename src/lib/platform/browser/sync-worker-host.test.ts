@@ -242,6 +242,19 @@ describe('one Worker pool shared by views', () => {
     await one; await two; await elsewhere; await h.pool.close();
   });
 
+  it('a socket no publication opened is told to every view, with the publications of its own that will ride it', async () => {
+    const h = poolHarness(), a = h.view([ENDPOINT, OTHER]), b = h.view([ENDPOINT]), one = a.send(ENDPOINT), elsewhere = b.send(ENDPOINT, 'cd'.repeat(32)); await h.ready();
+    h.result(h.publishes()[1]!.request); await elsewhere;
+    const notices = new Map<string, unknown[]>();
+    for (const [name, view] of [['a', a], ['b', b]] as const) { notices.set(name, []); view.transport.subscribeConnection((event) => { notices.get(name)!.push(event); }); }
+    h.w.emit({ type: 'opened', scope: h.w.scope(), endpoint: ENDPOINT, connectionId: 'pool:2' });
+    h.w.emit({ type: 'opened', scope: h.w.scope(), endpoint: 'wss://stranger.example', connectionId: 'pool:3' }); await flush();
+    const connectionId = expect.stringMatching(/-pool:2$/);
+    expect(notices.get('a')).toEqual([{ endpoint: ENDPOINT, connectionId, eventIds: ['ab'.repeat(32)] }]);
+    expect(notices.get('b')).toEqual([{ endpoint: ENDPOINT, connectionId }]);
+    h.result(h.publishes()[0]!.request); await one; await h.pool.close();
+  });
+
   it('a view cannot use an endpoint only another view is configured for', async () => {
     const h = poolHarness(), a = h.view([ENDPOINT]), b = h.view([OTHER]), held = b.send(OTHER); await h.ready();
     expect(await a.send(OTHER, 'cd'.repeat(32))).toEqual({ kind: 'error', code: 'protocol' });
@@ -282,6 +295,13 @@ describe('one Worker pool shared by views', () => {
     await h.clock.advance(2_000); await op.settled;
     expect(h.w.port.terminate).not.toHaveBeenCalled(); expect(h.start).toHaveBeenCalledOnce();
     h.result(h.publishes()[0]!.request); expect(await held).toEqual({ kind: 'accepted' });
+    await h.pool.close();
+  });
+
+  it('has room for three live subscriptions on each of four relays (spec 05 §6), and no more', async () => {
+    const h = poolHarness(), a = h.view([ENDPOINT]), callbacks: FiniteFactReceiveCallbacks = { batch: async () => 'ack', authenticate: async () => ({ kind: 'unavailable', reason: 'closed' }) };
+    const open = Array.from({ length: 13 }, () => a.transport.live({ endpoint: ENDPOINT, filter: { kinds: [4470], authors: ['ef'.repeat(32)], limit: 32 } } as const, callbacks, new AbortController().signal)); await h.ready();
+    expect(h.w.sent.filter((message) => message.type === 'live-start')).toHaveLength(12); expect((await open[12]!.result).stop).toEqual({ kind: 'unavailable', reason: 'busy' });
     await h.pool.close();
   });
 

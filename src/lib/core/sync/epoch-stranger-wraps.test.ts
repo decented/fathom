@@ -1,7 +1,7 @@
 import { getEventHash } from 'nostr-tools/pure';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { signDeterministic } from '../../../../test/deterministic-sign';
-import { scenario } from '../../../../test/fixtures/scenario';
+import { listDevices, scenario } from '../../../../test/fixtures/scenario';
 import { prepareWrapOriginFixture } from '../../../../test/fixtures/wrap-origin';
 import { sealedMeta } from '../../../../test/sealed-meta';
 import { browserEndpointCodec } from '../../platform/browser/sync-endpoint';
@@ -10,6 +10,7 @@ import { fromHex, toHex, utf8 } from '../bytes';
 import type { VerifiedEvent } from '../events/event';
 import { newDeviceKey, readFactTags, type DeviceKey } from '../events/fact-event';
 import { wireJson } from '../events/wire';
+import { epochBringersName, readBringers } from '../keys/epoch-bringers';
 import { epochIndexName, epochKeyName, rootKeyName } from '../keys/keyring';
 import { epochId, rootFingerprint, tierKey } from '../keys/vault';
 import { fixedClock, inProcessLocks, insecureSeededRng, memoryKeyStore } from '../ports';
@@ -45,9 +46,16 @@ function fromFamily(source: DeviceKey, to: string, nonce: string): EventRow {
   return row(outer);
 }
 
+/** What anybody can send: a wrap whose seal names a device of the family as its author, with a signature that isn't that device's. */
+function named(sender: string, to: string, nonce: string): EventRow {
+  const rng = insecureSeededRng('stranger-wraps-named-' + nonce), ephemeral = newDeviceKey(rng), outerKey = nip44.getConversationKey(ephemeral.secretKey, to);
+  const seal = { kind: 13, pubkey: sender, created_at: NOW, tags: [], content: 'x' }, wire = wireJson({ ...seal, id: getEventHash(seal), sig: '00'.repeat(64) } as unknown as VerifiedEvent);
+  return row(signDeterministic({ kind: 1059, created_at: NOW, tags: [['p', to]], content: nip44.encrypt(wire, outerKey, rng.bytes(32)) }, ephemeral.secretKey));
+}
+
 /** Dad's device receiving Mum's `family` keys from Mum's phone. */
-async function receiver() {
-  const s = scenario(); s.standardFamily();
+async function receiver(tablet?: { key: DeviceKey; listed: boolean }) {
+  const s = scenario(tablet ? { tablet: { key: tablet.key, owner: 'mum' } } : {}); s.standardFamily(); if (tablet?.listed) listDevices(s, 'mum', tablet.key);
   const keys = memoryKeyStore(), locks = inProcessLocks(), dad = s.fx.vaults.dad, store = memoryStore(); stores.push(store);
   await keys.put(rootKeyName(dad.vaultId, rootFingerprint(dad.root)), fromHex(dad.root, 32));
   await store.commit({ events: { put: s.events.map(row) }, meta: await sealedMeta(keys, { [META.anchor]: s.fx.people.mum.pubkey, [META.familyId]: s.fx.familyId, [META.records]: JSON.stringify(s.fx.recordEvents.map(wireJson)) }) });
@@ -118,7 +126,24 @@ describe('a stranger’s wraps can slow an epoch delivery or a fan-out, never st
     const h = await receiver();
     const facts = junk(EPOCH_HELD_MAX_ROWS + 1, h.to, 16).map((value): EventRow => ({ ...value, kind: 4460 }));
     await h.store.commit({ events: { put: facts } });
-    expect(await h.accept(h.wrap('past-facts'))).toEqual({ kind: 'refused', reason: 'scope-too-large' });
+    expect(await h.accept(h.wrap('past-facts'))).toEqual({ kind: 'refused', reason: 'store-too-large' });
+  });
+  it('a delivery with nothing new in it says nothing of that size: the sender is noted for its keys, and a new key is still refused', async () => {
+    const tablet = newDeviceKey(insecureSeededRng('stranger-wraps-tablet')), h = await receiver({ key: tablet, listed: true }), tier = h.s.fx.vaults.mum.tiers.family!, epoch = epochId(1, h.s.fx.vaults.mum.root);
+    expect(await h.accept(h.wrap('before'))).toMatchObject({ kind: 'accepted', added: 1 });
+    await h.store.commit({ events: { put: junk(EPOCH_HELD_MAX_ROWS + 1, h.to, 16).map((value): EventRow => ({ ...value, kind: 4460 })) } });
+    const noted = async () => readBringers(await h.keys.get(epochBringersName(tier))), before = await noted(); await h.keys.delete(epochBringersName(tier));
+    expect(await h.accept(h.wrap('again'))).toEqual({ kind: 'accepted', added: 0, refold: 'ready' }); expect(await noted()).toEqual(before);
+    expect((await noted()).from[epoch]!.devices).toEqual([h.s.fx.devices.mumPhone.pubkey]);
+    // From a listed one whose binding isn't here, it waits without a word, and nobody is noted; only a new key is what the size stands in the way of.
+    expect(await h.accept(h.wrap('unread', [1], tablet))).toEqual({ kind: 'held', reason: 'missing-proof' }); expect(await noted()).toEqual(before);
+    expect(await h.accept(h.wrap('more', [1, 2]))).toEqual({ kind: 'refused', reason: 'store-too-large' });
+  });
+  it('and a staged delivery is then refused for that size, not as something wrong with it', async () => {
+    const h = await prepareWrapOriginFixture(); fixtures.push(h);
+    const port = h.core.outbox() as SessionOutbox, endpoint = (await port.read()).configuration.relays[0]!.id;
+    await h.store.commit({ events: { put: junk(EPOCH_HELD_MAX_ROWS + 1, h.s.fx.devices.mumPhone.pubkey, 16).map((value): EventRow => ({ ...value, kind: 4460 })) } });
+    expect(await port.inspectEpochPublication({ expectedRecord: h.head, wrapId: h.epochRow.id, endpoint })).toEqual({ kind: 'refused', reason: 'scope-too-large' });
   });
 });
 
@@ -154,6 +179,14 @@ describe('a long-lived honest device (no attacker)', { timeout: 240_000 }, () =>
     await h.f.receive([h.s.removeByIdentity('dadPhone', 'mumPhone', 'mum', '0')]);
     expect(h.f.snapshot()!.ledger.devices.get(h.s.fx.devices.mumPhone.pubkey)?.cut).not.toBeNull();
     expect(await h.accept(other('direct-4'))).toEqual({ kind: 'held', reason: 'missing-proof' });
+  });
+  it('nor do those of a bound device the record doesn’t list, or a stranger’s that only name a family device as their sender', async () => {
+    const tablet = newDeviceKey(insecureSeededRng('stranger-wraps-unlisted')), h = await receiver({ key: tablet, listed: false }), other = (nonce: string) => h.wrap(nonce, [1], newDeviceKey(insecureSeededRng('stranger-wraps-' + nonce)));
+    expect(await h.accept(h.wrap('first'))).toMatchObject({ kind: 'accepted' });
+    await h.f.receive([h.s.bindChild('mumPhone', tablet)]); expect(h.f.snapshot()!.ledger.devices.has(tablet.pubkey)).toBe(true);
+    await lived(h, tablet, 0, 260); expect(await h.accept(other('unlisted-1'))).toEqual({ kind: 'held', reason: 'missing-proof' });
+    await h.store.commit({ events: { put: Array.from({ length: 260 }, (_, index) => named(h.s.fx.devices.mumPhone.pubkey, h.to, String(index))) } });
+    expect(await h.accept(other('unlisted-2'))).toEqual({ kind: 'held', reason: 'missing-proof' });
   });
   it('fan-out and publication carry on with a store past 16,384 rows of its own wraps', async () => {
     const h = await rotator(); await lived(h, h.s.fx.devices.dadPhone, 100, 0);

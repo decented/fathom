@@ -17,7 +17,7 @@ vi.mock('./epoch-fanout-proof', async (original) => {
     return actual.proveEpochFanout(args);
   }) };
 });
-import { addChild, familyWorld, SAM } from '../../../../test/fakes/family-world';
+import { addChild, familyWorld, listDevice, SAM } from '../../../../test/fakes/family-world';
 import { familyFact, latestRecordEvent, nextRecord, signRecord } from '../../app/records';
 import type { ProfileSession } from '../../app/runtime';
 import { newDeviceKey, type DeviceKey } from '../events/fact-event';
@@ -325,11 +325,16 @@ describe('child device set-up (M4 task 10)', () => {
     const scope = new OpeningScope();
     const proof = proveChildDeviceSetup({ qr, device: target, wires: packet.wires, scope });
     const installed = await installChildDevice({ db: w.db, rng: w.rng, clock: w.clock, locks: w.locks, keyStoreFor: w.keyStoreFor,
+      deleteStore: async () => { throw new Error('nothing is replaced here'); },
       openStore: async (device) => { if (!w.stores.has(device)) w.stores.set(device, memoryStore()); return w.stores.get(device)!; } }, { qr, device: target, proof });
     scope.cancel();
     if (!installed.ok) throw new Error(installed.reason);
     expect(installed.profile.role).toBe('child');
     expect(installed.profile.person).toBe(child);
+    // Nothing goes to it before the record lists it (04 §5).
+    expect(await s.fathom().ensureFamilyEpochFanout({ expectedRecord: s.fathom().snapshot()!.ledger.record.eventId })).toMatchObject({ kind: 'unchanged' });
+    await listDevice(w, s, child, target.pubkey);
+    const listing = s.fathom().snapshot()!.ledger.record.eventId; expect(listing).not.toBe(snap.ledger.record.eventId);
     // The guardian's ordinary fan-out now delivers its `family` tier to the child's device too (04 §5); the child's device accepts it below.
     const fanout = await s.fathom().ensureFamilyEpochFanout({ expectedRecord: s.fathom().snapshot()!.ledger.record.eventId });
     expect(fanout).toMatchObject({ kind: 'committed' });
@@ -339,7 +344,7 @@ describe('child device set-up (M4 task 10)', () => {
     await w.main.runtime.closeProfile();
     const cs = await w.open(w.tab().runtime, installed.profile);
     const f = cs.fathom(), childSnap = f.snapshot()!;
-    expect(childSnap.ledger.record.eventId).toBe(snap.ledger.record.eventId);
+    expect(childSnap.ledger.record.eventId).toBe(listing);
     expect(childSnap.ledger.devices.get(target.pubkey)?.person).toBe(child);
     const record = childSnap.ledger.record, guardianVault = record.vaults.find((v) => v.pubkey !== child)!, childVault = record.vaults.find((v) => v.pubkey === child)!;
     const first = (fp: string) => 'e1-' + fp.slice(0, 8);
@@ -399,7 +404,7 @@ describe('child device set-up (M4 task 10)', () => {
     expect(f2.canReadEpoch(childEntry.tiers['own']!, second)).toBe(true);
     await cs2.close();
     // A second install for the same child on this device is refused.
-    expect((await installChildDevice({ db: w.db, rng: w.rng, clock: w.clock, locks: w.locks, keyStoreFor: w.keyStoreFor, openStore: async () => memoryStore() },
+    expect((await installChildDevice({ db: w.db, rng: w.rng, clock: w.clock, locks: w.locks, keyStoreFor: w.keyStoreFor, openStore: async () => memoryStore(), deleteStore: async () => { throw new Error('nothing is replaced here'); } },
       { qr, device: target, proof })).ok).toBe(false);
   });
 });

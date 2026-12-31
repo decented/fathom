@@ -1,14 +1,17 @@
-import { describe, expect, it } from 'vitest';
-import { ADA, addChild, addFinished, familyWorld, type FamilyWorld, SAM, startAdd, until } from '../../../test/fakes/family-world';
+import { describe, expect, it, vi } from 'vitest';
+import { ADA, addChild, addFinished, familyWorld, type FamilyWorld, receiveRecordHead, replaceRecordHead, SAM, startAdd, until } from '../../../test/fakes/family-world';
 import { deviceItemId, HEX64, itemKey, parseWire, readFactTags, readRootsIndex, type Snapshot, verifySignedEvent } from '../core';
-import { addChildStatus, beginAddChild, cancelAddChild, childLinkStates, readAddChild, runAddChild } from './family';
-import { childLocksName, childProfileKeyName, readClientLinksKey } from './key-names';
+import { type AddChildInput, type AddChildProgress, addChildStatus, beginAddChild, cancelAddChild, childLinkStates, readAddChild, runAddChild, settleAddNote } from './family';
+import { ADD_CHILD_NAME, childLocksName, childProfileKeyName, childProfileProgressName, readClientLinksKey, readSealedJson, removeChildName, writeSealedJson } from './key-names';
 import { utf8 } from '../core';
 import { migrateChildLocks } from './child-locks';
 import { type ProfileRow, updateProfile } from './profiles';
-import { beginChildProfile } from './child-profile';
-import { noteFlow } from './family-making';
+import { beginChildProfile, refreshLocalChildAudienceKeys, runChildProfile, unlistedChildProfile } from './child-profile';
+import { beginRemoveChildProfile, beginSetUpAgain, readRemoveChildProgress, runRemoveChildProfile } from './child-removal';
+import { noteFlow, readFamilyMaking } from './family-making';
+import { familyFact, latestRecordEvent, nextRecord, signRecord } from './records';
 import { useBiometric } from '../ui/settings/applock';
+import { childKeyView } from '../ui/settings/child-keys';
 import { CHILD_SIGNER_PERMS } from '../platform/browser/signer';
 
 // Spec 01 §5 (adding a child), 01 §2 (confirming in Fathom), 04 §3 (the child's vault), 02 §3 (child devices, Heartwood without the phone-served route),
@@ -92,6 +95,940 @@ describe('add a child with a profile on this device (spec 01 §5, 02 §3, 15 §3
     const grow = (await w.db.profile(g.id))!;
     expect(grow).toMatchObject({ role: 'guardian', lockRequired: true });
     expect(await readAddChild(gks)).toBeNull();
+    await s.close();
+  });
+});
+
+describe('a same-version record that arrives while a child is being added (spec 01 §3)', () => {
+  const bob = { pubkey: 'ab'.repeat(32), name: 'Bob', colour: 'green' };
+  it.each(['after-persist:add-child-template', 'after-sign:add-child'])('at %s: the version is built again on the record that won, and keeps its member', async (at) => {
+    const w = familyWorld();
+    const g = await w.setUpGuardian();
+    const s = await w.open(w.main.runtime, g);
+    const { profile: _unused, ...noProfile } = SAM;
+    void _unused;
+    const signal = new AbortController().signal;
+    await s.withHost(async (h) => {
+      w.control.nextPersona = 'sam';
+      expect(await beginAddChild(h, w.familyPorts, noProfile)).toEqual({ ok: true });
+      w.control.checkpoint = async (point) => {
+        if (point !== at) return;
+        w.control.checkpoint = null;
+        await replaceRecordHead(w, h, (c) => ({ ...c, guardians: [...(c['guardians'] as unknown[]), bob] }));
+      };
+      expect(await runAddChild(h, w.familyPorts, signal)).toEqual({ status: 'waiting', cause: 'working' });
+      expect(h.fathom().snapshot()!.records.map((r) => r.version)).toEqual([1, 2]);
+      expect(await runAddChild(h, w.familyPorts, signal)).toEqual({ status: 'done' });
+    });
+    const rec = s.snapshot()!.records.at(-1)!;
+    expect(rec.version).toBe(3);
+    expect(rec.guardians).toContainEqual(bob);
+    expect(rec.children.map((c) => c.name)).toEqual(['Sam']);
+    // Spec 01 §3: one link per guardian, the one the winner added included; the person was asked again, with that guardian named.
+    expect(rec.guardians.map((x) => childLinkStates(rec, x.pubkey)[0]!.linked)).toEqual([true, true]);
+    expect(w.confirms.map((c) => c.kind === 'add-child' && c.guardians)).toEqual([['Alex'], ['Alex', 'Bob']]);
+    expect(w.persona('sam').signer.count('sign_event', 4465)).toBe(2);
+    expect(w.errors).toEqual([]);
+    await s.close();
+  });
+
+  /** An add that is run by hand, so each run's outcome is seen. */
+  async function begun(asked: AddChildInput | ((w: FamilyWorld) => AddChildInput) = SAM) {
+    const w = familyWorld();
+    const g = await w.setUpGuardian();
+    const input = typeof asked === 'function' ? asked(w) : asked;
+    const s = await w.open(w.main.runtime, g);
+    const run = () => s.withHost((h) => runAddChild(h, w.familyPorts, new AbortController().signal));
+    const begin = () => s.withHost((h) => beginAddChild(h, w.familyPorts, input));
+    const cancel = () => s.withHost((h) => cancelAddChild(h, w.familyPorts));
+    const progress = () => s.withHost((h) => readAddChild(h.keyStore));
+    const replace = (change: (c: Record<string, unknown>) => Record<string, unknown>) => s.withHost((h) => replaceRecordHead(w, h, change));
+    const receive = (change: (c: Record<string, unknown>) => Record<string, unknown>) => s.withHost((h) => receiveRecordHead(w, h, change));
+    /** Does `act` once, when a run reaches `point`. */
+    const once = (point: string, act: () => unknown): void => {
+      w.control.checkpoint = async (at) => {
+        if (at !== point) return;
+        w.control.checkpoint = null;
+        await act();
+      };
+    };
+    w.control.nextPersona = 'sam';
+    expect(await begin()).toEqual({ ok: true });
+    /** Nothing of the add is left: no progress, no noted flow, no child profile keys, and the guardian's lock is as it was. */
+    const nothingLeft = async (versions = [1, 2], begunProfile: string | null = null) => {
+      expect(await progress()).toBeNull();
+      expect(await readFamilyMaking(w.db, g.id)).toEqual([]);
+      const made = [...w.innerOf(g.id).names].filter((n) => n.startsWith('childprofile:')); // every name ever written
+      if (begunProfile === null) expect(made).toEqual([]);
+      else expect(await s.withHost((h) => h.keyStore.get(childProfileKeyName(begunProfile)))).toBeNull();
+      expect(w.childKeys.size).toBe(0);
+      expect((await w.db.profile(g.id))!.lockRequired).not.toBe(true);
+      expect(s.snapshot()!.records.map((r) => r.version)).toEqual(versions);
+    };
+    return { w, g, s, run, begin, cancel, progress, replace, receive, once, nothingLeft };
+  }
+  /** An add stopped with its version built, on a record another one then replaced by `change`. */
+  async function replacedUnder(input: Parameters<typeof beginAddChild>[2], change: (w: FamilyWorld) => (c: Record<string, unknown>) => Record<string, unknown>) {
+    const add = await begun(input);
+    add.once('after-persist:add-child-template', () => add.replace(change(add.w)));
+    expect(await add.run()).toEqual({ status: 'waiting', cause: 'working' });
+    return add;
+  }
+  const crash = (): never => { throw Object.assign(new Error('the app stopped'), { name: 'AbortError' }); };
+  /** The record as it would be without Sam. */
+  const withoutSam = (w: FamilyWorld) => (c: Record<string, unknown>) => {
+    const pubkey = w.persona('sam').key.pubkey, others = (list: unknown) => (list as { pubkey: string }[]).filter((x) => x.pubkey !== pubkey);
+    const { [pubkey]: _devices, ...devices } = c['devices'] as Record<string, unknown>;
+    void _devices;
+    return { ...c, children: others(c['children']), vaults: others(c['vaults']), devices };
+  };
+  /** The record with Sam added by another device, under a vault of its own. */
+  const samElsewhere = (w: FamilyWorld) => (c: Record<string, unknown>) => {
+    const pubkey = w.persona('sam').key.pubkey, rest = withoutSam(w)(c);
+    return { ...rest, children: [{ pubkey, name: 'Sam', colour: 'teal', birth: '2016-04', links: [] }],
+      vaults: [...rest.vaults, { pubkey, vault_id: '1c'.repeat(16), root_fp: '2c'.repeat(32), root_n: 1, tiers: { own: '3c'.repeat(16), keepers: '4c'.repeat(16) } }] };
+  };
+  const withBob = () => (c: Record<string, unknown>) => ({ ...c, guardians: [...(c['guardians'] as unknown[]), bob] });
+
+  it('asks about the new guardian once, however often the child\'s signer then has to be tried', async () => {
+    const { w, s, run } = await replacedUnder(SAM, withBob);
+    w.control.nextPersona = null; // the pairing fails
+    await run();
+    await run();
+    expect(w.confirms).toHaveLength(2);
+    w.control.nextPersona = 'sam';
+    expect(await run()).toEqual({ status: 'done' });
+    expect(w.confirms.filter((c) => c.kind === 'add-child')).toHaveLength(2);
+    expect(childLinkStates(s.snapshot()!.records.at(-1)!, bob.pubkey)).toMatchObject([{ linked: true }]);
+    await s.close();
+  });
+
+  it('a no to the new guardian gives the add up, signing nothing more', async () => {
+    const { w, s, run, nothingLeft } = await replacedUnder(SAM, withBob);
+    w.control.confirm = () => false;
+    const asked = w.count(w.guardianSigner, 'sign_event', 4464);
+    expect(await run()).toEqual({ status: 'refused', detail: 'declined' });
+    expect(w.persona('sam').signer.count('sign_event', 4465)).toBe(1);
+    expect(w.count(w.guardianSigner, 'sign_event', 4464)).toBe(asked);
+    await nothingLeft();
+    await s.close();
+  });
+
+  it('ends as added on another device when the record that won lists the child under another vault, and leaves nothing half done', async () => {
+    const { w, g, s, run, nothingLeft } = await replacedUnder(SAM, samElsewhere);
+    const { vaultId, rootFp } = (await s.withHost((h) => readAddChild(h.keyStore)))!;
+    expect(await run()).toEqual({ status: 'refused', detail: 'added-elsewhere' });
+    await nothingLeft();
+    expect(s.snapshot()!.records.at(-1)!.vaults.map((v) => v.vaultId)).toContain('1c'.repeat(16));
+    // The unused vault's root stays, with its lock to the guardian (beside the lock of the guardian's own vault): no record names the vault, and no fact was written under it.
+    expect([...w.innerOf(g.id).names]).toContain(`root:${vaultId}:${rootFp}`);
+    expect((await w.store(g).events()).filter((e) => e.kind === 1059)).toHaveLength(2);
+    expect([...s.snapshot()!.ledger.facts.values()].filter((f) => f.vaultOwner !== g.person)).toEqual([]);
+    expect(await run()).toEqual({ status: 'done' });
+    expect(await s.withHost((h) => cancelAddChild(h, w.familyPorts))).toEqual({ ok: true });
+    expect(w.errors).toEqual([]);
+    await s.close();
+  });
+
+  it('can be given up while no accepted record lists its vault, so an add whose missing link can\'t be signed is no dead end', async () => {
+    const { w, s, run, begin, cancel, progress, nothingLeft } = await replacedUnder(SAM, withBob);
+    w.control.nextPersona = null; // the child's Signet can't be reached
+    await run();
+    expect((await progress())!.state).toBe('vaulted');
+    // Another tab writes: this one can't tell what was accepted there.
+    expect(await s.withHost((h) => cancelAddChild({ keyStore: h.keyStore, profile: h.profile, fathom: () => ({ ...h.fathom(), writable: false, snapshot: () => h.fathom().snapshot() }) }, w.familyPorts))).toEqual({ ok: false, reason: 'read-only' });
+    expect(await cancel()).toEqual({ ok: true });
+    await nothingLeft();
+    expect(await begin()).toEqual({ ok: true });
+    await s.close();
+  });
+
+  it('is too late to give up when the version was accepted while the cancel stopped the run', async () => {
+    const { w, s, run, cancel, progress, once } = await begun();
+    let given: ReturnType<typeof cancel> | null = null;
+    once('after-effect:add-child:recorded', () => { given = cancel(); });
+    expect(await run()).toEqual({ status: 'waiting', cause: 'working' });
+    expect(await given).toEqual({ ok: false, reason: 'too-late' });
+    expect((await progress())!.state).toBe('vaulted');
+    expect(await run()).toEqual({ status: 'done' });
+    expect(s.snapshot()!.records.at(-1)!.children.map((c) => c.name)).toEqual(['Sam']);
+    expect(w.errors).toEqual([]);
+    await s.close();
+  });
+
+  it('builds its version again when the accepted one is replaced before the rest is done, one step back in a run', async () => {
+    const { w, s, run, progress, replace, once } = await begun();
+    once('after-persist:add-child:recorded', () => replace(withoutSam(w)));
+    expect(await run()).toEqual({ status: 'waiting', cause: 'working' });
+    expect(await progress()).toMatchObject({ state: 'vaulted', record: null });
+    expect(s.snapshot()!.records.at(-1)!.children).toEqual([]);
+    expect(await run()).toEqual({ status: 'done' });
+    expect(s.snapshot()!.records.at(-1)!.children.map((c) => c.name)).toEqual(['Sam']);
+    expect(w.errors).toEqual([]);
+    await s.close();
+  });
+
+  it('ends as added on another device when the record that replaced its accepted version lists the child under another vault', async () => {
+    const { w, s, run, begin, replace, once, progress } = await begun({ ...SAM, profile: undefined });
+    once('after-persist:add-child:recorded', () => replace(samElsewhere(w)));
+    expect(await run()).toEqual({ status: 'waiting', cause: 'working' });
+    expect(await run()).toEqual({ status: 'refused', detail: 'added-elsewhere' });
+    expect(await progress()).toBeNull();
+    expect(await begin()).toEqual({ ok: true });
+    await s.close();
+  });
+
+  describe.each(['after-persist:add-child:saved', 'after-effect:child-profile:deviceFact', 'after-persist:child-profile:deviceFact', 'after-persist:child-profile:rowed', 'after-effect:child-profile:replayed'])('replaced while the child\'s profile is being made (%s)', (at) => {
+    it('goes back a step too, and finishes with the child listed and the profile made', async () => {
+      const { w, g, s, run, receive, once, progress } = await begun();
+      once(at, async () => { await receive(withoutSam(w)); crash(); });
+      expect(await run()).toEqual({ status: 'waiting', cause: 'working' });
+      expect(await run()).toEqual({ status: 'waiting', cause: 'working' });
+      expect(await progress()).toMatchObject({ state: 'vaulted', record: null });
+      expect(await run()).toEqual({ status: 'done' });
+      expect(s.snapshot()!.records.at(-1)!.children.map((c) => c.name)).toEqual(['Sam']);
+      expect((await w.db.profiles()).map((p) => p.role).sort()).toEqual(['child', 'guardian']);
+      expect(await readFamilyMaking(w.db, g.id)).toEqual([]);
+      expect(w.errors).toEqual([]);
+      await s.close();
+    });
+
+    it('can then be given up, with nothing left of the profile that was begun', async () => {
+      const { w, s, run, cancel, begin, progress, receive, once, nothingLeft } = await begun();
+      once(at, async () => { await receive(withoutSam(w)); crash(); });
+      await run();
+      await run();
+      const { childProfileId } = (await progress())!, made = (await w.db.profile(childProfileId!))?.device;
+      expect(await cancel()).toEqual({ ok: true });
+      if (made !== undefined) expect(w.deletedStores).toContain(made);
+      expect(w.confirms.filter((c) => c.kind === 'remove-child-profile')).toEqual([]);
+      await nothingLeft([1, 2, 3], childProfileId);
+      expect((await w.db.profiles()).map((p) => p.role)).toEqual(['guardian']);
+      expect(await begin()).toEqual({ ok: true });
+      await s.close();
+    });
+  });
+
+  /** An add stopped just before its end, whose record was then replaced; the child has opened the profile meanwhile and written an entry. */
+  async function writtenIn(change: (w: FamilyWorld) => (c: Record<string, unknown>) => Record<string, unknown>) {
+    const add = await begun(), { w } = add;
+    add.once('after-effect:child-profile:replayed', crash);
+    await add.run();
+    const row = (await w.db.profiles()).find((p) => p.role === 'child')!;
+    const child = await w.open(w.tab().runtime, row);
+    const saved = await child.fathom().saveMany([{ vaultOwner: row.person, tierName: 'own', content: { type: 'entry', item: '5a'.repeat(16), op: 'create', set: { date: '2026-01-02', mode: 'write', text: 'I made a den' } } }]);
+    expect(saved.ok).toBe(true);
+    await child.settled();
+    await child.close();
+    await add.receive(change(w));
+    const asked = () => w.confirms.filter((c) => c.kind === 'remove-child-profile');
+    const written = async () => (await w.familyPorts.openStore(row.device)).events().then((all) => all.some((e) => e.authored && e.author === row.device));
+    /** The add is over, and what the child wrote is where it was: the profile opens, with its key held, so the guardian's lock stays mandatory. */
+    const keptWhole = async () => {
+      expect(await add.progress()).toBeNull(); expect(await readFamilyMaking(w.db, add.g.id)).toEqual([]);
+      expect(await written()).toBe(true); expect(w.deletedStores).toEqual([]); expect(asked()).toEqual([]);
+      expect(await add.s.withHost((h) => h.keyStore.get(childProfileKeyName(row.id)))).not.toBeNull();
+      expect((await w.db.profile(add.g.id))!.lockRequired).toBe(true);
+      const again = await w.open(w.tab().runtime, row);
+      expect([...again.snapshot()!.model.items.values()].some((x) => x.result.state?.fields['text'] === 'I made a den')).toBe(true);
+      await again.close();
+      expect(unlistedChildProfile(add.s.snapshot()!, (await w.db.profile(row.id))!)).toBe(true);
+    };
+    const remove = async () => {
+      expect(await add.s.withHost((h) => beginRemoveChildProfile(h, w.familyPorts, { profileId: row.id }))).toEqual({ ok: true });
+      return add.s.withHost((h) => runRemoveChildProfile(h, w.familyPorts, row.id, new AbortController().signal));
+    };
+    return { ...add, row, asked, written, keptWhole, remove };
+  }
+
+  it('given up after the child has written in the profile, leaves it whole; only a removal the guardian confirms deletes it', async () => {
+    const { w, g, s, run, cancel, begin, asked, written, row, keptWhole, remove } = await writtenIn(withoutSam);
+    await run();
+    expect(await cancel()).toEqual({ ok: true });
+    await keptWhole();
+    w.control.confirm = () => false;
+    expect(await remove()).toEqual({ status: 'refused', detail: 'declined' });
+    expect(asked()).toEqual([{ kind: 'remove-child-profile', name: 'Sam', person: row.person, device: row.device, dropsUnconfirmedWork: true, unlisted: true }]);
+    expect(await written()).toBe(true);
+    w.control.confirm = () => true;
+    expect(await remove()).toEqual({ status: 'done' });
+    expect(w.deletedStores).toContain(row.device); expect(await w.db.profile(row.id)).toBeNull(); expect(w.childKeys.size).toBe(0);
+    expect((await w.db.profile(g.id))!.lockRequired).not.toBe(true);
+    expect(s.snapshot()!.records.map((r) => r.version)).toEqual([1, 2, 3]);
+    expect(await begin()).toEqual({ ok: true }); expect(w.errors).toEqual([]);
+    await s.close();
+  });
+
+  it('leaves it whole also when the record lists the child under another vault, and is over: nothing is asked again and another child can be added', async () => {
+    const { s, run, begin, keptWhole, remove } = await writtenIn(samElsewhere);
+    await run();
+    expect(await run()).toEqual({ status: 'refused', detail: 'added-elsewhere' });
+    await keptWhole();
+    expect(await run()).toEqual({ status: 'done' });
+    expect(await remove()).toEqual({ status: 'done' });
+    expect(await begin()).toEqual({ ok: true });
+    await s.close();
+  });
+
+  it('counts a draft the child has not saved as written', async () => {
+    const { w, s, run, cancel, progress, receive, once } = await begun();
+    once('after-effect:child-profile:replayed', crash);
+    await run();
+    const row = (await w.db.profiles()).find((p) => p.role === 'child')!, store = await w.familyPorts.openStore(row.device);
+    vi.spyOn(store, 'draftIds').mockResolvedValue(['6b'.repeat(16)]);
+    await receive(withoutSam(w));
+    await run();
+    expect(await cancel()).toEqual({ ok: true });
+    expect(await progress()).toBeNull(); expect(w.deletedStores).toEqual([]); expect(await w.db.profile(row.id)).not.toBeNull();
+    await s.close();
+  });
+
+  it('given up, and stopped before the keys of an empty profile are gone, is only cleared by the next run', async () => {
+    const { w, s, run, cancel, progress, receive, once } = await begun();
+    once('after-effect:child-profile:replayed', crash);
+    await run();
+    const row = (await w.db.profiles()).find((p) => p.role === 'child')!;
+    await receive(withoutSam(w));
+    await run();
+    const keyStoreFor = w.familyPorts.keyStoreFor;
+    w.familyPorts.keyStoreFor = () => { throw new Error('the app stopped'); };
+    await expect(cancel()).rejects.toThrow('the app stopped');
+    expect(w.deletedStores).toEqual([row.device]); expect((await progress())!.givenUp).toBe(true);
+    w.familyPorts.keyStoreFor = keyStoreFor;
+    expect(await run()).toEqual({ status: 'done' });
+    expect(await progress()).toBeNull(); expect(await w.db.profile(row.id)).toBeNull(); expect(w.childKeys.size).toBe(0);
+    await s.close();
+  });
+
+  it('can still be removed when the guardian no longer holds its key, and is not offered to be set up again', async () => {
+    const { w, s, run, cancel, row, remove } = await writtenIn(withoutSam);
+    await run(); await cancel();
+    await s.withHost((h) => h.keyStore.delete(childProfileKeyName(row.id)));
+    expect(await s.withHost((h) => beginSetUpAgain(h, w.familyPorts, { profileId: row.id, label: 'Tablet', platform: 'web' }))).toEqual({ ok: false, reason: 'not-a-child-profile' });
+    expect(await remove()).toEqual({ status: 'done' });
+    expect(await w.db.profile(row.id)).toBeNull(); expect(w.deletedStores).toContain(row.device);
+    await s.close();
+  });
+
+  it.each(['finished', 'given up'] as const)('can be removed after a stop between the end of an add\'s progress and its noted flow (%s)', async (how) => {
+    const { w, g, s, run, cancel } = how === 'finished' ? await begun() : await writtenIn(withoutSam);
+    if (how === 'given up') await run();
+    const put = w.db.putSetting.bind(w.db);
+    let armed = true;
+    w.db.putSetting = async (k, v) => { if (armed && k.startsWith('family-making') && v === null) { armed = false; throw new Error('stopped'); } return put(k, v); };
+    await (how === 'finished' ? run() : cancel()).catch(() => undefined);
+    w.db.putSetting = put;
+    expect(armed).toBe(false); expect((await readFamilyMaking(w.db, g.id))!.map((f) => f.kind)).toEqual(['add-child']); // the note is left, with nothing behind it
+    const row = (await w.db.profiles()).find((p) => p.role === 'child')!;
+    expect(await s.withHost((h) => beginRemoveChildProfile(h, w.familyPorts, { profileId: row.id }))).toEqual({ ok: true });
+    await until(async () => (await s.withHost((h) => runRemoveChildProfile(h, w.familyPorts, row.id, new AbortController().signal))).status === 'done', 'removed');
+    expect(await w.db.profile(row.id)).toBeNull(); expect(w.deletedStores).toContain(row.device); expect(w.childKeys.size).toBe(0);
+    await s.close();
+  });
+
+  it('a note a stop left at the end of an add keeps the child pass off the child only until the session has looked at what is under way', async () => {
+    const { w, s, run } = await begun();
+    const put = w.db.putSetting.bind(w.db);
+    w.db.putSetting = async (k, v) => { if (k.startsWith('family-making') && v === null) throw new Error('stopped'); return put(k, v); };
+    await run().catch(() => undefined);
+    w.db.putSetting = put;
+    const row = (await w.db.profiles()).find((p) => p.role === 'child')!;
+    const child = await w.open(w.tab().runtime, row);
+    const saved = await child.fathom().save(entryOf(row.person, 1, 'I made a den'));
+    if (!saved.ok) throw new Error(saved.reason);
+    await child.settled(); await child.close();
+    const pass = async () => { for (let i = 0; i < 3; i++) { await w.clock.advance(60_000); s.retry(); await s.settled(); } };
+    await pass();
+    expect(s.snapshot()!.ledger.facts.get(saved.event.id)?.batchN ?? null).toBeNull(); // nobody has confirmed what the child wrote
+    await s.withHost((h) => settleAddNote(h, w.db));
+    await pass();
+    await until(() => s.snapshot()!.ledger.facts.get(saved.event.id)?.batchN != null, 'what the child wrote is confirmed');
+    await s.close();
+  });
+
+  /** A given-up add's profile, and the version that lists the child, their vault and the device again (a third device had built on it). */
+  async function leftBehind() {
+    let had: Record<string, unknown> = {};
+    const add = await writtenIn((w) => (c) => { had = c; return withoutSam(w)(c); }), { w, row } = add;
+    await add.run(); expect(await add.cancel()).toEqual({ ok: true });
+    const listedAgain = () => add.replace((c) => ({ ...c, children: had['children'], vaults: had['vaults'], devices: had['devices'] }));
+    const writes = async (n: string) => {
+      const child = await w.open(w.tab().runtime, row);
+      expect((await child.fathom().saveMany([{ vaultOwner: row.person, tierName: 'own', content: { type: 'entry', item: n.repeat(16), op: 'create', set: { date: '2026-01-03', mode: 'write', text: 'More' } } }])).ok).toBe(true);
+      await child.settled();
+      return child;
+    };
+    const begin = () => add.s.withHost((h) => beginRemoveChildProfile(h, w.familyPorts, { profileId: row.id }));
+    const go = () => add.s.withHost((h) => runRemoveChildProfile(h, w.familyPorts, row.id, new AbortController().signal));
+    const removal = () => add.s.withHost((h) => readSealedJson(h.keyStore, removeChildName(row.id)));
+    return { ...add, listedAgain, writes, beginRemoval: begin, go, removal };
+  }
+
+  it('a yes to removing it is asked for again once the family lists the profile, and then nothing the child wrote is dropped', async () => {
+    const { w, s, row, once, asked, listedAgain, beginRemoval, go } = await leftBehind();
+    expect(await beginRemoval()).toEqual({ ok: true });
+    once('after-persist:remove-child:confirmed', async () => { await listedAgain(); });
+    await until(async () => (await go()).status === 'done', 'removed');
+    expect(asked().map((c) => c.kind === 'remove-child-profile' && [c.unlisted === true, c.dropsUnconfirmedWork])).toEqual([[true, true], [false, false]]);
+    const entry = s.snapshot()!.model.items.get(itemKey(row.person, '5a'.repeat(16), 'entry'));
+    expect(entry?.result.state?.fields['text']).toBe('I made a den');
+    expect(await w.db.profile(row.id)).toBeNull();
+    await s.close();
+  });
+
+  it('a yes to removing it does not cover what the child writes while the removal waits for them to close it', async () => {
+    const { w, s, row, writes, asked, beginRemoval, go } = await leftBehind();
+    expect(await beginRemoval()).toEqual({ ok: true });
+    const child = await w.open(w.tab().runtime, row);
+    expect(await go()).toEqual({ status: 'waiting', cause: 'child-busy' });
+    await child.close();
+    await (await writes('6a')).close();
+    w.control.confirm = () => false;
+    expect(await go()).toEqual({ status: 'refused', detail: 'declined' });
+    expect(asked()).toHaveLength(2);
+    expect(await w.db.profile(row.id)).not.toBeNull(); expect(w.deletedStores).toEqual([]);
+    await s.close();
+  });
+
+  it.each([['confirmed', true], ['removed', true], ['confirmed', false], ['removed', false]] as const)('a removal an earlier version left at %s says nothing of what was agreed, so it is asked again (listed since: %s)', async (state, listed) => {
+    const { w, s, row, asked, listedAgain, beginRemoval, go } = await leftBehind();
+    expect(await beginRemoval()).toEqual({ ok: true });
+    await s.withHost((h) => writeSealedJson(h.keyStore, removeChildName(row.id), { v: 1, state, profileId: row.id, child: row.person, device: row.device, name: 'Sam', dropUnconfirmed: true, cut: null, again: null }));
+    if (listed) await listedAgain();
+    w.control.confirm = () => false;
+    expect(await go()).toEqual({ status: 'refused', detail: 'declined' });
+    expect(asked()).toEqual([expect.objectContaining({ dropsUnconfirmedWork: !listed })]);
+    expect(await w.db.profile(row.id)).not.toBeNull(); expect(w.deletedStores).toEqual([]);
+    await s.close();
+  });
+
+  it('is removed with no network and with Signet asleep, and asks for no batch', async () => {
+    const { w, s, row, beginRemoval, removal } = await leftBehind();
+    await s.withHost((h) => h.fathom().saveMany([{ vaultOwner: h.profile.person, tierName: 'family', content: { type: 'entry', item: '7a'.repeat(16), op: 'create', set: { date: '2026-01-03', mode: 'write', text: 'Mine' } } }]));
+    w.guardianSigner.asleep(); w.main.env.set({ online: false });
+    expect(await beginRemoval()).toEqual({ ok: true });
+    s.addHostPending('remove', (h, signal) => runRemoveChildProfile(h, w.familyPorts, row.id, signal), { needsSigner: () => !unlistedChildProfile(s.snapshot()!, { ...row, unlisted: true }) });
+    await until(async () => (await removal()) === null, 'removed');
+    await s.settled();
+    expect(await w.db.profile(row.id)).toBeNull(); expect(w.deletedStores).toContain(row.device);
+    expect(s.state().scheduler.waiting.filter((x) => x.what === 'remove')).toEqual([]);
+    await s.close();
+  });
+
+  it('a note a stop left at the end of an add goes when the session looks at what is under way, so the child\'s profile is seen to; one of an add that is starting stays', async () => {
+    const { w, g, s, run } = await begun();
+    const put = w.db.putSetting.bind(w.db), settle = () => s.withHost((h) => settleAddNote(h, w.db));
+    await settle();
+    expect(await readFamilyMaking(w.db, g.id)).toHaveLength(1); // the add is under way
+    w.db.putSetting = async (k, v) => { if (k.startsWith('family-making') && v === null) throw new Error('stopped'); return put(k, v); };
+    await run().catch(() => undefined);
+    w.db.putSetting = put;
+    expect((await readFamilyMaking(w.db, g.id))!.map((f) => f.kind)).toEqual(['add-child']);
+    await settle();
+    expect(await readFamilyMaking(w.db, g.id)).toEqual([]);
+    let other: Promise<void> | null = null;
+    w.db.putSetting = async (k, v) => { await put(k, v); if (other === null) { other = settle(); await new Promise((r) => setTimeout(r, 20)); } };
+    expect(await s.withHost((h) => beginAddChild(h, w.familyPorts, ADA))).toEqual({ ok: true });
+    await other;
+    expect(await readFamilyMaking(w.db, g.id)).toHaveLength(1);
+    await s.close();
+  });
+
+  it.each(['recorded', 'saved'])('can be given up at once when its accepted version was replaced, without another run first (%s)', async (state) => {
+    const { w, s, run, cancel, receive, once, progress, nothingLeft } = await begun();
+    once(`after-persist:add-child:${state}`, async () => { await receive(withoutSam(w)); crash(); });
+    await run();
+    const { childProfileId, state: at } = (await progress())!;
+    expect(at).toBe(state);
+    expect(await cancel()).toEqual({ ok: true });
+    await nothingLeft([1, 2, 3], childProfileId);
+    await s.close();
+  });
+
+  it('does not stand in for the child\'s new profile when that one is set up again', async () => {
+    const { w, s, run, cancel, begin, row } = await writtenIn(withoutSam);
+    await run(); await cancel(); await begin();
+    expect(await run()).toEqual({ status: 'done' });
+    const fresh = (await w.db.profiles()).find((p) => p.role === 'child' && p.id !== row.id)!;
+    expect(await s.withHost((h) => beginSetUpAgain(h, w.familyPorts, { profileId: fresh.id, label: 'Tablet', platform: 'web' }))).toEqual({ ok: true });
+    await until(async () => (await s.withHost((h) => runRemoveChildProfile(h, w.familyPorts, fresh.id, new AbortController().signal))).status === 'done', 'the new profile is set up again');
+    const now = (await w.db.profiles()).filter((p) => p.role === 'child');
+    expect(now).toHaveLength(2); expect(now.map((p) => p.id)).toContain(row.id); expect(now.map((p) => p.id)).not.toContain(fresh.id);
+    await s.close();
+  });
+
+  /** Sam in the family with no profile here, and "Add a child to this device" stopped just before its end: the profile's row is there. */
+  async function makingAlone() {
+    const { profile: _none, ...noProfile } = SAM;
+    void _none;
+    const add = await begun(noProfile), { w, s } = add;
+    expect(await add.run()).toEqual({ status: 'done' });
+    const child = w.persona('sam').key.pubkey, signal = new AbortController().signal;
+    const begin = () => s.withHost((h) => beginChildProfile(h, w.familyPorts, { child, label: 'Tablet', platform: 'web' }));
+    const r = await begin();
+    if (!r.ok) throw new Error(r.reason);
+    const make = (id = r.profileId) => s.withHost((h) => runChildProfile(h, w.familyPorts, id, signal));
+    add.once('after-effect:child-profile:seeded', crash);
+    await make();
+    const row = (await w.db.profile(r.profileId))!;
+    const again = () => s.withHost((h) => beginSetUpAgain(h, w.familyPorts, { profileId: row.id, label: 'Tablet', platform: 'web' }));
+    const remove = (id = row.id) => s.withHost((h) => runRemoveChildProfile(h, w.familyPorts, id, signal));
+    return { ...add, child, beginMake: begin, make, row, again, removeRow: remove };
+  }
+
+  /** Sam's finished profile, being set up again and stopped just after the old one was deleted. */
+  async function deletedToBeMadeAgain() {
+    const add = await begun(), { w, s } = add, signal = new AbortController().signal;
+    expect(await add.run()).toEqual({ status: 'done' });
+    const row = (await w.db.profiles()).find((p) => p.role === 'child')!;
+    expect(await s.withHost((h) => beginSetUpAgain(h, w.familyPorts, { profileId: row.id, label: 'Tablet', platform: 'web' }))).toEqual({ ok: true });
+    const again = () => s.withHost((h) => runRemoveChildProfile(h, w.familyPorts, row.id, signal));
+    add.once('after-effect:remove-child:destroyed', crash);
+    await again();
+    expect(await w.db.profile(row.id)).toBeNull();
+    const toDevice = () => s.withHost((h) => beginChildProfile(h, w.familyPorts, { child: row.person, label: 'Tablet', platform: 'web' }));
+    const make = (id: string) => s.withHost((h) => runChildProfile(h, w.familyPorts, id, signal));
+    const profiles = async () => (await w.db.profiles()).filter((p) => p.person === row.person);
+    return { ...add, row, again, toDevice, make, profiles };
+  }
+
+  it('"Add a child to this device" starts no second request beside a set-up-again that has deleted the old profile, and says that one is running', async () => {
+    const { w, g, s, row, again, toDevice, profiles } = await deletedToBeMadeAgain();
+    const next = (await s.withHost((h) => readRemoveChildProgress(h.keyStore, row.id)))!.again!.profileId;
+    expect(await toDevice()).toEqual({ ok: false, reason: 'running' });
+    expect((await readFamilyMaking(w.db, g.id))!.map((f) => f.kind)).toEqual(['remove-child']);
+    await until(async () => (await again()).status === 'done', 'set up again');
+    expect((await profiles()).map((p) => p.id)).toEqual([next]);
+    expect(await readFamilyMaking(w.db, g.id)).toEqual([]);
+    await s.close();
+  });
+
+  it('"Add a child to this device" starts none beside an accepted add that has not made the profile yet', async () => {
+    const { w, g, s, run, once, progress } = await begun();
+    once('after-persist:add-child:saved', crash);
+    await run();
+    const child = w.persona('sam').key.pubkey, id = (await progress())!.childProfileId!;
+    expect(await s.withHost((h) => beginChildProfile(h, w.familyPorts, { child, label: 'Tablet', platform: 'web' }))).toEqual({ ok: false, reason: 'running' });
+    expect((await readFamilyMaking(w.db, g.id))!.map((f) => f.kind)).toEqual(['add-child']);
+    expect(await run()).toEqual({ status: 'done' });
+    expect((await w.db.profiles()).filter((p) => p.person === child).map((p) => p.id)).toEqual([id]);
+    await s.close();
+  });
+
+  it('a no once the new profile was already made keeps that one, and says so rather than that none was made', async () => {
+    const add = await deletedToBeMadeAgain(), { w, s, row, again, once, receive, profiles } = add, next = (await s.withHost((h) => readRemoveChildProgress(h.keyStore, row.id)))!.again!.profileId;
+    once('after-effect:child-profile:replayed', crash);
+    await again(); expect((await profiles()).map((p) => p.id)).toEqual([next]);
+    // Another device's version of the record comes in, with Sam under another vault and no device: this one has to be listed anew, and that is asked.
+    await receive(samElsewhere(w));
+    w.control.confirm = (r) => r.kind !== 'child-device';
+    expect(await again()).toEqual({ status: 'refused', detail: 'set-up-again-kept' });
+    expect((await profiles()).map((p) => [p.id, p.unlisted])).toEqual([[next, true]]);
+    await s.close();
+  });
+
+  it('a no to the new device ends the set-up-again: the old profile is gone, nothing of a new one is left, and the child can be added to the device again', async () => {
+    const { w, g, s, row, again, toDevice, make, profiles } = await deletedToBeMadeAgain();
+    w.control.confirm = (r) => r.kind !== 'child-device';
+    expect(await again()).toEqual({ status: 'refused', detail: 'set-up-again-declined' });
+    expect(await s.withHost((h) => readRemoveChildProgress(h.keyStore, row.id))).toBeNull();
+    expect(await readFamilyMaking(w.db, g.id)).toEqual([]);
+    expect(await profiles()).toEqual([]); expect(w.childKeys.size).toBe(0);
+    expect((await w.db.profile(g.id))!.lockRequired).toBe(false);
+    const asked = w.confirms.length;
+    expect(await again()).toEqual({ status: 'done' });
+    expect(w.confirms).toHaveLength(asked); // it is over: nobody is asked a second time
+    w.control.confirm = () => true;
+    const r = await toDevice();
+    if (!r.ok) throw new Error(r.reason);
+    expect(await make(r.profileId)).toEqual({ status: 'done' });
+    expect((await profiles()).map((p) => p.id)).toEqual([r.profileId]);
+    await s.close();
+  });
+
+  it.each([false, true])('a no to "Add a child to this device" leaves no keys behind and gives the guardian\'s lock back (stopped half-way: %s)', async (stopped) => {
+    const { profile: _none, ...noProfile } = SAM;
+    void _none;
+    const { w, g, s, run } = await begun(noProfile);
+    expect(await run()).toEqual({ status: 'done' });
+    const r = await s.withHost((h) => beginChildProfile(h, w.familyPorts, { child: w.persona('sam').key.pubkey, label: 'Tablet', platform: 'web' }));
+    if (!r.ok) throw new Error(r.reason);
+    const make = () => s.withHost((h) => runChildProfile(h, w.familyPorts, r.profileId, new AbortController().signal));
+    w.control.confirm = () => false;
+    if (stopped) {
+      const keyStoreFor = w.familyPorts.keyStoreFor;
+      w.familyPorts.keyStoreFor = () => { throw new Error('the app stopped'); };
+      await make().catch(() => undefined);
+      w.familyPorts.keyStoreFor = keyStoreFor;
+      w.control.confirm = () => true; // the no was kept: what comes next only finishes the clearing
+      expect(await make()).toEqual({ status: 'done' });
+    } else expect(await make()).toEqual({ status: 'refused', detail: 'declined' });
+    expect(w.childKeys.size).toBe(0);
+    expect(await s.withHost((h) => h.keyStore.get(childProfileKeyName(r.profileId)))).toBeNull();
+    expect((await w.db.profile(g.id))!.lockRequired).toBe(false);
+    expect(await readFamilyMaking(w.db, g.id)).toEqual([]);
+    expect(s.snapshot()!.records.at(-1)!.devices[w.persona('sam').key.pubkey]).toBeUndefined();
+    await s.close();
+  });
+
+  it('keeps its mark for good, and beside it, for the screens that can\'t ask, whether the family has it for now', async () => {
+    const { w, s, row, listedAgain, receive } = await leftBehind();
+    const pass = async () => { for (let i = 0; i < 3; i++) { await w.clock.advance(60_000); s.retry(); await s.settled(); } };
+    await listedAgain(); await pass();
+    expect(await w.db.profile(row.id)).toMatchObject({ unlisted: true, inFamily: true });
+    await receive(withoutSam(w)); await pass();
+    expect(await w.db.profile(row.id)).toMatchObject({ unlisted: true, inFamily: s.snapshot()!.ledger.devices.has(row.device) });
+    await s.close();
+  });
+
+  it('a noted request with nothing behind it holds nothing back: a new one is begun', async () => {
+    const { w, g, s, row, beginMake } = await makingAlone();
+    await s.withHost((h) => h.keyStore.delete(childProfileProgressName(row.id)));
+    await w.db.removeProfile(row.id);
+    expect((await readFamilyMaking(w.db, g.id))!.map((f) => f.profile)).toEqual([row.id]);
+    const r = await beginMake();
+    expect(r.ok && r.profileId !== row.id).toBe(true);
+    await s.close();
+  });
+
+  it('a profile the family has come to list again while another is being made for the same child: both are the child\'s, and both save', async () => {
+    const { w, g, s, row, listedAgain, replace } = await leftBehind();
+    const child = row.person, signal = new AbortController().signal;
+    // The child is in the family by another device's add: a new profile is begun beside what this one left.
+    await replace(samElsewhere(w));
+    const r = await s.withHost((h) => beginChildProfile(h, w.familyPorts, { child, label: 'Tablet', platform: 'web' }));
+    if (!r.ok) throw new Error(r.reason);
+    const make = () => s.withHost((h) => runChildProfile(h, w.familyPorts, r.profileId, signal));
+    w.control.checkpoint = async (at) => { if (at === 'after-persist:child-profile:keyed') { w.control.checkpoint = null; crash(); } };
+    await make();
+    await listedAgain();
+    expect(await make()).toEqual({ status: 'done' });
+    const both = (await w.db.profiles()).filter((p) => p.person === child);
+    expect(both.map((p) => p.id).sort()).toEqual([row.id, r.profileId].sort());
+    for (const p of both) {
+      const c = await w.open(w.tab().runtime, p);
+      expect((await c.fathom().saveMany([{ vaultOwner: child, tierName: 'own', content: { type: 'entry', item: p.id, op: 'create', set: { date: '2026-01-04', mode: 'write', text: 'Here' } } }])).ok).toBe(true);
+      await c.settled(); await c.close();
+    }
+    expect(await readFamilyMaking(w.db, g.id)).toEqual([]);
+    await s.close();
+  });
+
+  it('is not removed while "Add a child to this device" is still making it, which then finishes', async () => {
+    const { w, g, s, make, row, again } = await makingAlone();
+    expect(await s.withHost((h) => beginRemoveChildProfile(h, w.familyPorts, { profileId: row.id }))).toEqual({ ok: false, reason: 'running' });
+    expect(await again()).toEqual({ ok: false, reason: 'running' });
+    expect(await make()).toEqual({ status: 'done' });
+    expect(await readFamilyMaking(w.db, g.id)).toEqual([]);
+    expect(await s.withHost((h) => beginRemoveChildProfile(h, w.familyPorts, { profileId: row.id }))).toEqual({ ok: true });
+    await s.close();
+  });
+
+  it('is set up again when "Add a child to this device" can\'t finish it because its key is gone, and nothing of that is left', async () => {
+    const { w, g, s, child, make, row, again, removeRow } = await makingAlone();
+    await w.innerOf(row.id).delete('device');
+    expect(await make()).toEqual({ status: 'refused', detail: 'child-no-device-key' });
+    expect(await again()).toEqual({ ok: true });
+    await until(async () => (await removeRow()).status === 'done', 'set up again');
+    const now = (await w.db.profiles()).filter((p) => p.person === child);
+    expect(now).toHaveLength(1); expect(now[0]!.id).not.toBe(row.id);
+    expect(await readFamilyMaking(w.db, g.id)).toEqual([]);
+    expect(await make()).toEqual({ status: 'done' });
+    await s.close();
+  });
+
+  it.each(['after-effect:add-child:factsSaved', 'after-effect:child-profile:replayed'])('is not over when its version is replaced as it ends, with no stop in between (%s)', async (at) => {
+    const { w, s, run, receive, once, progress } = await begun();
+    once(at, async () => { await receive(withoutSam(w)); });
+    await run();
+    expect(await progress()).not.toBeNull();
+    await until(async () => (await run()).status === 'done', 'finished');
+    expect(s.snapshot()!.records.at(-1)!.children.map((c) => c.name)).toEqual(['Sam']);
+    expect((await w.db.profiles()).map((p) => p.role).sort()).toEqual(['child', 'guardian']);
+    await s.close();
+  });
+
+  it('an accepted add whose profile no longer opens goes over to setting the profile up again, and another child can be added', async () => {
+    const { w, g, s, run, once, progress } = await begun();
+    once('after-effect:child-profile:seeded', crash);
+    await run();
+    const row = (await w.db.profiles()).find((p) => p.role === 'child')!;
+    const again = () => s.withHost((h) => beginSetUpAgain(h, w.familyPorts, { profileId: row.id, label: 'Tablet', platform: 'web' }));
+    expect(await again()).toEqual({ ok: false, reason: 'running' }); // it opens, so the add can finish
+    await w.innerOf(row.id).delete('device');
+    expect(await run()).toEqual({ status: 'refused', detail: 'child-no-device-key' });
+    expect(await s.withHost((h) => beginRemoveChildProfile(h, w.familyPorts, { profileId: row.id }))).toEqual({ ok: false, reason: 'running' });
+    expect(await again()).toEqual({ ok: true });
+    expect(await progress()).toBeNull();
+    await until(async () => (await s.withHost((h) => runRemoveChildProfile(h, w.familyPorts, row.id, new AbortController().signal))).status === 'done', 'set up again');
+    const now = (await w.db.profiles()).filter((p) => p.role === 'child');
+    expect(now).toHaveLength(1); expect(now[0]!.id).not.toBe(row.id);
+    expect(await readFamilyMaking(w.db, g.id)).toEqual([]);
+    expect(await s.withHost((h) => beginAddChild(h, w.familyPorts, ADA))).toEqual({ ok: true });
+    await s.close();
+  });
+
+  it('a no to setting that profile up again leaves it as it was, and "Set up again" is still offered and then works', async () => {
+    const { w, s, run, once, progress } = await begun();
+    once('after-effect:child-profile:seeded', crash);
+    await run();
+    const row = (await w.db.profiles()).find((p) => p.role === 'child')!;
+    await w.innerOf(row.id).delete('device');
+    await run();
+    const again = () => s.withHost((h) => beginSetUpAgain(h, w.familyPorts, { profileId: row.id, label: 'Tablet', platform: 'web' }));
+    const go = () => s.withHost((h) => runRemoveChildProfile(h, w.familyPorts, row.id, new AbortController().signal));
+    expect(await again()).toEqual({ ok: true });
+    w.control.confirm = () => false;
+    expect(await go()).toEqual({ status: 'refused', detail: 'declined' });
+    expect(await progress()).toBeNull(); expect(await s.withHost((h) => readRemoveChildProgress(h.keyStore, row.id))).toBeNull();
+    expect((await w.db.profiles()).filter((p) => p.role === 'child').map((p) => p.id)).toEqual([row.id]);
+    for (let i = 0; i < 3; i++) { await w.clock.advance(60_000); s.retry(); await s.settled(); }
+    // What Settings goes by (`childKeyView`): the child pass can't open it.
+    expect(childKeyView(row.id, { unkept: [], unopened: [], removing: [], waiting: s.state().scheduler.waiting })).toEqual({ status: false, options: true });
+    w.control.confirm = () => true;
+    expect(await again()).toEqual({ ok: true });
+    await until(async () => (await go()).status === 'done', 'set up again');
+    const now = (await w.db.profiles()).filter((p) => p.role === 'child');
+    expect(now).toHaveLength(1); expect(now[0]!.id).not.toBe(row.id);
+    await s.close();
+  });
+
+  it('is not removed while the add that made it is under way', async () => {
+    const { w, s, run, once } = await begun();
+    once('after-effect:child-profile:replayed', crash);
+    await run();
+    const row = (await w.db.profiles()).find((p) => p.role === 'child')!;
+    expect(await s.withHost((h) => beginRemoveChildProfile(h, w.familyPorts, { profileId: row.id }))).toEqual({ ok: false, reason: 'running' });
+    expect(await run()).toEqual({ status: 'done' });
+    expect(await s.withHost((h) => beginRemoveChildProfile(h, w.familyPorts, { profileId: row.id }))).toEqual({ ok: true });
+    await s.close();
+  });
+
+  it('gets no keys and is not opened by the pass once the child has been added again; the child\'s new profile is', async () => {
+    const { w, s, run, cancel, begin, row } = await writtenIn(withoutSam);
+    await run(); await cancel();
+    expect(await begin()).toEqual({ ok: true });
+    expect(await run()).toEqual({ status: 'done' });
+    const fresh = (await w.db.profiles()).find((p) => p.role === 'child' && p.id !== row.id)!;
+    const opened: string[] = [], openStore = w.familyPorts.openStore, main = w.main.ports, before = main.openStore;
+    main.openStore = async (d: string) => { opened.push(d); return openStore(d); };
+    for (let i = 0; i < 6; i++) { await w.clock.advance(60_000); await s.settled(); }
+    expect(opened).not.toContain(row.device);
+    expect(opened).toContain(fresh.device); // the pass did run
+    main.openStore = before;
+    // Nor is it counted with the profiles a new calendar audience is given to, or as one that could not be.
+    const given = await s.withHost((h) => refreshLocalChildAudienceKeys(h, w.familyPorts, new AbortController().signal));
+    expect(given.updated).toEqual([fresh.id]); expect(given.unavailable).toEqual([]); expect(given.withheld).toEqual([]);
+    await s.close();
+  });
+
+  it('a profile the record has lost, but no add left, is not taken for one: its removal stays the ordinary one', async () => {
+    const { w, s, run, receive } = await begun();
+    expect(await run()).toEqual({ status: 'done' });
+    const row = (await w.db.profiles()).find((p) => p.role === 'child')!;
+    await receive(withoutSam(w));
+    expect(unlistedChildProfile(s.snapshot()!, row)).toBe(false);
+    await s.close();
+  });
+
+  it('a profile the family lists is never taken for one an add left', async () => {
+    const { w, s, run } = await begun();
+    expect(await run()).toEqual({ status: 'done' });
+    const row = (await w.db.profiles()).find((p) => p.role === 'child')!;
+    const snap = s.snapshot()!, marked = { ...row, unlisted: true }, record = snap.records.at(-1)!;
+    expect(unlistedChildProfile(snap, marked)).toBe(false);
+    // Either is enough: the record, or an accepted `device` fact.
+    const noFact = { devices: new Map() }, noRecord = [{ ...record, devices: {} }];
+    expect(unlistedChildProfile({ records: snap.records, ledger: noFact }, marked)).toBe(false);
+    expect(unlistedChildProfile({ records: noRecord, ledger: snap.ledger }, marked)).toBe(false);
+    expect(unlistedChildProfile({ records: noRecord, ledger: noFact }, marked)).toBe(true);
+    await s.close();
+  });
+
+  it('a guardian who came with the record that replaced it is in the child\'s tiers too, though the vault\'s settings were already saved', async () => {
+    const { w, s, run, receive, once, progress } = await begun();
+    once('after-effect:add-child:factsSaved', async () => { await receive((c) => withBob()(withoutSam(w)(c))); crash(); });
+    await run();
+    const { vaultId, own, keepers } = (await progress())!;
+    await run();
+    expect(await run()).toEqual({ status: 'done' });
+    const snap = s.snapshot()!, tiers = snap.model.items.get(itemKey(w.persona('sam').key.pubkey, vaultId, 'vault.config'))!.result.state!.fields['tiers'] as Record<string, { members: string[] }>;
+    expect(tiers[own]!.members).toContain(bob.pubkey); expect(tiers[keepers]!.members).toContain(bob.pubkey);
+    expect(w.errors).toEqual([]);
+    await s.close();
+  });
+
+  it('is not given up from a tab that does not write, whatever its state: the tab that writes goes on with it', async () => {
+    const { w, s, run, cancel, begin, progress, once } = await begun();
+    const elsewhere = () => s.withHost((h) => cancelAddChild({ keyStore: h.keyStore, profile: h.profile, fathom: () => ({ ...h.fathom(), writable: false, snapshot: () => h.fathom().snapshot() }) }, w.familyPorts));
+    expect(await elsewhere()).toEqual({ ok: false, reason: 'read-only' });
+    once('after-effect:add-child:keyed', crash);
+    await run();
+    expect(await elsewhere()).toEqual({ ok: false, reason: 'read-only' });
+    expect(w.childKeys.size).toBe(1); expect((await progress())!.givenUp).toBe(false);
+    expect(await cancel()).toEqual({ ok: true });
+    expect(await begin()).toEqual({ ok: true });
+    await s.close();
+  });
+
+  it('ends as added on another device, with nothing left, when the child is listed elsewhere between the vault\'s root and the next step', async () => {
+    const { w, s, run, replace, once, nothingLeft } = await begun();
+    once('after-effect:add-child:vaultCreated', async () => { await replace(samElsewhere(w)); crash(); });
+    expect(await run()).toEqual({ status: 'waiting', cause: 'working' });
+    expect(await run()).toEqual({ status: 'refused', detail: 'added-elsewhere' });
+    await nothingLeft();
+    await s.close();
+  });
+
+  it.each([true, false])('ends as added on another device when that happens before the child\'s Signet is asked, which is then not asked if the child is known (known: %s)', async (known) => {
+    const { w, s, run, begin, progress, replace, once, nothingLeft } = await begun(known ? (of) => ({ ...SAM, persona: of.persona('sam').key.pubkey }) : SAM);
+    expect((await progress())!.child).toBe(known ? w.persona('sam').key.pubkey : null);
+    once('after-persist:add-child:keyed', async () => { await replace(samElsewhere(w)); crash(); });
+    await run();
+    expect(await run()).toEqual({ status: 'refused', detail: 'added-elsewhere' });
+    expect(w.pairings).toHaveLength(known ? 0 : 1); expect(w.persona('sam').signer.count('sign_event', 4465)).toBe(0);
+    await nothingLeft();
+    expect(await run()).toEqual({ status: 'done' });
+    expect(await begin()).toEqual(known ? { ok: false, reason: 'already-member' } : { ok: true });
+    await s.close();
+  });
+
+  it('says so also when it is stopped while it clears what it had made', async () => {
+    const { w, s, run, progress, replace, once, nothingLeft } = await begun();
+    once('after-effect:add-child:vaultCreated', async () => { await replace(samElsewhere(w)); crash(); });
+    await run();
+    const keyStoreFor = w.familyPorts.keyStoreFor;
+    w.familyPorts.keyStoreFor = () => { throw new Error('the app stopped'); };
+    await run().catch(() => undefined);
+    w.familyPorts.keyStoreFor = keyStoreFor;
+    expect((await progress())!.givenUp).toBe(true);
+    expect(await run()).toEqual({ status: 'refused', detail: 'added-elsewhere' });
+    await nothingLeft();
+    expect(await run()).toEqual({ status: 'done' });
+    await s.close();
+  });
+
+  it('an add begun by an earlier version of Fathom, which kept no list of who was in the family, still says "already in the family"', async () => {
+    const { w, s, run, progress, replace, once } = await begun();
+    once('after-persist:add-child:keyed', async () => { await replace(samElsewhere(w)); crash(); });
+    await run();
+    const { known: _known, elsewhere: _elsewhere, ...old } = (await progress())! as AddChildProgress & { known?: unknown; elsewhere?: unknown };
+    void _known; void _elsewhere;
+    await s.withHost((h) => writeSealedJson(h.keyStore, ADD_CHILD_NAME, old));
+    expect(await run()).toEqual({ status: 'refused', detail: 'already-member' });
+    expect(await progress()).not.toBeNull();
+    await s.close();
+  });
+
+  it('can be given up between the vault\'s root and the next step', async () => {
+    const { s, run, cancel, progress, once, nothingLeft } = await begun();
+    once('after-effect:add-child:vaultCreated', crash);
+    await run();
+    expect(await progress()).toMatchObject({ state: 'linked', rootFp: expect.any(String) });
+    expect(await cancel()).toEqual({ ok: true });
+    await nothingLeft();
+    await s.close();
+  });
+
+  it('finishes when the record lists its vault though its own version is no longer in the chain', async () => {
+    const { w, s, run, once } = await begun();
+    once('after-effect:add-child:recorded', crash);
+    expect(await run()).toEqual({ status: 'waiting', cause: 'working' });
+    // Another device builds version 4 on this add's version 3; then another version 3 wins.
+    await s.withHost(async (h) => {
+      const v3 = latestRecordEvent(h.fathom().snapshot()!)!;
+      const v4 = await signRecord(h.signer, nextRecord(v3, {}), v3.created_at + 5);
+      await replaceRecordHead(w, h, withoutSam(w));
+      expect((await h.fathom().saveMany([familyFact(v4)])).ok).toBe(true);
+    });
+    expect(await run()).toEqual({ status: 'done' });
+    const rec = s.snapshot()!.records.at(-1)!;
+    expect([rec.version, rec.children.map((c) => c.name)]).toEqual([4, ['Sam']]);
+    expect(w.errors).toEqual([]);
+    await s.close();
+  });
+
+  it.each(['a no', 'a cancel'])('%s that stops half-way is finished by the next run or cancel, whatever is answered then', async (how) => {
+    const { w, s, run, begin, cancel, progress, nothingLeft } = await replacedUnder(SAM, withBob);
+    const ports = w.familyPorts as { db: typeof w.db }, db = ports.db;
+    ports.db = new Proxy(db, { get: (t, k) => (k === 'profiles' ? async () => { throw new Error('the database is gone'); } : Reflect.get(t, k)) });
+    if (how === 'a no') {
+      w.control.confirm = () => false;
+      expect(await run()).toEqual({ status: 'refused', detail: 'setup-problem' });
+    } else await expect(cancel()).rejects.toThrow('the database is gone');
+    ports.db = db;
+    w.control.confirm = () => true;
+    expect((await progress())!.givenUp).toBe(true);
+    const asked = w.confirms.length;
+    if (how === 'a no') expect(await run()).toEqual({ status: 'done' });
+    else expect(await cancel()).toEqual({ ok: true });
+    expect(w.confirms).toHaveLength(asked);
+    await nothingLeft();
+    expect(await begin()).toEqual({ ok: true });
+    await s.close();
+  });
+
+  describe('a guardian who came after the question and before the first link (spec 01 §2)', () => {
+    it('is named in a second question before any link is signed, and a yes is asked for once', async () => {
+      const { w, s, run, progress, replace, once } = await begun();
+      once('after-persist:add-child:confirmed', () => replace(withBob()));
+      w.control.nextPersona = null;
+      await run();
+      await run();
+      expect(w.confirms.map((c) => c.kind === 'add-child' && c.guardians)).toEqual([['Alex'], ['Alex', 'Bob']]);
+      // Nobody was paired yet: the link times say so (a cancel then has no connection to name).
+      expect((await progress())!.linkTimes).toEqual({});
+      w.control.nextPersona = 'sam';
+      expect(await run()).toEqual({ status: 'done' });
+      expect(w.confirms.filter((c) => c.kind === 'add-child')).toHaveLength(2);
+      const rec = s.snapshot()!.records.at(-1)!;
+      expect(rec.guardians.map((x) => childLinkStates(rec, x.pubkey)[0]!.linked)).toEqual([true, true]);
+      await s.close();
+    });
+
+    it('a no then gives the add up with nothing signed', async () => {
+      const { w, s, run, replace, once, nothingLeft } = await begun();
+      once('after-persist:add-child:confirmed', () => { w.control.confirm = () => false; return replace(withBob()); });
+      expect(await run()).toEqual({ status: 'refused', detail: 'declined' });
+      expect(w.persona('sam').signer.count('sign_event', 4465)).toBe(0);
+      await nothingLeft();
+      await s.close();
+    });
+
+    it('a progress kept before this was goes on: the guardians it has link times for were named', async () => {
+      const { w, s, run, once } = await begun();
+      once('after-sign:link', crash);
+      await run();
+      await s.withHost(async (h) => {
+        const { named: _named, givenUp: _givenUp, ...older } = (await readSealedJson(h.keyStore, ADD_CHILD_NAME))!;
+        void _named; void _givenUp;
+        expect(older).toMatchObject({ state: 'keyed', linkTimes: { [h.profile.person]: expect.any(Number) } });
+        await writeSealedJson(h.keyStore, ADD_CHILD_NAME, older);
+      });
+      expect(await run()).toEqual({ status: 'done' });
+      expect(w.confirms.filter((c) => c.kind === 'add-child')).toHaveLength(1);
+      await s.close();
+    });
+  });
+
+  it('finishes when the accepted record carries a time that is no date', async () => {
+    const w = familyWorld();
+    const g = await w.setUpGuardian();
+    const s = await w.open(w.main.runtime, g);
+    const { profile: _unused, ...noProfile } = SAM;
+    void _unused;
+    w.control.nextPersona = 'sam';
+    expect(await s.withHost((h) => beginAddChild(h, w.familyPorts, noProfile))).toEqual({ ok: true });
+    w.control.checkpoint = async (point) => {
+      if (point !== 'after-effect:add-child:recorded') return;
+      w.control.checkpoint = null;
+      await s.withHost((h) => replaceRecordHead(w, h, (c) => c, 1e15));
+    };
+    expect(await s.withHost((h) => runAddChild(h, w.familyPorts, new AbortController().signal))).toEqual({ status: 'done' });
+    const snap = s.snapshot()!, vault = snap.records.at(-1)!.vaults.find((v) => v.pubkey === w.persona('sam').key.pubkey)!;
+    const roots = snap.model.items.get(itemKey(vault.pubkey, vault.vaultId, 'vault.config'))!.result.state!.fields['roots'] as Record<string, { created: string }>;
+    expect(roots[vault.rootFp]!.created).toBe(new Date(w.clock.nowSeconds() * 1000).toISOString());
+    expect(g.person).toBe(snap.records.at(-1)!.managing);
     await s.close();
   });
 });
@@ -467,7 +1404,7 @@ describe('beginning, declining, giving up (spec 01 §5, 01 §2)', () => {
     await s.close();
   });
 
-  it('giving up before the vault exists burns the child\'s KeyStore and the escrow; after that it is too late', async () => {
+  it('giving up before a record lists the vault burns the child\'s KeyStore and the escrow; after that it is too late', async () => {
     const w = familyWorld();
     const g0 = await w.setUpGuardian();
     const s = await w.open(w.main.runtime, g0);
@@ -488,15 +1425,15 @@ describe('beginning, declining, giving up (spec 01 §5, 01 §2)', () => {
     expect(await s.withHost((h) => addChildStatus(h.keyStore))).toBeNull();
     await s.close();
 
-    // Once the vault exists the family may have seen it: no going back.
+    // Once an accepted record lists the vault the family may have seen it: no going back.
     const w2 = familyWorld();
     const g2 = await w2.setUpGuardian();
     const s2 = await w2.open(w2.main.runtime, g2);
     w2.control.checkpoint = (point) => {
-      if (point === 'after-persist:add-child:vaulted') throw new Error('stop here');
+      if (point === 'after-persist:add-child:recorded') throw new Error('stop here');
     };
     await startAdd(w2, s2, 'sam', SAM);
-    await until(async () => (await s2.withHost((h) => addChildStatus(h.keyStore)))?.state === 'vaulted', 'vaulted');
+    await until(async () => (await s2.withHost((h) => addChildStatus(h.keyStore)))?.state === 'recorded', 'recorded');
     await s2.settled();
     expect(await s2.withHost((h) => cancelAddChild(h, w2.familyPorts))).toEqual({ ok: false, reason: 'too-late' });
     await s2.close();

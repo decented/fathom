@@ -5,19 +5,20 @@
   import { readsCalendarSource, type Choice, type Selection } from '../../../ai/models';
   import { SYSTEM_OCR } from '../../../core/facts/connection';
   import { posterSuggestions } from '../../../ai/poster';
+  import { suggestion } from '../../../ai/suggestion';
   import { cleanPoster, modelJob } from '../../settings/model-client';
   import { checkedHere, describe, modelSettings, resolveCurrent } from '../../settings/model-access';
   import { shell } from '../../shell/shell.svelte';
   import { deviceClock } from '../../plan/browser';
   import { t, type MessageId } from '../../t';
   import { todayLocal } from '../../log/browser';
-  import { readPost, type CaptureFields } from './post';
+  import { readPost, type PostFields } from './post';
   let {
     source,
     session,
     selection,
     onread,
-  }: { source: File | string; session: ProfileSession; selection: Selection; onread: (fields: CaptureFields[]) => void } = $props();
+  }: { source: File | string; session: ProfileSession; selection: Selection; onread: (fields: PostFields[]) => void } = $props();
   const accounts = $derived(modelSettings(session.snapshot(), session.profile.person).accounts);
   let availability = $state.raw<Record<string, boolean>>({}),
     failed = $state(false),
@@ -108,7 +109,9 @@
           ? reply.recognized
             ? [readPost(reply.recognized, todayLocal())]
             : []
-          : posterSuggestions(reply.text, zone);
+          : suggestion(() => posterSuggestions(reply.text, zone));
+      // Dropped without a word (spec 12 §4), but the other model is offered, as after a failure.
+      if (!fields) { failed = true; return; }
       if (fields.length) onread(fields);
       else {
         note = post ? 'models.noPostEvents' : 'models.noEvents';

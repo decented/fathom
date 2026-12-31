@@ -7,6 +7,7 @@
   import { t } from '../t';
   import { focusOnMount } from './focus';
   import { watchHidden } from './hidden-pause';
+  import { screenAwake } from './screen-awake.svelte';
   import { holdSecureScreen } from './secure-screen';
   import { heldMessage } from './device-setup-source-delivery.svelte';
   import { sourceCarriesOn } from './source-carries-on';
@@ -46,6 +47,9 @@
   // Spec 02 §3: once the person has said the words match (or chosen a set-up to carry on), the rest prepares and sends by itself. Each step keeps its own proofs and durable
   // state; only the press is gone. A button stays for preparation that failed or stopped moving.
   let stalled = $state(false);
+  // Spec 02 §3: while a step runs the display stays on, so a wait longer than the phone's screen time-out does not hide the page and end it. Where it can't be kept on, the person is asked to.
+  const awake = screenAwake(), running = $derived(['opening', 'qr', 'candidate', 'confirming', 'staging'].includes(view.phase) || view.phase === 'bound' && !failed && !stalled && !(view.staged?.pending === 0 && !onsend));
+  $effect(() => { if (!running) return; return awake.hold(); });
   const carryOn = sourceCarriesOn({
     settled: () => controller.settled(),
     pending: () => { const now = controller.state; return now.phase === 'bound' && now.staged ? now.staged.pending : null; },
@@ -89,6 +93,7 @@
 
 <section class="setup-page" aria-labelledby="device-setup-source-title">
   <h1 id="device-setup-source-title" tabindex="-1" use:focusOnMount>{t('setup.device.source.title')}</h1>
+  {#if running && awake.unavailable}<p role="status">{t('setup.device.keepScreenOn')}</p>{/if}
   <p>{t('setup.device.source.body')}</p>
   {#if view.phase === 'idle' || view.phase === 'preparations'}
     {#if view.preparations.length > 0}
@@ -135,6 +140,8 @@
     <p class="problem" role="alert">{t('setup.device.source.knownDevice')}</p>
   {:else if view.phase === 'held' && view.error === 'removal-pending'}
     <p class="problem" role="alert">{t('setup.device.source.removalPending')}</p>
+  {:else if view.lapsed}
+    <p id="device-setup-code-ran-out" class="problem" role="alert">{t(view.lapsed === 'checking' ? 'setup.device.source.ranOutChecking' : 'setup.device.source.ranOut')}</p>
   {:else if failed || view.phase === 'held' || view.phase === 'closed' && view.retirement === 'held'}
     <p class="problem" role="alert">{t(heldMessage(view.error))}</p>
   {:else if view.phase === 'closed' && !timedOut}
@@ -143,7 +150,7 @@
   {#if timedOut}<p id="device-setup-hidden-ended" role="alert">{t('setup.device.hiddenEnded')}</p>{/if}
   {#if (view.bound || view.selected) && (failed || view.phase === 'held')}<p class="problem" role="alert">{t(heldMessage(view.error, true))}</p>{/if}
   {#if view.phase !== 'idle' && view.phase !== 'closed'}
-    <button type="button" disabled={view.phase === 'closing'} onclick={() => void close()}>{t('common.close')}</button>
+    <div class="actions"><button type="button" disabled={view.phase === 'closing'} onclick={() => void close()}>{t('common.close')}</button></div>
   {/if}
 </section>
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PartFailed from '../shell/PartFailed.svelte';
   import type { FamilyRecord } from '../../core/family/record';
   import type { CalendarEventRow } from '../../views/calendar';
   import { dayPlan } from '../../views/today';
@@ -7,18 +8,23 @@
   import { clockLabel } from '../log/format';
   import { personNames } from '../person-names';
   import PersonCounter from '../PersonCounter.svelte';
-  import { openableProfiles } from '../profile/openable-profiles';
+  import { childHere } from '../profile/openable-profiles';
   import { shell } from '../shell/shell.svelte';
   import { t } from '../t';
+  import { familyNext } from './family-next';
 
   let { record, events, clock }: { record: FamilyRecord; events: readonly CalendarEventRow[]; clock: Clock } = $props();
   const others = $derived(personNames(record.guardians.filter(g => g.pubkey !== shell.snap.profile?.person)));
   const doors = $derived(record.children.map(child => {
     const day = dayPlan(events, child.pubkey, clock.nowSec);
     const changed = day.events.map(row => ({ row, marker: occurrenceChange(row.source.event, row.occurrence, clock.tz) })).find(item => item.marker);
-    const local = openableProfiles(shell.snap).some(p => p.person === child.pubkey && p.role === 'child');
-    return { child, hasProfile: local || !!record.devices[child.pubkey]?.length, next: day.stillToCome[0], changed };
+    const local = childHere(shell.snap, child.pubkey);
+    return { child, hasProfile: local || !!record.devices[child.pubkey]?.length, next: familyNext(day.stillToCome), changed };
   }));
+  function nextLine({ row, more }: NonNullable<ReturnType<typeof familyNext<CalendarEventRow>>>): string {
+    const thing = `${row.summary} · ${'time' in row.start ? clockLabel(row.start.time) : t('calendar.allDay')}`;
+    return more === 0 ? thing : t('family.andMore', { thing, count: String(more) });
+  }
 </script>
 
 <section class="family-panel" aria-labelledby="family-h">
@@ -31,7 +37,7 @@
         <span>{others ? t('family.noProfileOthers', { child: door.child.name, others }) : t('family.noProfileHere', { child: door.child.name })}</span>
       {/if}
       {#if door.next}
-        <span>{door.next.summary} · {'time' in door.next.start ? clockLabel(door.next.start.time) : t('calendar.allDay')}</span>
+        <span>{nextLine(door.next)}</span>
       {/if}
       {#if door.changed}<span class="change-sticker">{door.changed.row.summary} · {door.changed.marker}</span>{/if}
     </button>
@@ -39,6 +45,8 @@
       <div class="child-colour paper">
         {#await import('../settings/EditMember.svelte') then editor}
           <editor.default member={door.child} label={t('colours.forPerson', { name: door.child.name })} />
+        {:catch}
+          <PartFailed />
         {/await}
       </div>
     {/if}

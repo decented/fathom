@@ -22,12 +22,14 @@ async function newEvent(page: Page, summary: string): Promise<void> {
   await page.locator('#event-zone').fill('Europe/London');
 }
 
-async function saveWithNewAudience(page: Page, role: 'solo' | 'guardian'): Promise<string> {
+/** `gives`: the names of those who can newly read an event that exists, whom the question names first (08 §4). */
+async function saveWithNewAudience(page: Page, role: 'solo' | 'guardian', gives?: string): Promise<string> {
   await page.getByRole('button', { name: 'Save event', exact: true }).click();
+  if (gives) await page.getByRole('dialog', { name: `Share this with ${gives}?` }).getByRole('button', { name: 'Share', exact: true }).click();
   const dialog = page.getByRole('dialog');
-  await expect(dialog.getByRole('heading', { name: role === 'solo' ? 'Set up your calendar' : 'Create this calendar audience?', exact: true })).toBeVisible();
-  await expect(dialog.getByRole('button', { name: 'Cancel', exact: true })).toBeFocused();
-  await dialog.getByRole('button', { name: 'Create audience', exact: true }).click();
+  await expect(dialog.getByRole('heading', { name: role === 'solo' ? 'Set up your calendar' : 'Share these events?', exact: true })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Not now', exact: true })).toBeFocused();
+  await dialog.getByRole('button', { name: 'Continue', exact: true }).click();
   await expect(page).toHaveURL(/\/calendar\/event\/[0-9a-f]{64}\/[0-9a-f]{32}$/);
   return page.url();
 }
@@ -57,7 +59,7 @@ test('create, edit, browse all calendar views, export, and confirm cancellation 
   // The title may appear in tabs and history outside the unlocked app. The appointment belongs in the heading only.
   await expect(page).toHaveTitle('Calendar event');
   await expect(page.getByText('Bring the appointment letter.', { exact: true })).toBeVisible();
-  await expect(page.getByText(/14:30 · Europe\/London/)).toBeVisible();
+  await expect(page.getByText(/2:30\s*pm/i)).toBeVisible();
   await page.getByRole('link', { name: 'Edit event', exact: true }).click();
   await expect(page.locator('#event-summary')).toHaveValue('Dentist appointment');
   await page.locator('#event-summary').fill('Dental check-up');
@@ -136,11 +138,11 @@ test('new and edit drafts survive reload, resume explicitly, and discard without
   await expect(resume).toHaveAccessibleDescription('Discarded edit title');
   await resume.click();
   await expect(page.locator('#event-summary')).toHaveValue('Discarded edit title');
-  await page.getByRole('button', { name: 'Discard these event changes?', exact: true }).click();
+  await page.getByRole('button', { name: 'Discard', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(page.locator('#event-summary')).toHaveValue('Discarded edit title');
-  await page.getByRole('button', { name: 'Discard these event changes?', exact: true }).click();
-  await page.getByRole('dialog').getByRole('button', { name: 'Discard these event changes?', exact: true }).click();
+  await page.getByRole('button', { name: 'Discard', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Discard', exact: true }).click();
   await expect(page).toHaveURL(calendarUrl);
   await expect(page.getByText('An unfinished event is saved on this device.', { exact: true })).toHaveCount(0);
   await page.goto(detailUrl);
@@ -158,7 +160,7 @@ for (const offline of [false, true]) test(`editing one repeating occurrence move
   await page.getByRole('navigation', { name: 'Calendar view', exact: true }).getByRole('link', { name: 'Week', exact: true }).click();
   await rowsOn(page, '2026-10-21').getByRole('link', { name: /Daily walk/ }).click();
   await expect(page).toHaveURL(/occurrence=2026-10-21$/);
-  await page.getByRole('link', { name: 'This occurrence', exact: true }).click();
+  await page.getByRole('link', { name: 'Change this one', exact: true }).click();
   await expect(page.locator('#event-start-date')).toHaveValue('2026-10-21');
   await page.locator('#event-summary').fill('Later walk');
   await page.locator('#event-start-date').fill('2026-10-23');
@@ -192,9 +194,9 @@ for (const offline of [false, true]) test(`editing one repeating occurrence move
   await moved.click();
   await expect(page).toHaveURL(/occurrence=2026-10-21$/);
   await expect(page.getByRole('heading', { level: 1, name: 'Later walk', exact: true })).toBeVisible();
-  await expect(page.getByText(/16:00 · Europe\/London/)).toBeVisible();
-  await page.getByRole('button', { name: 'Cancel this occurrence', exact: true }).click();
-  await page.getByRole('dialog').getByRole('button', { name: 'Cancel this occurrence', exact: true }).click();
+  await expect(page.getByText(/4:00\s*pm/i).first()).toBeVisible();
+  await page.getByRole('button', { name: 'Cancel this one', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Cancel this one', exact: true }).click();
   await expect(page.getByText('Cancelled', { exact: true })).toBeVisible();
   await page.getByRole('link', { name: 'Entire series', exact: true }).click();
   await expect(page.getByRole('heading', { level: 1, name: 'Daily walk', exact: true })).toBeVisible();
@@ -218,7 +220,7 @@ for (const scheme of ['light', 'dark'] as const) {
       await page.getByRole('button', { name: 'Save event', exact: true }).click();
       await expect(page.getByRole('dialog')).toBeVisible();
       await check('audience confirmation');
-      await page.getByRole('dialog').getByRole('button', { name: 'Create audience', exact: true }).click();
+      await page.getByRole('dialog').getByRole('button', { name: 'Continue', exact: true }).click();
       await expect(page.getByRole('heading', { level: 1, name: 'Accessible appointment', exact: true })).toBeVisible();
       await check('event detail');
     });
@@ -318,7 +320,7 @@ test('a guardian stops unfinished sharing, reopens the draft and shares it with 
   }, state);
   await setSignerState('asleep');
   await page.getByRole('button', { name: 'Save event', exact: true }).click();
-  await page.getByRole('dialog').getByRole('button', { name: 'Create audience', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Continue', exact: true }).click();
   await openCalendar(page);
   await page.getByRole('button', { name: 'Stop sharing setup', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Stop sharing setup', exact: true }).click();
@@ -379,7 +381,7 @@ test.describe('phone calendar', () => {
     expect(bounds!.x).toBeGreaterThanOrEqual(0);
     expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(375);
     await page.screenshot({ path: testInfo.outputPath('calendar-phone-audience.png') });
-    await dialog.getByRole('button', { name: 'Create audience', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Continue', exact: true }).click();
     await expect(page).toHaveURL(/\/calendar\/event\/[0-9a-f]{64}\/[0-9a-f]{32}$/);
     await expect(page.getByRole('heading', { level: 1, name: 'An appointment entered on the phone', exact: true })).toBeVisible();
     await fits('event detail');
@@ -413,7 +415,13 @@ test('an existing event can add an audience member while every previous reader s
   await expect(audience.getByRole('checkbox', { name: 'Ada', exact: true })).toBeEnabled();
   await expect(audience.getByText('Removing someone from an existing event’s audience is not available yet. You can add more people.', { exact: true })).toBeVisible();
   await audience.getByRole('checkbox', { name: 'Ada', exact: true }).check();
-  expect(await saveWithNewAudience(page, 'guardian')).toBe(eventUrl);
+  // Ada is new to it, so it asks first. "Go back" gives the form back as it was.
+  await page.getByRole('button', { name: 'Save event', exact: true }).click();
+  await page.getByRole('dialog', { name: 'Share this with Ada?' }).getByRole('button', { name: 'Go back', exact: true }).click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Save event', exact: true })).toBeFocused();
+  await expect(audience.getByRole('checkbox', { name: 'Ada', exact: true })).toBeChecked();
+  expect(await saveWithNewAudience(page, 'guardian', 'Ada')).toBe(eventUrl);
   await expect(page.getByRole('heading', { level: 1, name: 'Shared swimming lesson', exact: true })).toBeVisible();
   await page.getByRole('link', { name: 'Edit event', exact: true }).click();
   for (const name of ['Sam', 'Ada']) {
@@ -505,11 +513,11 @@ test('a second edit cannot overwrite an unfinished occurrence by editing the ser
   };
   await week();
   await rowsOn(page, '2026-10-21').getByRole('link', { name: /Park trip/ }).click();
-  await page.getByRole('link', { name: 'This occurrence', exact: true }).click();
+  await page.getByRole('link', { name: 'Change this one', exact: true }).click();
   await page.locator('#event-summary').fill('Park with friends');
   await week();
   await rowsOn(page, '2026-10-22').getByRole('link', { name: /Park trip/ }).click();
-  await page.getByRole('link', { name: 'Edit event', exact: true }).click();
+  await page.getByRole('link', { name: 'Change them all', exact: true }).click();
   const resume = page.getByRole('link', { name: 'Continue this event', exact: true });
   await expect(resume).toBeVisible();
   await page.setViewportSize({ width: 320, height: 568 });
@@ -529,6 +537,8 @@ test('a second edit cannot overwrite an unfinished occurrence by editing the ser
   expect(query.get('occurrence')).toBe('2026-10-21');
   expect(query.get('from')).toBe('/calendar?view=week&date=2026-10-20');
   await page.getByRole('button', { name: 'Save event', exact: true }).click();
+  // The editor has a link of the same name: wait for the saved event's page.
+  await expect(page.getByText('Saved on this device.', { exact: true })).toBeVisible();
   await page.getByRole('link', { name: 'Back to calendar', exact: true }).click();
   await expect(rowsOn(page, '2026-10-21').getByRole('link', { name: /Park with friends/ })).toBeVisible();
   await expect(rowsOn(page, '2026-10-22').getByRole('link', { name: /Park trip/ })).toBeVisible();

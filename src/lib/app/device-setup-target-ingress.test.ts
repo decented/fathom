@@ -1,3 +1,4 @@
+import { DEVICE_SETUP_IMAGE_LIMITS } from '../core/sync/device-setup-store';
 import { IDBKeyRange, IDBObjectStore } from 'fake-indexeddb';
 import { afterEach, expect, it, vi } from 'vitest';
 import { deviceSetupPairFixture } from '../../../test/fixtures/device-setup-pair';
@@ -112,12 +113,11 @@ it('rejects retired input before any registry provider', async () => {
   const h = await harness(), read = vi.spyOn(h.db, 'profile'); h.scope.cancel();
   await expect(h.run()).rejects.toMatchObject({ knownAdded: null }); expect(read).not.toHaveBeenCalled();
 });
-it('keeps input projection inside the already consumed original protected budget', async () => {
+it('keeps input projection inside the bound the whole Receive has for its rows', async () => {
   const h = await harness(), before = await h.store.readAll(), actual = projection.proposeDeviceSetupIngressImage;
   vi.spyOn(projection, 'proposeDeviceSetupIngressImage').mockImplementation(async args => {
-    // This would fit a fresh 8MiB meter. Original keys/bootstrap/namespace have
-    // already consumed the SAME meter before any future input is decoded.
-    args.charge(8 * 1024 * 1024); return actual(args);
+    // The image just read has used some of the SAME meter before any future input is decoded.
+    args.charge(DEVICE_SETUP_IMAGE_LIMITS.bytes - 4096); return actual(args);
   });
   await expect(h.run()).rejects.toMatchObject({ knownAdded: null }); expect(await h.store.readAll()).toEqual(before);
 });

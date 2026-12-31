@@ -15,7 +15,8 @@
     projects,
     readOnly,
     canAdd,
-  }: { list: Todos; owner: string; actions: PlanActions; clock: Clock; projects: readonly ProjectRow[]; readOnly: boolean; canAdd: boolean } = $props();
+    waiting = false,
+  }: { waiting?: boolean; list: Todos; owner: string; actions: PlanActions; clock: Clock; projects: readonly ProjectRow[]; readOnly: boolean; canAdd: boolean } = $props();
 
   const open = $derived(list.overdue.length + list.today.length + list.week.length + list.later.length + list.none.length);
 </script>
@@ -38,7 +39,7 @@
   {#if actions.error && actions.itemEdits === 0}<p class="plan-error" role="alert">{actions.error}</p>{/if}
 
   {#if open === 0 && list.done.length === 0}
-    <p class="empty">{t('plan.emptyTodos')}</p>
+    <p class="empty">{waiting ? t('waits.nothingHere') : t('plan.emptyTodos')}</p>
   {:else}
     {@render group(list.overdue, t('plan.groupOverdue'), 'overdue')}
     {@render group(list.today, t('plan.groupToday'), 'today')}
@@ -77,8 +78,7 @@
   }
   summary {
     min-height: var(--target);
-    display: flex;
-    align-items: center;
+    align-content: center;
     cursor: pointer;
     font-weight: 600;
     color: var(--text-muted);

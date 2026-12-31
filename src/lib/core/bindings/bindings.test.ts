@@ -79,6 +79,7 @@ function world() {
   }
   const input = (order: 'as-is' | 'reversed' = 'as-is') => ({
     records: fx.records,
+    removals: [],
     deviceFacts: order === 'reversed' ? [...facts].reverse() : facts,
     chainFor: (device: string, person: string) => verifyChain(device, batches.get(`${device}|${person}`) ?? [], allowed(person)).valid,
     batchesFor: (device: string, person: string) => batches.get(`${device}|${person}`) ?? [],

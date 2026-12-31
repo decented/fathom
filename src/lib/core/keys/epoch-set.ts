@@ -4,6 +4,8 @@ export type EpochSetPrimitives = Pick<typeof import('../bytes'), 'HEX32' | 'HEX6
 
 export const EPOCH_SET_MAX_BYTES = 65_536;
 export const EPOCH_SET_MAX_EPOCHS = 256;
+/** The most keys one message brings (04 §5). */
+export const EPOCH_MESSAGE_MAX_EPOCHS = 64;
 export const epochSetName = (tierId: string): string => `epoch-set:${tierId}`;
 export type EpochSetClass = 'family' | 'own' | 'audience';
 const CLASSES: readonly unknown[] = ['family', 'own', 'audience'];

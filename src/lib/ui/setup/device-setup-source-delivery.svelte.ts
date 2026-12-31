@@ -32,7 +32,7 @@ const ended = (error: unknown): boolean => error === 'ended' || error instanceof
 export const heldMessage = (error: unknown, bound = false): MessageId => {
   if (ended(error)) return 'setup.device.source.ended';
   const reason = heldReason(error);
-  return reason === 'unsupported-history' ? (bound ? 'setup.device.source.unsupportedHistoryBound' : 'setup.device.source.unsupportedHistory') : reason === 'capacity' ? 'setup.device.source.capacity' : reason === 'scope-too-large' ? 'setup.device.source.tooLarge' : reason === 'invalid-local-state' ? 'setup.device.source.localProblem'
+  return reason === 'unsupported-history' ? (bound ? 'setup.device.source.unsupportedHistoryBound' : 'setup.device.source.unsupportedHistory') : reason === 'capacity' ? 'setup.device.source.capacity' : reason === 'scope-too-large' ? 'setup.device.source.tooLarge' : reason === 'invalid-local-state' || reason === 'no-root' ? 'setup.device.source.localProblem'
     : setupHeldMessage(reason) ?? 'setup.device.held';
 };
 const aborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')!.get!;

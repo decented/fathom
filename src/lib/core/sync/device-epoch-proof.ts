@@ -1,4 +1,5 @@
 import type { DeviceBinding } from '../bindings/bindings';
+import type { KeptRemoval } from '../bindings/kept-removals';
 import type { VerifiedEvent } from '../events/event';
 import { openFact, type KeyLookup, type OpenResult } from '../events/seal';
 import type { Ledger } from '../model/ledger';
@@ -11,7 +12,7 @@ import { DeviceEpochEnvelopeError, type OpenedDeviceEpochEnvelope } from './devi
 import type { DeviceEpochEnvelopeRefusal } from './device-epoch-envelope-types';
 import { buildEpochTrial, carriersWithinCuts, checkEpochRecordKnowledge, EpochTrialHold, liveEpochBinding } from './epoch-trial';
 import { isAudienceTier } from '../keys/ring-metadata';
-import { removalNamedDevices, signerOnlyDevices } from '../bindings/signer-only';
+import { listedDevice, removalNamedDevices, signerOnlyDevices } from '../bindings/signer-only';
 
 export { EpochTrialHold as DeviceEpochProofHold } from './epoch-trial';
 function refuse(reason: DeviceEpochEnvelopeRefusal): never { throw new DeviceEpochEnvelopeError(reason); }
@@ -35,11 +36,13 @@ export interface EpochProof {
   sourcePerson: string;
   /** The delivered tier's class, which decides whether a removal-named sender is refused (`namedSenderRefused`). */
   tierClass: EpochSetContext['tierClass'];
+  /** The configurations the trial ran with and folded again unchanged: what the refold is compared with, so the two checks can't differ. */
+  vaultConfigs: ReadonlyMap<string, unknown>;
 }
 
 /** Another guardian takes an audience tier only from a device named by no removal, pending or in effect (06 §6, Ruling 6): judged by the first proof and again by the refold. */
 function namedSenderRefused(ledger: Ledger, tierClass: EpochSetContext['tierClass'], person: string, sender: string): boolean {
-  return tierClass === 'audience' && ledger.record.guardians.some(member => member.pubkey === person) && removalNamedDevices(ledger).has(sender);
+  return tierClass === 'audience' && ledger.record.guardians.some(member => member.pubkey === person) && removalNamedDevices(ledger, true).has(sender);
 }
 
 export interface EpochProofArgs {
@@ -55,6 +58,8 @@ export interface EpochProofArgs {
   tierIndex(tierId: string): { vaultOwner: string; tierName: import('../facts/authority').TierName } | null;
   caches: { verify: Set<string>; open: Map<string, OpenResult> };
   scope: OpeningScope;
+  /** See `EpochTrialInput`. */
+  removals?(found: readonly KeptRemoval[]): void;
 }
 
 /** Current scope only, before protected reads or candidate-overlay trial. */
@@ -121,6 +126,8 @@ export function proveDeviceEpoch(args: EpochProofArgs): EpochProof {
     if (ledger.conflicts.has(envelope.sender) || ledger.identityCuts(envelope.sender, sourcePerson).length > 0 || ledger.devices.has(envelope.sender)) refuse('sender-not-bound');
     hold('missing-proof');
   }
+  // Only from a device the accepted record lists for that person (04 §5): a binding alone is something any of the person's devices can write.
+  if (!listedDevice(record, sourcePerson, envelope.sender)) hold('missing-proof');
   // Another guardian takes an audience tier only from a device bound, live, to its owner and named by no removal, pending or in effect (06 §6, Ruling 6).
   if (namedSenderRefused(ledger, context.tierClass, args.person, envelope.sender)) refuse('sender-not-bound');
   const proof = events.find(event => event.id === source.bindingFactId);
@@ -134,7 +141,7 @@ export function proveDeviceEpoch(args: EpochProofArgs): EpochProof {
     const opened = openFact(proof, (tier, epoch) => tier === envelope.tierId ? envelope.keys.get(epoch)?.slice() ?? null : null);
     if (!opened.ok || opened.fact.tierId !== envelope.tierId || !envelope.keys.has(opened.fact.epochId)) hold('missing-proof');
   }
-  scope.check(); return { source, recipient: trialRecipient, ledger, vaultOwner: context.vaultOwner, sourcePerson, tierClass: context.tierClass };
+  scope.check(); return { source, recipient: trialRecipient, ledger, vaultOwner: context.vaultOwner, sourcePerson, tierClass: context.tierClass, vaultConfigs: args.vaultConfigs };
 }
 
 /** Recheck the same authority/configuration basis before a C2-owned refold can commit or adopt. */
@@ -142,7 +149,6 @@ export function checkEpochRefold(args: {
   frozen: Snapshot; candidate: Snapshot | null; proof: EpochProof;
   person: string; device: string; envelope: OpenedDeviceEpochEnvelope;
   barriers: readonly DeletedRow[];
-  vaultConfigs: ReadonlyMap<string, unknown>;
   caches: { verify: Set<string>; open: Map<string, OpenResult> };
   scope: OpeningScope;
 }): void {
@@ -154,7 +160,7 @@ export function checkEpochRefold(args: {
     || barred.has(args.proof.recipient.bindingFactId) || frozen.records.some(record => barred.has(record.eventId))) refuse('barred');
   // The actual refold may have opened new rows after the capsule put. Its invocation-private cache owns that knowledge too.
   checkEpochRecordKnowledge(frozen, carriersWithinCuts(candidate.ledger, args.caches.open.keys(), args.caches.open), barred, args.caches.open, args.caches.verify, true);
-  if (configsKey(foldedConfigs(candidate)) !== configsKey(args.vaultConfigs)) hold('missing-proof');
+  if (configsKey(foldedConfigs(candidate)) !== configsKey(args.proof.vaultConfigs)) hold('missing-proof');
   const recipient = liveEpochBinding(candidate.ledger, args.device, args.person), source = liveEpochBinding(candidate.ledger, args.envelope.sender, args.proof.sourcePerson);
   if (!recipient || recipient.bindingFactId !== args.proof.recipient.bindingFactId) refuse('recipient-not-bound');
   if (signerOnlyDevices(candidate.ledger).has(args.device)) refuse('signer-only');

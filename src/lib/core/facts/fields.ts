@@ -376,7 +376,11 @@ export function validateFactFields(c: FactContent, vault: FieldVault, createdAt:
   if (c.op === 'tombstone' || c.op === 'tick' || c.op === 'untick') return true;
   // spec 06 §4 habit.check row: a day can be filled in afterwards but never ahead of time. The signed time is UTC and the day is the person's own,
   // so the bound is the UTC date one day after `created_at`, which is past midnight in every time zone.
-  if (c.type === 'habit.check' && typeof c.set?.date === 'string' && c.set.date > new Date((createdAt + 86_400) * 1000).toISOString().slice(0, 10)) return false;
+  // A signed time whose bound is no date at all (any integer can be signed) allows no day.
+  if (c.type === 'habit.check' && typeof c.set?.date === 'string') {
+    const bound = new Date((createdAt + 86_400) * 1000);
+    if (Number.isNaN(bound.getTime()) || c.set.date > bound.toISOString().slice(0, 10)) return false;
+  }
   // spec 06 §4 plan.block row: a habit, a to-do or a project is named by its id, anything else by its title; neither changes afterwards.
   if (c.type === 'plan.block') {
     const set = c.set ?? {};

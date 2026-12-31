@@ -321,6 +321,22 @@ describe('a child\'s set-up packet records what it hands over (ruling F7)', () =
     } finally { scope.cancel(); }
   }, 120_000);
 
+  it('leaves epochs out of a tier with more than a device takes, and never the current one or the first', async () => {
+    const w = await world('f7-handover-many'), { f } = w;
+    await answerG(w);
+    const c = await ceremony(w), snapshot = f.snapshot()!, source = childSetupSource(snapshot, w.mum, w.s.fx.devices.mumPhone.pubkey, w.sam);
+    const fields = snapshot.model.items.get(itemKey(w.mum, w.mumVault.vaultId, 'vault.config'))!.result.state!.fields, id = (n: number) => `e${n}-${w.fp8}`;
+    const configs = new Map<string, unknown>([[w.mumVault.vaultId, { ...fields, tiers: { [w.familyTier]: { name: 'family', epochs: Array.from({ length: 300 }, (_, n) => ({ id: id(n + 1), root_fp: w.e1.root_fp })) } } }]]);
+    const roots = new Map([[w.familyTier, w.mumVault.root], [w.ownTier, w.samVault.root]]), scope = new OpeningScope();
+    try {
+      const built = buildChildSetupPacket({ snapshot, source, configs, keyFor: (tier, epoch) => roots.has(tier) ? tierKey(roots.get(tier)!, epoch, tier) : null, device: w.s.fx.devices.mumPhone, target: w.fresh.pubkey,
+        binding: c.binding, chain: [], facts: [], rng: w.rng, clock: w.clock, scope, check: () => {} });
+      const carried = built.carried.find((value) => value.tierId === w.familyTier)!.epochs;
+      expect(carried).toHaveLength(256); expect([1, 3, 300].map((n) => carried.includes(id(n)))).toEqual([true, false, true]);
+      expect(new Set(delivered(built.wires, w.fresh).get(w.familyTier))).toEqual(new Set(carried));
+    } finally { scope.cancel(); }
+  }, 120_000);
+
   it('4c: an identical send again writes the same record names; a later packet that carries more epochs adds records and keeps the earlier ones', async () => {
     const w = await world('f7-handover-4c-again'), { f } = w;
     await answerG(w);

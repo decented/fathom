@@ -45,7 +45,7 @@ test('B goes offline with a wrap in flight: back online, it reads what A wrote m
   hold = 60_000;
   await openSettings(b, 'me');
   const row = b.locator('.me-person').filter({ has: b.getByText('Rowan', { exact: true }) });
-  await row.getByRole('button', { name: 'Your colour', exact: true }).click();
+  await row.getByRole('button', { name: 'Name and colour', exact: true }).click();
   await row.getByRole('textbox', { name: 'Name', exact: true }).fill('Ro');
   await row.getByRole('button', { name: 'Review changes' }).click();
   await b.getByRole('dialog').getByRole('button', { name: 'Save name and colour' }).click();

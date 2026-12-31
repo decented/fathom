@@ -419,7 +419,8 @@ export const autoCopies = (state: Pick<CommunityState, 'copies'>, follow: string
 
 /**
  * Keep a copy link when a community event is copied into the family calendar. Beyond 1,024 links the oldest link whose source has ended goes first; when none has ended the link is not kept
- * (false), and nothing is evicted that still matters. `now` is seconds.
+ * (false), and nothing is evicted that still matters. `now` is seconds. A version skipped or kept back earlier is forgotten with the same write: the copy now goes by another one,
+ * so a return to the skipped one is a change again.
  */
 export function setCopyLink(db: Settings, profileId: string, link: CopyLink, now: number = Math.floor(Date.now() / 1000)): Promise<boolean> {
   return serial(db, async () => {
@@ -431,7 +432,8 @@ export function setCopyLink(db: Settings, profileId: string, link: CopyLink, now
       if (!victim) return false;
       others.splice(others.indexOf(victim), 1);
     }
-    await writeCommunities(db, profileId, { ...state, copies: [...others, link] });
+    const follows = state.follows.map((f) => (f.id === link.follow && f.share?.skips.some((s) => s.address === link.address) ? { ...f, share: { ...f.share, skips: f.share.skips.filter((s) => s.address !== link.address) } } : f));
+    await writeCommunities(db, profileId, { ...state, follows, copies: [...others, link] });
     return true;
   });
 }

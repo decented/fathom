@@ -106,6 +106,7 @@
     margin: 0;
     padding: 0;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 0.75rem;
   }
   li {
@@ -119,6 +120,10 @@
     gap: 0.75rem;
     margin: 0;
     font-weight: 600;
+  }
+  .name {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .state {
     margin: 0.25rem 0 0;

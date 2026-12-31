@@ -60,7 +60,7 @@ describe('worker upload host ownership and settlement', () => {
   it('protects subrange sentinels and rejects a second body before ownership transfer across media origins', async () => {
     const h = harness(), backing = new Uint8Array([99, 1, 2, 88]), op = h.blob(backing.subarray(1, 3));
     backing.fill(7); const second = h.blob(new Uint8Array([4]), MEDIA2);
-    expect(await second.result).toEqual({ kind: 'error', code: 'protocol' }); expect(second.bytes.byteLength).toBe(1); expect(h.take).toHaveBeenCalledOnce();
+    expect(await second.result).toEqual({ kind: 'error', code: 'upload-slot-busy' }); expect(second.bytes.byteLength).toBe(1); expect(h.take).toHaveBeenCalledOnce();
     await h.ready(); expect([...new Uint8Array(h.w.upload().body)]).toEqual([1, 2]); h.w.result({ kind: 'accepted' }); h.w.settled(); await op.result;
   });
   it('holds one blob plus four independent event jobs and never routes media connected/AUTH as relay work', async () => {
@@ -77,7 +77,7 @@ describe('worker upload host ownership and settlement', () => {
     const h = harness(), gate = deferred<Awaited<ReturnType<AuthorizeUpload>>>(); h.authorize.mockImplementation(() => gate.promise);
     const op = h.blob(); await h.ready(); h.auth(); await flush(); op.controller.abort();
     expect(h.authorize.mock.calls[0]![0].aborted).toBe(true); let done = false; void op.result.then(() => { done = true; }); await flush(); expect(done).toBe(false);
-    expect(await h.blob(new Uint8Array([4])).result).toEqual({ kind: 'error', code: 'protocol' });
+    expect(await h.blob(new Uint8Array([4])).result).toEqual({ kind: 'error', code: 'upload-slot-busy' });
     gate.resolve({ kind: 'signed', eventId: HASH, eventWire: 'late-secret', expiresAt: 1_800_000_900 }); h.w.result({ kind: 'accepted' }); await flush();
     expect(h.w.sent.some((message) => message.type === 'upload-auth-result')).toBe(false);
     const upload = h.w.upload(); h.w.emit({ type: 'upload-settled', scope: h.w.scope(), request: upload.request, sha256: 'ef'.repeat(32), declaredSize: upload.declaredSize }); await flush(); expect(done).toBe(false);
@@ -133,7 +133,7 @@ describe('worker upload host ownership and settlement', () => {
   it('reserves admission during a reentrant ownership port before registering the blob job', async () => {
     const h = harness(), secondBytes = new Uint8Array([9]); let second!: ReturnType<typeof h.blob>;
     h.take.mockImplementationOnce((bytes) => { second = h.blob(secondBytes); return takeUploadBody(bytes); });
-    const first = h.blob(); expect(await second.result).toEqual({ kind: 'error', code: 'protocol' }); expect(secondBytes.byteLength).toBe(1);
+    const first = h.blob(); expect(await second.result).toEqual({ kind: 'error', code: 'upload-slot-busy' }); expect(secondBytes.byteLength).toBe(1);
     await h.ready(); h.w.result({ kind: 'accepted' }); h.w.settled(); expect(await first.result).toEqual({ kind: 'accepted' });
   });
   it('retires a replacement too when an older cancelled startup cannot be terminated', async () => {
@@ -158,7 +158,7 @@ describe('worker upload host ownership and settlement', () => {
       h.configurationPort.mockImplementationOnce(() => { second = h.blob(secondBytes); return h.config(); });
       return takeUploadBody(bytes);
     });
-    const first = h.blob(); expect(await second.result).toEqual({ kind: 'error', code: 'protocol' }); expect(secondBytes.byteLength).toBe(1);
+    const first = h.blob(); expect(await second.result).toEqual({ kind: 'error', code: 'upload-slot-busy' }); expect(secondBytes.byteLength).toBe(1);
     await h.ready(); h.w.result({ kind: 'accepted' }); h.w.settled(); expect(await first.result).toEqual({ kind: 'accepted' });
   });
   it.each(['pause', 'close', 'configuration', 'caller-abort'] as const)('rechecks accepted authority after cleanup invokes %s', async (action) => {

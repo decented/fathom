@@ -1,6 +1,6 @@
 import { HEX64 } from '../bytes';
 import { type Batch, batchCovers, cutAncestry, type FactRef, positionOf } from '../batches/batch';
-import { type VerifyCache, verifySignedEvent } from '../events/event';
+import { type VerifiedEvent, type VerifyCache, verifySignedEvent } from '../events/event';
 import { authorityFor, type TierName } from '../facts/authority';
 import { type FactContent, isPlainObject } from '../facts/content';
 import { CUT_RE, cutPosition, deviceItemId } from '../facts/fields';
@@ -29,6 +29,8 @@ export interface BindingInput {
   /** The accepted chain of family record versions, oldest first. */
   records: readonly FamilyRecord[];
   deviceFacts: readonly DeviceFactVersion[];
+  /** The identity removals kept apart from the facts that carried them (spec 02 §4 "Kept removals"). They count as those the facts carry do. */
+  removals: readonly { readonly device: string; readonly signer: string; readonly cut: string }[];
   /** The device's valid batch chain when checked against that person's allowed signers. */
   chainFor(device: string, person: string): readonly Batch[];
   /**
@@ -83,21 +85,23 @@ interface Version {
 const MAX_ROUNDS = 16;
 
 /** Parsed identity-removal events keyed by device and event content, shared by the resolves of one ledger build (M9). */
-export type RemovalCache = Map<string, { signer: string; cut: string; eventId: string } | null>;
+export type RemovalCache = Map<string, ParsedRemoval | null>;
+/** What a signed removal says, with the event itself. */
+export interface ParsedRemoval { signer: string; cut: string; eventId: string; event: VerifiedEvent }
 
 // spec 02 §4: kind 4469, content "", tags exactly p, cut, app (that order, decided here).
-export function parseRemovalEvent(raw: unknown, device: string, cache?: VerifyCache): { signer: string; cut: string; eventId: string } | null {
+export function parseRemovalEvent(raw: unknown, device: string, cache?: VerifyCache): ParsedRemoval | null {
   const ev = verifySignedEvent(raw, cache);
   if (!ev || ev.kind !== KIND_DEVICE_REMOVAL || ev.content !== '' || ev.tags.length !== 3) return null;
   const [p, cut, app] = ev.tags;
   if (!p || p.length !== 2 || p[0] !== 'p' || p[1] !== device) return null;
   if (!cut || cut.length !== 2 || cut[0] !== 'cut' || !CUT_RE.test(cut[1]!)) return null;
   if (!app || app.length !== 2 || app[0] !== 'app' || app[1] !== 'fathom') return null;
-  return { signer: ev.pubkey, cut: cut[1]!, eventId: ev.id };
+  return { signer: ev.pubkey, cut: cut[1]!, eventId: ev.id, event: ev };
 }
 
 /** `parseRemovalEvent` through a build's cache, keyed by the device and the whole event as received (M9). */
-export function cachedRemoval(cache: RemovalCache | undefined, raw: unknown, device: string, verifyCache?: VerifyCache): { signer: string; cut: string; eventId: string } | null {
+export function cachedRemoval(cache: RemovalCache | undefined, raw: unknown, device: string, verifyCache?: VerifyCache): ParsedRemoval | null {
   if (!cache) return parseRemovalEvent(raw, device, verifyCache);
   let k: string;
   try {
@@ -120,8 +124,8 @@ export function cachedRemoval(cache: RemovalCache | undefined, raw: unknown, dev
  */
 export function carriedIdentityRemoval(
   content: FactContent,
-  parse: (raw: unknown, device: string) => { signer: string; cut: string } | null,
-): { device: string; signer: string; cut: string } | null {
+  parse: (raw: unknown, device: string) => ParsedRemoval | null,
+): (ParsedRemoval & { device: string }) | null {
   if (content.type !== 'device') return null;
   const r = content.set?.removal;
   if (!isPlainObject(r) || r.by !== 'identity' || typeof r.cut !== 'string') return null;
@@ -130,7 +134,7 @@ export function carriedIdentityRemoval(
   if (typeof p !== 'string' || !HEX64.test(p) || deviceItemId(p) !== content.item) return null;
   const ev = parse(r.event, p);
   if (!ev || ev.cut !== r.cut) return null;
-  return { device: p, signer: ev.signer, cut: ev.cut };
+  return { ...ev, device: p };
 }
 
 const asInput = (v: DeviceFactVersion): FoldInput => ({ id: v.factId, author: v.author, content: v.content });
@@ -155,6 +159,8 @@ export interface CutJudge {
   place(device: string, person: string, cuts: readonly string[], fact: FactRef): number | null;
   /** For a batch fact: the n of the batch `b` it carries if `b` is within every cut (with no cuts, if `b` is in the chain), else null. */
   placeBatch(device: string, person: string, cuts: readonly string[], b: Batch): number | null;
+  /** Whether `fact` lies beyond these cuts only for want of a batch that one of them names: where that lies can't be told before it is here. */
+  open(device: string, person: string, cuts: readonly string[], fact: FactRef): boolean;
 }
 
 /**
@@ -206,6 +212,10 @@ export function cutJudge(
     placeBatch(device, person, cuts, b) {
       if (cuts.length === 0) return src.chainFor(device, person).some((x) => x.eventId === b.eventId) ? b.n : null;
       return cuts.every((cut) => batchWithin(device, person, cut, b)) ? b.n : null;
+    },
+    open(device, person, cuts, fact) {
+      const beyond = cuts.filter((cut) => placeOne(device, person, cut, fact) === null);
+      return beyond.length > 0 && beyond.every((cut) => pathOf(device, person, cut) === null);
     },
   };
 }
@@ -340,6 +350,7 @@ export function resolveBindingsWithConflicts(
   // bindings nor batches, and need no create for the device in the carrying vault. The device is the event's `p` tag;
   // the carrying fact's item must be that device's item (spec 06 §4). Whose identity may sign it is judged at use.
   const claims = new Map<string, IdentityClaim[]>();
+  for (const { device, signer, cut } of input.removals) claims.set(device, [...(claims.get(device) ?? []), { signer, cut }]);
   // The cache key is the whole event as received, so two events that differ anywhere are verified apart.
   for (const v of facts) {
     const c = carriedIdentityRemoval(v.content, (raw, device) => cachedRemoval(opts.removalCache, raw, device, opts.verifyCache));

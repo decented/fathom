@@ -5,6 +5,8 @@
   import { browserEndpointCodec } from '../../platform/browser/sync-endpoint';
   import { localSettingsState } from './local-state.svelte';
   import QueueSummary from './QueueSummary.svelte';
+  import RemovedHereLine from './RemovedHereLine.svelte';
+  import { removedAs } from '../shell/removed-line';
   import StorageTargets from './StorageTargets.svelte';
   import WhereDataGoes from './WhereDataGoes.svelte';
   import { liveClock } from '../plan/clock.svelte';
@@ -12,16 +14,21 @@
   import { shell } from '../shell/shell.svelte';
   import type { MessageId } from '../t';
   import MediaConsentControls from './MediaConsentControls.svelte';
+  import LookForSync from './LookForSync.svelte';
   import SyncNetwork from './SyncNetwork.svelte';
+  import SyncRepair from './SyncRepair.svelte';
+  import UnreadEntries from './UnreadEntries.svelte';
   import { t } from '../t';
   import { waitingReason } from './errors';
   import { waitingItem } from './flow-errors';
   import { countLabel } from './format';
+  import { keysAreOpen } from '../../app/sync-status';
   import { keyRefusalReason, queueBlockerMessage, relayHost, serverText } from './sync-status';
 
   const live = localSettingsState(true);
   const ticking = liveClock();
   const profile = $derived(shell.snap.profile);
+  const removed = $derived(removedAs(live.snapshot, profile));
   const status = $derived(live.status);
   const ready = $derived(status.kind === 'ready' ? status : null);
   const panel = $derived(live.snapshot && profile ? syncPanel(live.snapshot, profile.device, ticking.value.nowSec, ready?.lastBatchAtSec ?? null) : null);
@@ -103,10 +110,17 @@
       <p>{panel.storageMode === 2 ? t('storage.mode2') : t('storage.mode3')}</p>
       {#if panel.storageMode === 3}<p>{t(personal('storage.backendUnavailable', 'solo.storage.backendUnavailable'))}</p>{/if}
     {/if}
-    <WhereDataGoes {storage} listed leftRelays={live.leftRelays} />
+    <details class="leaves">
+      <summary>{t('where.leaves')}</summary>
+      <WhereDataGoes {storage} listed leftRelays={live.leftRelays} />
+    </details>
   </section>
 
-  {#if panel.storageMode !== 1}{#key shell.snap.session}<SyncNetwork session={shell.snap.session} mode={panel.storageMode} {status} />{/key}{/if}
+  <LookForSync />
+  {#if panel.storageMode !== 1}{#key shell.snap.session}<SyncNetwork session={shell.snap.session} signer={shell.snap.sessionState?.signer} snapshot={live.snapshot} mode={panel.storageMode} {status} />{/key}{/if}
+  {#if panel.storageMode === 2 && profile && profile.role !== 'child'}{#key shell.snap.session}<SyncRepair session={shell.snap.session} {status} />{/key}{/if}
+
+  {#if live.snapshot}<UnreadEntries snapshot={live.snapshot} />{/if}
 
   <MediaConsentControls session={shell.snap.session} snapshot={live.snapshot} />
 
@@ -118,6 +132,8 @@
 
   <section aria-labelledby="sp-queue" aria-busy={status.kind === 'loading'}>
     <h2 id="sp-queue">{t('sync.panel.localStatusTitle')}</h2>
+    <!-- A removed device's panel doesn't say accepted, confirmed or caught up without the line beside it (spec 15 §1). -->
+    {#if removed}<RemovedHereLine as={removed} quiet />{/if}
     <p class="help">{t('sync.panel.localStatusHelp')}</p>
     <button type="button" onclick={() => live.refresh()} disabled={status.kind === 'closed'}>{t('sync.panel.localStatusRefresh')}</button>
     {#if status.kind === 'loading'}<p role="status">{t('common.loading')}</p>
@@ -197,6 +213,7 @@
 
   <section aria-labelledby="sp-confirm">
     <h2 id="sp-confirm">{t('sync.panel.confirmTitle')}</h2>
+    {#if removed}<RemovedHereLine as={removed} quiet />{/if}
     <p>{panel.unconfirmed === 0 ? t('today.allConfirmed') : t('today.unconfirmed', { count: panel.unconfirmed })}</p>
     {#if panel.nextBatch === null}
       <p>{t('sync.panel.batchUnbound')}</p>
@@ -212,10 +229,11 @@
 
   <section aria-labelledby="sp-last">
     <h2 id="sp-last">{t('sync.panel.lastTitle')}</h2>
+    {#if removed}<RemovedHereLine as={removed} quiet />{/if}
     <p>{transport?.lastSyncAtSec != null ? t('sync.panel.lastAt', { time: when(transport.lastSyncAtSec) }) : t('sync.panel.lastNone')}</p>
     {#if panel.storageMode === 2}
       <!-- Spec 05 §6 (task 12a): while any relay is read by paging, no overall "caught up" claim; each relay shows when it was last checked. -->
-      <p>{transport?.checks.some((check) => check.paged) ? t(personal('sync.panel.catchUpPartial', 'solo.sync.panel.catchUpPartial')) : transport?.lastCatchUpAtSec != null ? t('sync.panel.lastCatchUp', { time: when(transport.lastCatchUpAtSec) }) : t('sync.panel.catchUpNone')}</p>
+      <p>{transport?.checks.some((check) => check.paged) ? t(personal('sync.panel.catchUpPartial', 'solo.sync.panel.catchUpPartial')) : transport?.lastCatchUpAtSec == null ? t('sync.panel.catchUpNone') : keysAreOpen(transport) ? t(personal('sync.panel.keysOpen', 'solo.sync.panel.keysOpen')) : t('sync.panel.lastCatchUp', { time: when(transport.lastCatchUpAtSec) })}</p>
     {/if}
   </section>
 

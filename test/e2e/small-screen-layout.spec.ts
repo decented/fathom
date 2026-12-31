@@ -63,6 +63,30 @@ test('writing with a photo remains usable in a short viewport and saves', async 
   await fits(page, 'saved-photo-note');
 });
 
+test('a person mark in the Sunday column leaves the month and week no wider than the screen', async ({ page }) => {
+  await firstRun(page, { name: 'TEST Sunday' });
+  await page.locator('nav[aria-label="Main navigation"] a[href="/calendar"]').click();
+  await page.locator('#calendar-date').fill('2030-06-16'); // a Sunday, the last column of the week
+  await expect(page).toHaveURL(/date=2030-06-16/);
+  await page.getByRole('link', { name: 'New event', exact: true }).click();
+  await page.locator('#event-summary').fill('TEST Sunday lunch');
+  await page.locator('#event-zone').fill('Europe/London');
+  await page.getByRole('group', { name: 'Who is this event for?' }).getByRole('checkbox', { name: 'TEST Sunday' }).check();
+  await page.getByRole('button', { name: 'Save event', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Continue', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'TEST Sunday lunch', exact: true })).toBeVisible();
+  await page.locator('nav[aria-label="Main navigation"] a[href="/calendar"]').click();
+  await page.locator('#calendar-date').fill('2030-06-16');
+  const views = page.getByRole('navigation', { name: 'Calendar view', exact: true });
+  for (const mode of ['Month', 'Week']) {
+    await views.getByRole('link', { name: mode, exact: true }).click();
+    await expect(views.getByRole('link', { name: mode, exact: true })).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('.days .calendar-row')).toHaveCount(1);
+    const size = await page.evaluate(() => ({ width: window.innerWidth, scrollWidth: document.documentElement.scrollWidth }));
+    expect(size.scrollWidth, mode + ' does not widen the page').toBeLessThanOrEqual(size.width + 1);
+  }
+});
+
 test('calendar creation and view controls fit narrow screens', async ({ page }) => {
   await firstRun(page, { name: 'TEST Calendar' });
   await page.locator('nav[aria-label="Main navigation"] a[href="/calendar"]').click();
@@ -78,7 +102,7 @@ test('calendar creation and view controls fit narrow screens', async ({ page }) 
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByRole('heading', { name: 'Set up your calendar', exact: true })).toBeVisible();
   await fits(page, 'calendar-audience-dialog');
-  await dialog.getByRole('button', { name: 'Create audience', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Continue', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'TEST narrow-screen appointment', exact: true })).toBeVisible();
   await fits(page, 'calendar-detail');
   await page.locator('nav[aria-label="Main navigation"] a[href="/calendar"]').click();

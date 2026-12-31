@@ -73,4 +73,14 @@ class DocumentWriteStateTest {
         f.document.abandon(); f.document.abandon(); f.slot.reset()
         assertEquals(1, f.deleted)
     }
+
+    @Test fun openingASecondDocumentAbandonsTheFirst() {
+        val f = Fixture()
+        val next = Stream()
+        var nextDeleted = 0
+        f.slot.open(DocumentWrite("t2", 3, next) { nextDeleted++ })
+        assertEquals("the first save has no page left to finish it", 1, f.deleted); assertTrue(f.stream.closed)
+        f.slot.step("t2", false) { }
+        assertEquals(0, nextDeleted); assertFalse(next.closed)
+    }
 }

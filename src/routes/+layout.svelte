@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PartFailed from '$lib/ui/shell/PartFailed.svelte';
   import '../lib/ui/theme.css';
   import type { AppComposition } from '$lib/ui/shell/root';
   import type { Snippet } from 'svelte';
@@ -112,6 +113,8 @@
       <p role="status">{t('common.loading')}</p>
     {:then cover}
       <cover.default ready={handover === 'ready'} choose={() => void chooseNext()} />
+    {:catch}
+      <PartFailed />
     {/await}
   {:else if bare}
     {@render children()}
@@ -124,6 +127,8 @@
       <p role="status">{t('common.loading')}</p>
     {:then picker}
       <picker.default />
+    {:catch}
+      <PartFailed />
     {/await}
   {:else if screen === 'failed'}
     <OpenFailed />

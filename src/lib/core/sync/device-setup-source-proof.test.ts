@@ -1,14 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { scenario } from '../../../../test/fixtures/scenario';
 import { sealedMeta } from '../../../../test/sealed-meta';
+import { removalNamedDevices, removedHere } from '../bindings/signer-only';
 import { fromHex, utf8 } from '../bytes';
-import { readFactTags, type DeviceKey } from '../events/fact-event';
+import { newDeviceKey, readFactTags, type DeviceKey } from '../events/fact-event';
 import type { VerifiedEvent } from '../events/event';
 import { openFact, sealFact } from '../events/seal';
 import { deviceItemId } from '../facts/fields';
 import { wireJson } from '../events/wire';
 import { acceptedKeyPrimitives, epochIndexName, epochKeyName, loadKeyRing, rootKeyName, rootsIndexName } from '../keys/keyring';
 import { epochId, rootFingerprint, tierKey } from '../keys/vault';
+import { rootsApartName, rootsReadName } from '../keys/roots-read';
 import { foldedConfigs } from '../keys/vault-configs';
 import { OpeningScope } from '../opening';
 import { fixedClock, inProcessLocks, insecureSeededRng, memoryKeyStore } from '../ports';
@@ -30,11 +32,13 @@ const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => { delayedLoader.after = null; vi.restoreAllMocks(); for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 const row = (event: VerifiedEvent): EventRow => ({ id: event.id, wire: wireJson(event), kind: event.kind, author: event.pubkey,
   v: readFactTags(event)?.tierId ?? null, c: readFactTags(event)?.counter ?? null, authored: false, storedAt: NOW });
-async function harness(options: { historical?: boolean; noLink?: boolean; historicalConfig?: boolean; encryptedHistory?: boolean; identitySource?: boolean } = {}) {
-  const s = scenario({}, options.noLink ? { noLink: [['sam', 'mum']] } : {}); s.standardFamily();
+async function harness(options: { extra?: Parameters<typeof scenario>[0]; historical?: boolean; noLink?: boolean; historicalConfig?: boolean; encryptedHistory?: boolean; identitySource?: boolean; successor?: boolean; apart?: 'unused' | 'used'; family?(s: ReturnType<typeof scenario>): void } = {}) {
+  const s = scenario(options.extra ?? {}, options.noLink ? { noLink: [['sam', 'mum']] } : {}); s.standardFamily();
   const own = s.fx.vaults.mum;
   if (options.identitySource) s.fact('mumPhone', 'mum', 'family', { type: 'device', item: deviceItemId(s.fx.people.sam.pubkey), op: 'create',
     set: { device: s.fx.people.sam.pubkey, label: 'Mistaken identity device', platform: 'web' } });
+  if (options.successor) s.fact('mumPhone', 'mum', 'private', { type: 'vault.config', item: own.vaultId, op: 'create',
+    set: { vault: own.vaultId, roots: { [rootFingerprint(own.root)]: { current: false, n: 1 }, [LATER_FP]: { current: true, n: 2 } }, tiers: {} } });
   if (options.historicalConfig) {
     s.fact('mumPhone', 'mum', 'private', { type: 'vault.config', item: '71'.repeat(16), op: 'create',
       set: { vault: own.vaultId, roots: { [OLD_FP]: {} }, tiers: {} } });
@@ -47,6 +51,14 @@ async function harness(options: { historical?: boolean; noLink?: boolean; histor
       finally { key.fill(0); }
     }
   }
+  if (options.apart === 'used') {
+    const made = s.fact('mumPhone', 'mum', 'private', { type: 'todo', item: '72'.repeat(16), op: 'create', set: { title: 'Under a root nothing names', owner: own.owner, deadline: { kind: 'soft', date: '2026-10-15' } } });
+    const opened = openFact(made, s.fx.keyFor); if (!opened.ok) throw Error('fixture must open');
+    const tier = own.tiers.private!, epoch = epochId(1, OLD), key = tierKey(OLD, epoch, tier);
+    try { s.events[s.events.indexOf(made)] = sealFact({ key: s.fx.devices.mumPhone, tierId: tier, epochId: epoch, tierKey: key, counter: readFactTags(made)!.counter, content: opened.fact.content, createdAt: NOW, rng: insecureSeededRng('source-apart') }); }
+    finally { key.fill(0); }
+  }
+  options.family?.(s);
   const keys = memoryKeyStore(), store = memoryStore();
   for (const vault of Object.values(s.fx.vaults)) {
     await keys.put(rootKeyName(vault.vaultId, rootFingerprint(vault.root)), fromHex(vault.root, 32));
@@ -54,6 +66,10 @@ async function harness(options: { historical?: boolean; noLink?: boolean; histor
   }
   if (options.historicalConfig) {
     await keys.put(rootKeyName(own.vaultId, OLD_FP), fromHex(OLD, 32));
+    await keys.put(rootKeyName(own.vaultId, LATER_FP), fromHex(LATER, 32));
+    await keys.put(rootsIndexName(own.vaultId), utf8(JSON.stringify([rootFingerprint(own.root), LATER_FP])));
+  }
+  if (options.successor) {
     await keys.put(rootKeyName(own.vaultId, LATER_FP), fromHex(LATER, 32));
     await keys.put(rootsIndexName(own.vaultId), utf8(JSON.stringify([rootFingerprint(own.root), LATER_FP])));
   }
@@ -65,6 +81,12 @@ async function harness(options: { historical?: boolean; noLink?: boolean; histor
     await keys.put(rootKeyName(own.vaultId, OLD_FP), fromHex(OLD, 32));
     await keys.put(rootsIndexName(own.vaultId), utf8(JSON.stringify([rootFingerprint(own.root), OLD_FP])));
   }
+  if (options.apart) {
+    const content = JSON.parse(records.at(-1)!.content);
+    content.vaults = content.vaults.map((entry: { pubkey: string }) => entry.pubkey === own.owner ? { ...entry, root_n: 2 } : entry);
+    records.splice(-1, 1, s.fx.signAs('mum', { kind: 4464, created_at: NOW, tags: [], content: JSON.stringify(content) }));
+    await keys.put(rootKeyName(own.vaultId, OLD_FP), fromHex(OLD, 32)); await keys.put(rootsApartName(own.vaultId), utf8(JSON.stringify([OLD_FP])));
+  }
   await store.commit({ events: { put: s.events.map(row) }, meta: await sealedMeta(keys, {
     [META.anchor]: own.owner, [META.familyId]: s.fx.familyId, [META.records]: JSON.stringify(records.map(wireJson)) }) });
   const deps = { store, keyStore: keys, locks: inProcessLocks(), device: s.fx.devices.mumPhone, person: own.owner, signer: null,
@@ -73,7 +95,7 @@ async function harness(options: { historical?: boolean; noLink?: boolean; histor
   const actual = await loadKeyRing({ records: [snapshot.ledger.record], keyStore: keys, record: snapshot.ledger.record, vaultConfigs: foldedConfigs(snapshot), recipientPerson: own.owner });
   const scope = new OpeningScope(), reads = new DeviceSetupReads(store, scope, () => {});
   cleanups.push(async () => { scope.cancel(); await reads.drain(); actual.close(); await core.close(); await store.close(); });
-  const prove = (device: DeviceKey = s.fx.devices.mumPhone) => proveDeviceSetupSource({ snapshot, person: own.owner, device, actual,
+  const prove = (device: DeviceKey = s.fx.devices.mumPhone, unwritten = false, at = snapshot) => proveDeviceSetupSource({ snapshot: at, unwritten, person: own.owner, device, actual,
     keyStore: keys, keyPrimitives: acceptedKeyPrimitives, rawStore: store, reads, scope, check: () => {} });
   return { s, own, keys, store, core, snapshot, actual, scope, reads, prove, locks: deps.locks };
 }
@@ -130,6 +152,20 @@ describe('fresh same-person adult source root proof', () => {
     h.scope.cancel(); expect(proof.roots.every(root => root.bytes.every(byte => byte === 0))).toBe(true);
   });
 
+  it('isn\'t held up by a root nothing names that was taken off the list, and refuses before any code is shown once an entry that counts lies under it, as the packet would (04 §6)', async () => {
+    const free = await harness({ apart: 'unused' }); expect((await free.prove()).roots.map(root => root.fp)).not.toContain(OLD_FP);
+    const held = await harness({ apart: 'used' }); expect([...held.snapshot.ledger.facts.values()].some(fact => fact.content.set?.['title'] === 'Under a root nothing names')).toBe(true);
+    await expect(held.prove()).rejects.toMatchObject({ reason: 'state-not-ready' });
+  });
+
+  it('refuses while the current root is here only to be read with; an earlier one like that goes along', async () => {
+    const h = await harness({ successor: true }), first = rootFingerprint(h.own.root), marks = (...fps: string[]) => h.keys.put(rootsReadName(h.own.vaultId), utf8(JSON.stringify(fps)));
+    const given = async () => (await h.prove()).roots.filter(root => root.vault === h.own.vaultId).map(root => root.fp).sort();
+    expect(await given()).toEqual([first, LATER_FP].sort());
+    await marks(first); expect(await given()).toEqual([first, LATER_FP].sort());
+    await marks(LATER_FP); await expect(h.prove()).rejects.toMatchObject({ reason: 'no-root' });
+  });
+
   it('excludes other adult roots and children without the current guardian link even when all roots are physically held', async () => {
     const h = await harness({ noLink: true }), proof = await h.prove();
     expect(proof.plans.map(plan => plan.owner).sort()).toEqual([h.own.owner, h.s.fx.vaults.ada.owner].sort());
@@ -157,7 +193,7 @@ describe('fresh same-person adult source root proof', () => {
       if (mode === 'root-junk') await h.keys.put(rootsIndexName(h.own.vaultId), utf8('{'));
       if (mode === 'root-prefix') await h.keys.put(rootsIndexName(h.own.vaultId), utf8(JSON.stringify([fp.slice(0, 8) + 'aa'.repeat(28)])));
       if (mode === 'epoch-junk') await h.keys.put(epochIndexName(tier), utf8('null'));
-      if (mode === 'epoch-overflow') await h.keys.put(epochIndexName(tier), utf8(JSON.stringify(Array(257).fill(epochId(1, h.own.root)))));
+      if (mode === 'epoch-overflow') await h.keys.put(epochIndexName(tier), utf8(JSON.stringify(Array(4097).fill('e1-1'))));
       await expect(h.prove()).rejects.toThrow();
     }
   });
@@ -256,5 +292,114 @@ describe('fresh same-person adult source root proof', () => {
     h.s.removeByIdentity('mumPhone', 'mumPhone', 'mum', '0');
     await h.store.commit({ events: { put: [row(h.s.events.at(-1)!)] } });
     await expect(h.prove()).rejects.toThrow();
+  });
+});
+
+describe('what the new device can prove, where the other parent wrote in a child\'s vault too', () => {
+  type S = ReturnType<typeof scenario>;
+  const SAM2 = (s: S) => epochId(2, s.fx.vaults.sam.root);
+  /** Settings of Sam's vault by this phone: the first epoch, or the second with the devices that made it. */
+  const settings = (s: S, by: 'mumPhone' | 'dadPhone', removed: readonly string[] | null = null) => { const v = s.fx.vaults.sam, fp = rootFingerprint(v.root);
+    return s.fact(by, 'sam', 'keepers', { type: 'vault.config', item: v.vaultId, op: 'create', set: { vault: v.vaultId, roots: { [fp]: { current: true, n: 1 } },
+      tiers: { [v.tiers.own!]: { name: 'own', members: [v.owner], epochs: [{ id: epochId(1, v.root), root_fp: fp }, ...(removed ? [{ id: SAM2(s), root_fp: fp, removed }] : [])] } } } }); };
+
+  it('refuses while the settings that hold are the other parent\'s, and says which where it is asked to; written again they are proved, and what the other parent wrote is left out', async () => {
+    let theirs = ''; const refused = await harness({ family(s) { settings(s, 'mumPhone'); theirs = settings(s, 'dadPhone', []).id; } }), sam = refused.s.fx.vaults.sam.vaultId;
+    await expect(refused.prove()).rejects.toMatchObject({ reason: 'state-not-ready' });
+    const asked = await refused.prove(undefined, true); expect(asked.unproved).toEqual([sam]); expect([...asked.leftOut]).toEqual([theirs]);
+    const h = await harness({ family(s) { theirs = settings(s, 'dadPhone', []).id; settings(s, 'mumPhone', []); } }), proof = await h.prove(), dad = h.s.fx.devices.dadPhone.pubkey;
+    expect(proof.unproved).toEqual([]); expect([...proof.leftOut]).toEqual([theirs]);
+    // Every refusal goes by the full ledger: it knows the other parent's phone and what it wrote.
+    expect(proof.ledger.devices.get(dad)?.person).toBe(h.s.fx.people.dad.pubkey); expect(proof.ledger.status.get(theirs)?.kind).toBe('accepted');
+  });
+
+  it('leaves out a device the other parent set up and what that one wrote, but keeps a removal that an identity signed', async () => {
+    const made: string[] = [], theirs = newDeviceKey(insecureSeededRng('set-up-by-dad')).pubkey; let removal = '';
+    const h = await harness({ family(s) {
+      made.push(s.fact('dadPhone', 'sam', 'own', { type: 'device', item: deviceItemId(theirs), op: 'create', set: { device: theirs, label: 'Sam\'s', platform: 'web' } }).id);
+      removal = s.removeByIdentity('dadPhone', 'samPhone', 'dad', '0').id;
+    } }), proof = await h.prove();
+    expect([...proof.leftOut].sort()).toEqual(made.sort()); expect(proof.leftOut.has(removal)).toBe(false);
+    expect(proof.ledger.devices.get(h.s.fx.devices.samPhone.pubkey)?.cut).not.toBeNull();
+  });
+
+  it('refuses while something of the other parent\'s in a child\'s vault can\'t be opened, though it would be left out', async () => {
+    const h = await harness({ family(s) {
+      const made = settings(s, 'dadPhone', []), opened = openFact(made, s.fx.keyFor); if (!opened.ok) throw Error('fixture must open');
+      const tier = s.fx.vaults.sam.tiers.keepers!, epoch = epochId(1, OLD), key = tierKey(OLD, epoch, tier);
+      try { s.events[s.events.indexOf(made)] = sealFact({ key: s.fx.devices.dadPhone, tierId: tier, epochId: epoch, tierKey: key, counter: readFactTags(made)!.counter, content: opened.fact.content, createdAt: NOW, rng: insecureSeededRng('theirs-unread') }); }
+      finally { key.fill(0); }
+      settings(s, 'mumPhone', []);
+    } });
+    for (const asked of [false, true]) await expect(h.prove(undefined, asked)).rejects.toMatchObject({ reason: 'state-not-ready' });
+  });
+
+  it('refuses where the new device would take a device for live that is contested here', async () => {
+    const h = await harness({ family(s) { const { samPhone } = s.fx.devices;
+      s.fact('dadPhone', 'ada', 'own', { type: 'device', item: deviceItemId(samPhone.pubkey), op: 'create', set: { device: samPhone.pubkey, label: 'Ada\'s', platform: 'web' } }); } });
+    expect(h.snapshot.ledger.conflicts.has(h.s.fx.devices.samPhone.pubkey)).toBe(true);
+    for (const asked of [false, true]) await expect(h.prove(undefined, asked)).rejects.toMatchObject({ reason: 'state-not-ready' });
+  });
+
+  /** A change to something in the other parent's vault, such as an event in their calendar: the new device never gets it, and can't open it. */
+  const inTheirs = (s: S) => s.fact('mumPhone', 'dad', 'family', { type: 'todo', item: '73'.repeat(16), op: 'edit', set: { title: 'In the other vault' } });
+  it('isn\'t held up by an own entry in the other parent\'s vault that comes before the settings, written already or still to be written', async () => {
+    let entry = ''; const h = await harness({ family(s) { entry = inTheirs(s).id; settings(s, 'mumPhone', []); } }), proof = await h.prove(), dad = h.s.fx.devices.dadPhone.pubkey;
+    expect(proof.unproved).toEqual([]); expect(proof.leftOut.size).toBe(0); expect(proof.roots.some(root => root.vault === h.s.fx.vaults.dad.vaultId)).toBe(false);
+    // The full ledger has it still, and whom the other parent's phone belongs to, which only their own vault says.
+    expect(proof.ledger.status.get(entry)?.kind).toBe('accepted'); expect(proof.ledger.devices.get(dad)?.person).toBe(h.s.fx.people.dad.pubkey);
+    const asked = await harness({ family(s) { inTheirs(s); settings(s, 'dadPhone', []); } }); expect((await asked.prove(undefined, true)).unproved).toEqual([asked.s.fx.vaults.sam.vaultId]);
+  });
+
+  it('still goes by what the other parent\'s vault says of a device the new one would take for live', async () => {
+    const h = await harness({ family(s) { const { samPhone } = s.fx.devices; inTheirs(s);
+      s.fact('dadPhone', 'dad', 'family', { type: 'device', item: deviceItemId(samPhone.pubkey), op: 'create', set: { device: samPhone.pubkey, label: 'Dad\'s', platform: 'web' } }); settings(s, 'mumPhone', []); } });
+    expect(h.snapshot.ledger.conflicts.has(h.s.fx.devices.samPhone.pubkey)).toBe(true);
+    for (const asked of [false, true]) await expect(h.prove(undefined, asked)).rejects.toMatchObject({ reason: 'state-not-ready' });
+  });
+
+  it('says before anything is written that no code will come, where an own entry lies under a root nothing names in a vault the packet covers', async () => {
+    const h = await harness({ apart: 'used', family(s) { settings(s, 'dadPhone', []); } }); await expect(h.prove(undefined, true)).rejects.toMatchObject({ reason: 'state-not-ready' });
+  });
+
+  /** The proof, the general check and what stands in its way, once this device has heard of an identity's removal by a notice alone. */
+  const heard = async (named: boolean | null, by: 'dad' | 'mum') => {
+    let gone = ''; const h = await harness({ family(s) { gone = s.fx.devices.samPhone.pubkey; if (named !== null) settings(s, 'mumPhone', named ? [gone] : []); } });
+    expect(await h.core.keepRemovals([{ event: h.s.fx.signAs(by, { kind: 4469, created_at: 1_700_000_000, tags: [['p', gone], ['cut', '0'], ['app', 'fathom']], content: '' }), from: h.s.fx.devices.dadPhone.pubkey }])).toBe(true);
+    const snapshot = h.core.snapshot()!; expect(removedHere(snapshot.ledger, gone)).toBe(true); return { ...h, snapshot, gone, prove: () => h.prove(undefined, false, snapshot) };
+  };
+  it('a removal that only this device has heard of, with no fact that carries it: no code while the new device would take the removed one for live, and it says which', async () => {
+    for (const named of [null, false]) { const h = await heard(named, 'dad'); await expect(h.prove()).rejects.toMatchObject({ reason: 'state-not-ready', removed: h.gone }); expect(await h.core.checkDeviceSetupSource()).toEqual({ kind: 'refused', reason: 'state-not-ready', removed: h.gone }); }
+  });
+  it('the same removal once the settings that hold name the device: a code, and the new device keeps every key from it', async () => { const h = await heard(true, 'dad'); expect((await h.prove()).unproved).toEqual([]); });
+  it('a removal whose fact the packet carries needs no name in the settings', async () => {
+    const h = await harness({ family(s) { settings(s, 'mumPhone', []); s.removeByIdentity('dadPhone', 'samPhone', 'dad', '0'); s.batch('dadPhone'); } }); expect(removedHere(h.snapshot.ledger, h.s.fx.devices.samPhone.pubkey)).toBe(true); expect((await h.prove()).unproved).toEqual([]);
+  });
+  it.each([null, true, false])('a removal by the other parent\'s device that no batch covers yet: goes on only where the settings that hold name the device (%s)', async named => {
+    const h = await harness({ family(s) { s.batch('dadPhone'); if (named !== null) settings(s, 'mumPhone', named ? [s.fx.devices.samPhone.pubkey] : []); s.removeByDevice('dadPhone', 'samPhone', '0'); } }), gone = h.s.fx.devices.samPhone.pubkey;
+    expect(removedHere(h.snapshot.ledger, gone)).toBe(false); expect(removalNamedDevices(h.snapshot.ledger).has(gone)).toBe(true);
+    if (named) expect((await h.prove()).leftOut.size).toBeGreaterThan(0); else await expect(h.prove()).rejects.toMatchObject({ reason: 'state-not-ready', removed: gone });
+  });
+  it('this device\'s own removal that no batch covers yet holds nothing up: the new device sees it as well', async () => {
+    const h = await harness({ family(s) { settings(s, 'mumPhone', []); s.removeByDevice('mumPhone', 'samPhone', '0'); } }); expect(removalNamedDevices(h.snapshot.ledger).has(h.s.fx.devices.samPhone.pubkey)).toBe(true); expect((await h.prove()).unproved).toEqual([]);
+  });
+  it('refuses where the new device would take a device for live that is bound to nobody here: the one that bound it was removed, which only this device has heard of', async () => {
+    const tablet = newDeviceKey(insecureSeededRng('second tablet')), next = newDeviceKey(insecureSeededRng('next of sam')), device = (key: DeviceKey, label: string) => ({ type: 'device', item: deviceItemId(key.pubkey), op: 'create', set: { device: key.pubkey, label, platform: 'web' } } as const);
+    const h = await harness({ extra: { tablet: { key: tablet, owner: 'mum' } }, family(s) { const v = s.fx.vaults.mum, fp = rootFingerprint(v.root); s.fact('mumPhone', 'mum', 'family', device(tablet, 'Tablet')); s.batch('mumPhone'); s.fact(tablet, 'sam', 'own', device(next, 'Next')); s.batch(tablet);
+      // Named in the settings, so that the tablet itself is no reason.
+      s.fact('mumPhone', 'mum', 'private', { type: 'vault.config', item: v.vaultId, op: 'create', set: { vault: v.vaultId, roots: { [fp]: { current: true, n: 1 } }, tiers: { [v.tiers.family!]: { name: 'family', members: [v.owner], epochs: [{ id: epochId(1, v.root), root_fp: fp }, { id: epochId(2, v.root), root_fp: fp, removed: [tablet.pubkey] }] } } } }); } });
+    expect(h.snapshot.ledger.devices.get(next.pubkey)?.person).toBe(h.s.fx.people.sam.pubkey); expect((await h.prove()).unproved).toEqual([]);
+    await h.core.keepRemovals([{ event: h.s.fx.signAs('mum', { kind: 4469, created_at: 1_700_000_000, tags: [['p', tablet.pubkey], ['cut', '0'], ['app', 'fathom']], content: '' }), from: h.s.fx.devices.dadPhone.pubkey }]);
+    const after = h.core.snapshot()!; expect(removedHere(after.ledger, tablet.pubkey)).toBe(true); expect(after.ledger.devices.has(next.pubkey)).toBe(false);
+    const refused = await h.prove(undefined, false, after).then(() => null, (e: { reason: string; removed?: string }) => e); expect(refused).toMatchObject({ reason: 'state-not-ready' }); expect(refused!.removed).toBeUndefined();
+  });
+  it('a device that an unfinished removal here says stays removed: no code', async () => {
+    const h = await harness({ family(s) { settings(s, 'mumPhone', []); } }), gone = h.s.fx.devices.samPhone.pubkey; h.core.holdBack([gone]);
+    await expect(h.prove(undefined, false, { ...h.snapshot, ledger: { ...h.snapshot.ledger, heldBack: new Set([gone]) } as never })).rejects.toMatchObject({ reason: 'state-not-ready', removed: gone });
+  });
+  it.each([true, false])('a removal only the other parent\'s device signed: goes on only where the settings that hold name the device (%s)', async named => {
+    const h = await harness({ family(s) { s.batch('dadPhone'); s.removeByDevice('dadPhone', 'samPhone', '0'); s.batch('dadPhone'); settings(s, 'mumPhone', named ? [s.fx.devices.samPhone.pubkey] : []); } });
+    expect(h.snapshot.ledger.devices.get(h.s.fx.devices.samPhone.pubkey)?.cuts.map(cut => cut.by)).toEqual(['device']);
+    if (named) expect((await h.prove()).leftOut.size).toBe(1); else await expect(h.prove()).rejects.toMatchObject({ reason: 'state-not-ready' });
   });
 });

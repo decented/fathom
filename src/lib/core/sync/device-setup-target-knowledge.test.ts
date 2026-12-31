@@ -69,8 +69,9 @@ for (const [overrides, reason] of [[{ v: 2 }, 'newer-format'], [{ recipientPerso
 for (const value of ['{}', '[null]', '["invalid-epoch"]', '\uFEFF[]']) it(`refuses malformed epoch indexes ${JSON.stringify(value)}`, async () => {
   const h = harness(); await h.source.put(epochIndexName(h.tier), utf8(value)); await expect(h.run()).rejects.toMatchObject({ reason: 'invalid-local-state' });
 });
-it('counts duplicate epoch index occurrences before deduplication', async () => {
-  const h = harness(); await h.source.put(epochIndexName(h.tier), utf8(JSON.stringify(Array.from({ length: 257 }, () => h.epoch))));
+it('takes an index of more than 256 epochs, and counts every entry of one past the bound', async () => {
+  const many = harness(); await many.source.put(epochIndexName(many.tier), utf8(JSON.stringify(Array.from({ length: 257 }, () => many.epoch)))); await many.run();
+  const h = harness(); await h.source.put(epochIndexName(h.tier), utf8(JSON.stringify(Array.from({ length: 4097 }, () => 'e1-1'))));
   await expect(h.run()).rejects.toMatchObject({ reason: 'scope-too-large' });
 });
 for (const indexed of [true, false]) it(`holds protected other-adult roots outside the authenticated target frontier (${indexed})`, async () => {

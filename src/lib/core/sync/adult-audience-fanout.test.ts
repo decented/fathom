@@ -57,7 +57,7 @@ describe('a guardian\'s audience tier reaches every other guardian (Ruling 6)', 
     expect(mumAfter.f.snapshot()!.model.items.get(itemKey(w.v.owner, AUDIENCE_EVENT, 'cal.event'))?.result.state?.fields.summary).toBe('Swimming, edited by Dad');
   });
 
-  it('a sender device that no longer holds the old root cannot stage the audience at all: the whole plan fails `missing-keys`, the successor\'s epoch with it, and nothing reaches the other guardian (F4)', async () => {
+  it('a sender device that no longer holds the old root sends the successor\'s epoch and says that it isn\'t all; the other guardian has the rest from one that holds both (F4)', async () => {
     const w = adultAudienceWorld(true), dadPhone = w.s.fx.devices.dadPhone.pubkey;
     // Mum's device holds the successor root only: the old root's epochs e1-e3 can then be neither derived nor read from storage.
     const lacking = await open(w, 'mum', [], async keys => {
@@ -72,10 +72,11 @@ describe('a guardian\'s audience tier reaches every other guardian (Ruling 6)', 
     });
     const dad = await open(w, 'dad');
     const result = await lacking.f.ensureChildEpochFanout({ expectedRecord: head(lacking.f) });
-    expect(result).toMatchObject({ failed: ['missing-keys'] });
-    expect(await audienceWrapsTo(lacking.store, dadPhone)).toEqual([]);
-    expect(dad.f.canReadEpoch(w.tier, epochId(1, w.next!))).toBe(false);
-    // A device of Mum's that does hold both roots stages every epoch, so Dad still gets them (the pre-existing child path behaves the same).
+    expect(result).toMatchObject({ kind: 'committed', lacking: 3 }); expect(result).not.toHaveProperty('failed');
+    for (const wrap of await audienceWrapsTo(lacking.store, dadPhone)) expect(await dad.f.acceptDeviceEpochEnvelope(wrap.wire, { expectedRecord: head(dad.f) })).toMatchObject({ kind: 'accepted' });
+    expect([dad.f.canReadEpoch(w.tier, epochId(1, w.next!)), dad.f.canReadEpoch(w.tier, epochId(1, w.v.root))]).toEqual([true, false]);
+    expect(await lacking.f.ensureChildEpochFanout({ expectedRecord: head(lacking.f) })).toMatchObject({ kind: 'unchanged', created: 0, lacking: 3 });
+    // A device of Mum's that does hold both roots stages every epoch, so Dad gets the ones he lacked.
     const holder = await open(w, 'mum');
     expect(await holder.f.ensureChildEpochFanout({ expectedRecord: head(holder.f) })).toMatchObject({ kind: 'committed' });
     for (const wrap of await audienceWrapsTo(holder.store, dadPhone)) expect(await dad.f.acceptDeviceEpochEnvelope(wrap.wire, { expectedRecord: head(dad.f) })).toMatchObject({ kind: 'accepted' });

@@ -1,5 +1,6 @@
 import { render } from 'svelte/server';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { successorConfig } from '../src/lib/app/device-removal';
 import type { ProfileSession } from '../src/lib/app/runtime';
 import { members } from '../src/lib/views';
 import { familyWorld, GUARDIAN_ANSWERS } from './fakes/family-world';
@@ -80,6 +81,19 @@ describe('the language of a signed-in solo adult', () => {
     const words = contents(render(PlanScreen).body);
     expect(words).toContain('Garden');
     expect(words).not.toMatch(relationshipWords);
+  });
+
+  it('says where the newest keys are when an entry can\'t be saved for want of them, and keeps the words written', async () => {
+    const session = state.session!, owner = session.profile.person, f = session.fathom(), snap = f.snapshot()!;
+    // A newer root of theirs is named that this device hasn't got: another device made it.
+    const named = successorConfig(snap, snap.records.at(-1)!.vaults.find((v) => v.pubkey === owner)!, 'e7'.repeat(32), 2, '2026-01-01T00:00:00.000Z').req;
+    expect(await f.saveMany([named])).toMatchObject({ ok: true });
+    const editor = new EntryEditor(session, { kind: 'new', id: '04'.repeat(16), owner, date: '2026-12-04' }, owner); editor.text = 'Kept on the page';
+    expect(await editor.save()).toBe(false);
+    state.url = new URL('/log/new', state.url);
+    const words = contents(render(EntryEditorScreen, { props: { editor, onsaved: () => undefined, ondiscarded: () => undefined } }).body);
+    expect(words).toContain('The newest keys are on another device of yours. Open Fathom there. If you no longer have it, remove it in Settings, Devices.');
+    expect(editor.text).toBe('Kept on the page'); expect(words).not.toMatch(relationshipWords);
   });
 
   it('keeps the relationship-specific add forms on the one opt-in route', () => {

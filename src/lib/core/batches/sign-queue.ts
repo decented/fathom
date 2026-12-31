@@ -27,18 +27,15 @@ export interface SignQueue {
 const BASE = 'signq:';
 const STATES: readonly QueueState[] = ['waiting', 'requested', 'signed', 'rejected'];
 
+const sameTemplate = (a: EventTemplate, b: EventTemplate): boolean =>
+  a.kind === b.kind && a.created_at === b.created_at && a.content === b.content && JSON.stringify(a.tags) === JSON.stringify(b.tags);
+
 /** The verified copy of the answer if it is exactly the template we sent, signed by `pubkey`; otherwise null. Never throws. */
 function matched(answer: unknown, t: EventTemplate, pubkey: string): SignedEvent | null {
   try {
     const v = verifySignedEvent(answer);
     if (!v) return null;
-    const same =
-      v.kind === t.kind &&
-      v.created_at === t.created_at &&
-      v.content === t.content &&
-      v.pubkey === pubkey &&
-      JSON.stringify(v.tags) === JSON.stringify(t.tags);
-    return same ? v : null;
+    return v.pubkey === pubkey && sameTemplate(v, t) ? v : null;
   } catch {
     return null;
   }
@@ -111,11 +108,14 @@ export function createSignQueue(deps: { kv: KV; signer: IdentitySigner; clock: C
     });
   }
 
-  /** Re-read the stored item and write the outcome; a signed item is never changed. */
-  function settle(id: string, change: (stored: QueueItem) => QueueItem): Promise<void> {
+  /**
+   * Re-read the stored item and write the outcome; a signed item is never changed. The item may have been forgotten and its id taken by another request while the signer
+   * had this one: an answer to a template that is no longer the stored one, or a refusal of it, is dropped (it answers nothing that is still asked).
+   */
+  function settle(sent: QueueItem, change: (stored: QueueItem) => QueueItem): Promise<void> {
     return serial(async () => {
-      const stored = await load(id);
-      if (!stored || stored.state === 'signed') return;
+      const stored = await load(sent.id);
+      if (!stored || stored.state === 'signed' || !sameTemplate(stored.template, sent.template)) return;
       await save(change(stored));
     });
   }
@@ -127,12 +127,12 @@ export function createSignQueue(deps: { kv: KV; signer: IdentitySigner; clock: C
         answer = await deps.signer.signEvent(sent.template);
       } catch (err) {
         // spec 03 §3: unreachable or timed out stays waiting (as 'requested' within the window); only a refusal is final.
-        if (err instanceof Error && err.name === 'SignerRejected') await settle(sent.id, (s) => ({ ...s, state: 'rejected' }));
+        if (err instanceof Error && err.name === 'SignerRejected') await settle(sent, (s) => ({ ...s, state: 'rejected' }));
         return;
       }
       // spec 03 §3: the answer must be the template we sent, signed by the person's key; anything else is rejected.
       const ok = matched(answer, sent.template, deps.signer.pubkey);
-      await settle(sent.id, (s) => ({ ...s, state: ok ? 'signed' : 'rejected', signed: ok }));
+      await settle(sent, (s) => ({ ...s, state: ok ? 'signed' : 'rejected', signed: ok }));
     } finally {
       inFlight.delete(sent.id);
     }

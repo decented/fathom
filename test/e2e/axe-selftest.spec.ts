@@ -2,7 +2,7 @@ import { expect, test } from './base';
 
 // The checks in axe.ts are only worth having if they fail on what they are for. This one is the clear-of-bars check on a made-up page: a pill-shaped link (a 999px radius, which
 // once collapsed its corner points onto its centre) lying 20 of its 44 pixels under a fixed bar must be reported, and the same link just above the bar must pass.
-import { expectControlsClearOfBars, expectNoSeriousViolationsWholePage } from './axe';
+import { expectControlsClearOfBars, expectNoSeriousViolations, expectNoSeriousViolationsWholePage } from './axe';
 test('the clear-of-bars check reports a pill-shaped link partly under a bar and passes it above', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 640 });
   await page.goto('about:blank');
@@ -33,4 +33,41 @@ test('the whole-page scan refuses a page that never stops growing', async ({ pag
   await page.setContent(GROWING(`addEventListener('resize', () => { ${GROW_BY} });`));
   await expect(expectNoSeriousViolationsWholePage(page, 'a page that keeps growing')).rejects.toThrow(/kept growing/);
   expect(page.viewportSize()).toEqual({ width: 360, height: 640 });
+});
+
+// A sentence shown for a moment can leave the page after axe has listed it and before its contrast is measured. An element that is not in the page has no computed colours, and
+// measuring it said 1.12:1 of a sentence nobody could see. The page is then checked again as it now is: what took the sentence's place is measured, and a faint one is still found.
+const PASSING = (after: string): string => `<!doctype html><html lang="en"><head><title>Passing sentence</title><style>body{background-color:#121212;color:#eee;
+background-image:repeating-linear-gradient(0deg,rgba(255,255,255,.02) 0 1px,transparent 1px 4px)}.faint{color:#333}</style></head><body><main><h1>Passing sentence</h1>
+<p id="brief">Said for a moment.</p><ul><li>One</li></ul><button type="button">Press here</button></main><template id="after">${after}</template></body></html>`;
+test.describe('a sentence that leaves the page while it is measured', () => {
+  test.use({ colorScheme: 'dark' });
+  for (const [name, after, faint] of [['passes when what replaces it is clear', '<p id="stays">What stays.</p>', false], ['fails when what replaces it is faint', '<p id="stays" class="faint">What stays.</p>', true]] as const) {
+    test(name, async ({ page }) => {
+      await page.goto('about:blank');
+      await page.setContent(PASSING(after));
+      // Takes the sentence away once, at the moment the measuring (not axe before it) first asks for its colours.
+      const locator = page.locator.bind(page);
+      page.locator = ((selector: string) => {
+        const found = locator(selector);
+        if (selector !== '#brief') return found;
+        const all = found.evaluateAll.bind(found) as (...args: unknown[]) => Promise<unknown>;
+        found.evaluateAll = (async (...args: unknown[]) => {
+          await page.evaluate(() => {
+            const real = globalThis.getComputedStyle.bind(globalThis);
+            globalThis.getComputedStyle = (el, pseudo) => {
+              if (el.id === 'brief' && el.isConnected) el.replaceWith((document.getElementById('after') as HTMLTemplateElement).content.cloneNode(true));
+              return real(el, pseudo);
+            };
+          });
+          return all(...args);
+        }) as typeof found.evaluateAll;
+        return found;
+      }) as typeof page.locator;
+      const checked = expectNoSeriousViolations(page, 'a passing sentence');
+      if (faint) await expect(checked).rejects.toThrow(/color-contrast.*What stays\./);
+      else await checked;
+      await expect(locator('#stays')).toBeVisible();
+    });
+  }
 });

@@ -123,6 +123,12 @@ describe('private follows: what a read shows (spec 09 B.8)', () => {
     const other = finalizeEvent({ kind: 30871, created_at: 1, tags: [['d', dB], ['n', '1']], content: sealEntry(dB, entry('x'), 1, K2).content }, SK);
     expect(projectPrivate(follow, [sealMeta({}), good, other], keys).private?.unreadable).toBe(1);
   });
+  it('an all-day entry that ends on the last supported date does not hide the rest of the calendar', () => {
+    const last: PcalEntry = { v: 1, summary: 'For ever', start: { date: '2026-12-12' }, end: { date: '9999-12-31' }, status: 'confirmed', rev: 1 };
+    const view = projectPrivate(follow, [sealMeta({}), sealEntry(dA, entry('Swim')), sealEntry(dB, last)], keys);
+    expect(view.events.map((e) => e.title)).toEqual(['Swim', 'For ever']);
+    expect(view.events[1]).toMatchObject({ allDay: true, startDate: '2026-12-12', endDate: '9999-12-31' });
+  });
   it('a meta from another key is not the calendar', () => {
     const stranger = new Uint8Array(32).fill(9);
     const theirs = signPcalMeta({ v: 1, title: 'Fake', rev: 1, live: [dA] }, { sk: stranger, d: META_D, n: 1, readKey: K1, createdAt: 999, rng });

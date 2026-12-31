@@ -130,6 +130,16 @@ export function openFactMemo(ev: VerifiedEvent, keyFor: KeyLookup, memo?: Unread
   return r;
 }
 
+/** One of this device's own facts, with the keys kept for those alone (spec 04 §5); null where none of them opens it. */
+export function openOwnFact(ev: VerifiedEvent, keys: (tierId: string, epochId: string) => Uint8Array[]): Extract<OpenResult, { ok: true }> | null {
+  const tags = readFactTags(ev); if (!tags) return null;
+  let kept: Uint8Array[]; try { kept = keys(tags.tierId, readFactHeader(ev.content).epochId); } catch { return null; }
+  try {
+    for (const key of kept) { const r = openFact(ev, () => key.slice()); if (r.ok) return r; }
+    return null;
+  } finally { for (const key of kept) key.fill(0); }
+}
+
 export function openFact(ev: VerifiedEvent, keyFor: KeyLookup, noteUnreadable?: (verdict: Unreadable) => void): OpenResult {
   if (ev.kind !== KIND_FACT) return fail('not-a-fact');
   const tags = readFactTags(ev);

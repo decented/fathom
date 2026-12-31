@@ -9,6 +9,7 @@ import { parseEpochId } from '../keys/vault';
 import { foldedConfigItems, type ConfigItemView } from '../keys/vault-configs';
 import type { Ledger, LedgerFact } from '../model/ledger';
 import { authorityContextOf, itemKey } from '../model/model';
+import { EPOCHS_KNOWN_MAX } from './epoch-choice';
 
 export class DeviceSetupConfigClaimsError extends Error {
   constructor(readonly reason: 'invalid-local-state' | 'scope-too-large') { super(reason); }
@@ -17,7 +18,19 @@ function invalid(): never { throw new DeviceSetupConfigClaimsError('invalid-loca
 function large(): never { throw new DeviceSetupConfigClaimsError('scope-too-large'); }
 
 export const DEVICE_SETUP_HISTORY_WORK = 16384;
-/** An existing device reads its whole store on every trial, and a closure runs at least two: enough for 16 rounds over the most rows a source may hold (02 §3). */
+
+/** The most a new device's proof of its set-up packet may do (02 §3), worked out from what a packet may hold, 16,384 wires and 8 MiB (`captureDeviceSetupIngressBatch`), and not from a family's size.
+ * - Each round of a closure reads every row about ten times (two trials that each read the rows and then their ledger, the closing check, the trial of the replay, its witness), and the closure runs
+ *   twice: 21 for each row and round, measured with one round and with four. A round finds the roots the round before made readable. The signed records name nearly every root at the start, and the
+ *   trial on the installed keys takes at most four rounds, so 8 are allowed.
+ * - Each of those trials, three a round, also walks every configuration change again, at about 20 for each root or epoch the change lists. A listed one takes at least 100 bytes of wire. An eighth of
+ *   the packet, 1 MiB, may be such changes: four vaults that have each changed root about 25 times. That is what the new device takes: the existing one, whose bound is smaller, may refuse such a family first.
+ * So the most rows and that much configuration pass together. A packet past it is refused, `scope-too-large`: more likely broken or hostile than a family's, since the changes would have to be most of
+ * it. Every trial is charged before it runs, so such a packet still ends. */
+const TARGET_ROWS = 16384, TARGET_ROUNDS = 8, TARGET_CONFIG_BYTES = 1024 * 1024;
+export const DEVICE_SETUP_TARGET_HISTORY_WORK = 21 * TARGET_ROWS * TARGET_ROUNDS + (TARGET_CONFIG_BYTES / 100 | 0) * 20 * (2 * 3 * TARGET_ROUNDS);
+/** An existing device reads its whole store on every trial, and a closure runs at least two, with about ten readings of each row a round: enough for about 6 rounds over the most rows a source may hold (02 §3).
+ * It is met well before the new device's bound above: a device with 40 past roots and 100 batches, each root found only through the one before, refused here. A family's signed records name nearly every root at the start. */
 export const DEVICE_SETUP_SOURCE_HISTORY_WORK = 1 << 20;
 /** The same object spans every closure round; repeated work is never reset by another trial. */
 export class DeviceSetupHistoryWork {
@@ -123,9 +136,7 @@ export function captureDeviceSetupConfigClaims(args: {
         if (!isPlainObject(state.roots)) invalid(); const roots = Object.keys(state.roots); if (roots.length > 256) large();
         for (const fp of roots) {
           work.visit(); const info = state.roots[fp];
-          if (fp.length !== 64 || !HEX64.test(fp) || !isPlainObject(info) || Object.hasOwn(info, 'current') && typeof info.current !== 'boolean'
-            || Object.hasOwn(info, 'n') && (!Number.isSafeInteger(info.n) || (info.n as number) < 1)
-            || info.current === true && !Number.isSafeInteger(info.n)) invalid();
+          if (fp.length !== 64 || !HEX64.test(fp) || !isPlainObject(info) || Object.hasOwn(info, 'current') && typeof info.current !== 'boolean') invalid();
           add(fp, 'roots');
         }
       }
@@ -136,7 +147,7 @@ export function captureDeviceSetupConfigClaims(args: {
           // A calendar audience's config names itself `a:<tier>` (calendar-audience.ts) and the root plan's baseline `audience`: compare classes, as the root plan does.
           if (!isPlainObject(info) || Object.hasOwn(info, 'name') && (typeof info.name !== 'string' || tierNameOf(info.name) !== tierNameOf(name))) invalid();
           if (!Object.hasOwn(info, 'epochs')) continue;
-          if (!Array.isArray(info.epochs)) invalid(); if (info.epochs.length > 256) large();
+          if (!Array.isArray(info.epochs)) invalid(); if (info.epochs.length > EPOCHS_KNOWN_MAX) large();
           for (const epoch of info.epochs) {
             work.visit(); if (!isPlainObject(epoch) || typeof epoch.id !== 'string' || typeof epoch.root_fp !== 'string'
               || epoch.root_fp.length !== 64 || !HEX64.test(epoch.root_fp) || parseEpochId(epoch.id)?.fp8 !== epoch.root_fp.slice(0, 8)) invalid(); add(epoch.root_fp, 'tiers');

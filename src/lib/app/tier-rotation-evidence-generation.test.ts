@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fakeClock, fakeSigner } from '../../../test/fake-signer';
-import { scenario } from '../../../test/fixtures/scenario';
+import { listDevices, scenario } from '../../../test/fixtures/scenario';
 import { sealedMeta } from '../../../test/sealed-meta';
 import { browserEndpointCodec } from '../platform/browser/sync-endpoint';
 import { epochId, epochIndexName, epochKeyName, fromHex, itemKey, newDeviceKey, rootFingerprint, rootKeyName, rootsIndexName, tierKey, utf8, wireJson, type DeviceKey, type Fathom } from '../core';
@@ -57,6 +57,7 @@ async function world() {
   const tablet = newDeviceKey(rng), gone = newDeviceKey(rng), late = newDeviceKey(rng), bump = newDeviceKey(rng);
   const s = scenario({ mumTablet: { key: tablet, owner: 'mum' }, samGone: { key: gone, owner: 'sam' }, samLate: { key: late, owner: 'sam' } });
   s.standardFamily();
+  listDevices(s, 'mum', tablet); listDevices(s, 'sam', gone, late);
   s.bindChild('mumPhone', tablet);
   s.bindChild('mumPhone', gone);
   s.bindChild('mumPhone', late);

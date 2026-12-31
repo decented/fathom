@@ -87,7 +87,8 @@ export async function prepareDeviceSetupSave(args: {
       } catch (error) { return refused(error); }
       finally { try { wipe(normalized); } finally { wipe(handed); } }
     },
-    caches: { verify: new Set(), open: new Map() },
+    // A copy: it starts from the signatures this step has checked, and the session keeps what it holds only if it adopts the save.
+    caches: { verify: new Set(reads.verified), open: new Map() },
   };
   resources.defer(() => { guard.caches!.verify.clear(); guard.caches!.open.clear(); });
   // All actual method lookup occurs inside the counted operation, below any sealed facade.

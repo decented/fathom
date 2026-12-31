@@ -1,28 +1,39 @@
+import type { RestoreWait } from '../../app/restore-wait';
+import { noStillTold } from '../profile/openable-profiles';
 import {
   beginChildProfile,
-  beginRemoveChildProfile,
   type BeginChildProfileResult,
+  readChildProfileProgress,
+  resetChildPin,
+  type ResetPinResult,
+  runChildProfile,
+  unlistedChildProfile,
+} from '../../app/child-profile';
+import {
+  beginRemoveChildProfile,
   type BeginRemoveResult,
   beginSetUpAgain,
   type SetUpAgainLoss,
   setUpAgainLoss,
-  readChildProfileProgress,
   readRemoveChildProgress,
-  resetChildPin,
-  type ResetPinResult,
-  runChildProfile,
   runRemoveChildProfile,
-} from '../../app/child-profile';
-import { type PendingCut, pendingCuts, removeChildDevice } from '../../app/child-devices';
-import { beginRemoveDevice, type BeginRemoveDeviceResult, cancelRemoveDevice, DEVICE_REMOVAL_FLOW, type DeviceRemovalProgress, peekDeviceRemoval, runRemoveDevice } from '../../app/device-removal';
+} from '../../app/child-removal';
+import { type PendingCut, pendingCuts, readTell, removeChildDevice } from '../../app/child-devices';
+import { askedAgain, beginRemoveDevice, type BeginRemoveDeviceResult, cancelRemoveDevice, DEVICE_REMOVAL_FLOW, type DeviceRemovalProgress, peekDeviceRemoval, type RemovalWait, removeUnread, runRemoveDevice, waitsUnnamed } from '../../app/device-removal';
 import type { Confirm, Confirmation } from '../../app/confirm';
-import { restoreRecoverKey } from '../../app/device-db';
+import { watchAfterRecovery } from '../../app/after-recovery';
+import { restoreRecoverKey, restoreTellKey } from '../../app/device-db';
+import { devices } from '../../views';
 import { clearFlow, readFamilyMaking, settingUpDevices } from '../../app/family-making';
-import { type EditMemberInput, type MemberEditProgress, type BeginEditMemberResult, beginEditMember, readMemberEdit, runEditMember, cancelMemberEdit, MEMBER_EDIT_FLOW, type AddChildInput, type AddChildStatus, addChildStatus, beginAddChild, type BeginAddChildResult, cancelAddChild, type CancelAddChildResult, type FamilyPorts, runAddChild } from '../../app/family';
-import type { ProfileSession } from '../../app/runtime';
+import { type EditMemberInput, type MemberEditProgress, type BeginEditMemberResult, beginEditMember, readMemberEdit, runEditMember, cancelMemberEdit, MEMBER_EDIT_FLOW, type AddChildInput, type AddChildStatus, addChildStatus, beginAddChild, type BeginAddChildResult, cancelAddChild, settleAddNote, type CancelAddChildResult, type FamilyPorts, runAddChild } from '../../app/family';
+import type { PendingOutcome, ProfileSession } from '../../app/runtime';
+import type { SessionHost } from '../../app/runtime-ports';
 import type { Waiting } from '../../app/scheduler';
 import { shell } from '../shell/shell.svelte';
+import { keepWithin, underWay } from '../shell/under-way';
 import { childProfileKeyName } from '../../app/key-names';
+import type { CodeFor } from './add-child-view';
+import { childKeyView } from './child-keys';
 import { isWrongPairing, pairedClientNpub, wrongPairingNpub } from './cancel-reminder';
 import { beginStorageMode, type BeginStorageModeResult, cancelStorageMode, peekStorageMode, runStorageMode, runStorageSeed, STORAGE_MODE_FLOW, STORAGE_SEED_FLOW, type StorageModeInput, type StorageModeProgress } from '../../app/storage-mode';
 import { browserEndpointCodec } from '../../platform/browser/sync-endpoint';
@@ -55,6 +66,7 @@ const POLL_MS = 1500;
 /** How long `resume` waits to try again when the family ports are not there yet (the shell has not started). */
 export const RESUME_RETRY_MS = 200;
 
+interface ToTell { device: string; name: string; label: string }
 interface Found {
   audience: CalendarAudienceProgress | null;
   adding: AddChildStatus | null;
@@ -62,11 +74,23 @@ interface Found {
   storage: StorageModeProgress | null;
   /** Removing one of this person's own devices (device-removal.ts). */
   device: DeviceRemovalProgress | null;
+  /** New roots nobody asked for still wait (`waitsUnnamed`): not shown as a removal under way, and not one that has finished. */
+  keysWait: boolean;
   removing: string[];
+  /** Those of them that need neither the network nor the signer. */
+  localRemovals: ReadonlySet<string>;
+  /** Those of them whose old profile is gone and whose new one is still to be made ("Set up again"). */
+  again: { profile: string; name: string }[];
   making: string | null;
   unkept: string[];
   cuts: PendingCut[];
+  toTell: ToTell[];
+  /** Children's own devices whose removal the person said yes to and that isn't finished (child-writing.ts). */
+  childDevices: string[];
 }
+
+/** A child whose set-up-again ended with a no to the new device, and what is said of it: no new profile was made, or the one already begun stays. */
+interface NotMade { readonly child: string; readonly name: string; readonly said: 'family.setUpAgain.declined' | 'family.setUpAgain.declinedKept' }
 
 class FamilyHost {
   /** A fixed calendar audience being registered or provisioned to local readers. */
@@ -75,6 +99,8 @@ class FamilyHost {
   queue = $state.raw<readonly PendingConfirm[]>([]);
   /** The `nostrconnect://` address of the child-persona session, while the child's Signet is being asked. */
   childUri = $state<string | null>(null);
+  /** Which flow asked for that code. */
+  codeFor = $state<CodeFor>('child');
   /** The person put the code away (Escape); Settings offers it again. */
   codeHidden = $state(false);
   /** An add-a-child that is not finished, from the guardian's KeyStore. */
@@ -84,16 +110,28 @@ class FamilyHost {
   storage = $state.raw<StorageModeProgress | null>(null);
   /** Removing one of this person's own devices (spec 02 §4, 04 §6), from the KeyStore. */
   deviceRemoval = $state.raw<DeviceRemovalProgress | null>(null);
+  /** What a removal of a device waits for that only its flow knows, by device. */
+  removalWaits = $state.raw<Readonly<Record<string, RemovalWait>>>({});
+  private readonly removalWaitsFor = (device: string, wait: RemovalWait | null): void => {
+    const { [device]: _was, ...rest } = this.removalWaits;
+    this.removalWaits = wait === null ? rest : { ...rest, [device]: wait };
+  };
   /** This person's devices removed in this session: the screen says to disconnect each in My Signet too (02 §4 "End the signer connection too"). */
   devicesRemoved = $state.raw<readonly string[]>([]);
   /** Child profiles whose removal is under way. */
   removing = $state.raw<readonly string[]>([]);
+  /** Set-ups-again whose old profile is gone, so no row of the profiles shows them: they have a status of their own. */
+  again = $state.raw<readonly { profile: string; name: string }[]>([]);
   /** The child profile this device is making on its own (not as part of adding a child), if one is. */
   making = $state<string | null>(null);
   /** Child profiles on this device whose key this guardian's profile does not hold (spec 15 §3 "A child profile whose key the guardian doesn't hold"). */
   unkept = $state.raw<readonly string[]>([]);
+  /** Child profiles a reset in this session found that the key held does not open (15 §3). */
+  private unopened = $state.raw<readonly string[]>([]);
   /** Old child devices a guardian's recovery left, waiting for the guardian to confirm their removal (spec 02 §2; child-devices.ts). */
   cuts = $state.raw<readonly PendingCut[]>([]);
+  /** Children's phones a restore removed on the person's word, until they say that they'll tell the child: the phone itself doesn't learn of it (spec 02 §2). */
+  toTell = $state.raw<readonly ToTell[]>([]);
   /** Old child devices the person has asked to remove in this session (so a status is shown only for what was asked, not for every pending cut). */
   cutting = $state.raw<ReadonlySet<string>>(new Set());
   /** Children whose old device was removed in this session: the screens offer to set their profile up again on this device. */
@@ -167,6 +205,11 @@ class FamilyHost {
     return this.ports;
   }
 
+  /** The ports for a flow that pairs with a child's Signet, so the code on the screen is known to be that flow's. */
+  private pairingPorts(ports: FamilyPorts, codeFor: CodeFor): FamilyPorts {
+    return { ...ports, onChildUri: (uri) => { this.codeFor = codeFor; ports.onChildUri?.(uri); } };
+  }
+
   private askFamilyPorts(): FamilyPorts | null {
     return shell.familyPorts({
       confirm: this.confirm,
@@ -215,22 +258,54 @@ class FamilyHost {
         session.addHostPending(MEMBER_EDIT_FLOW, (host, signal) => runEditMember(host, ports, signal));
         break;
       case 'add':
-        session.addHostPending(addChildId, (host, signal) => runAddChild(host, ports, signal));
+        session.addHostPending(addChildId, (host, signal) => this.addRun(host, this.pairingPorts(ports, 'child'), signal));
         break;
       case 'make':
         session.addHostPending(makeId(id), (host, signal) => runChildProfile(host, ports, id, signal));
         break;
       case 'remove':
-        session.addHostPending(removeId(id), (host, signal) => runRemoveChildProfile(host, ports, id, signal));
+        session.addHostPending(removeId(id), (host, signal) => this.removeRun(host, ports, id, signal), { needsSigner: () => !this.removalIsLocal(session, id) });
         break;
       case 'cut':
-        session.addHostPending(cutId(id), (host, signal) => removeChildDevice(host, ports, { device: id }, signal));
+        session.addHostPending(cutId(id), (host, signal) => removeChildDevice(host, { ...ports, waits: this.removalWaitsFor }, { device: id }, signal));
         break;
       case 'device':
-        session.addHostPending(DEVICE_REMOVAL_FLOW, (host, signal) => runRemoveDevice(host, { ...ports, keysWaiting: (why) => { if (why) session.raiseKeysWaiting(why); } }, signal));
+        session.addHostPending(DEVICE_REMOVAL_FLOW, (host, signal) => runRemoveDevice(host, { ...ports, waits: this.removalWaitsFor, keysWaiting: (why) => { if (why) session.raiseKeysWaiting(why); } }, signal));
         break;
     }
   }
+
+  /** One run of an add-a-child. One that ends because another device has added the child leaves nothing that could say so: it is told on its own. */
+  private async addRun(host: SessionHost, ports: FamilyPorts, signal: AbortSignal): Promise<PendingOutcome> {
+    const name = (await addChildStatus(host.keyStore).catch(() => null))?.name; // one that can't be read is the run's own to refuse
+    const out = await runAddChild(host, ports, signal);
+    if (out.status === 'refused' && out.detail === 'added-elsewhere' && name !== undefined) this.addedElsewhere = [...this.addedElsewhere.filter((n) => n !== name), name];
+    return out;
+  }
+  /** Children this device was adding in this session when another device added them. */
+  addedElsewhere = $state.raw<readonly string[]>([]);
+
+  /** One run of a removal. A no to the new device ends a set-up-again, and with it every row that could say so: it is told on its own. */
+  private async removeRun(host: SessionHost, ports: FamilyPorts, id: string, signal: AbortSignal): Promise<PendingOutcome> {
+    const had = await readRemoveChildProgress(host.keyStore, id);
+    const out = await runRemoveChildProfile(host, ports, id, signal);
+    if (out.status === 'refused' && (out.detail === 'set-up-again-declined' || out.detail === 'set-up-again-kept') && had !== null) {
+      this.declined = [...this.declined.filter((d) => d.child !== had.child), { child: had.child, name: had.name, said: out.detail === 'set-up-again-kept' ? 'family.setUpAgain.declinedKept' : 'family.setUpAgain.declined' }];
+    }
+    return out;
+  }
+  /** Children whose old profile a set-up-again deleted in this session and whose new one was then declined. */
+  private declined = $state.raw<readonly NotMade[]>([]);
+  /** Those of them who still have no profile here: one that is begun or made since takes the line away. */
+  get notMade(): readonly NotMade[] { return this.declined.filter((d) => noStillTold(shell.snap, { child: d.child, kept: d.said === 'family.setUpAgain.declinedKept' })); }
+
+  /** Whether a removal has nothing to write in the family, so it needs neither the network nor the signer: of the profile a given-up add left (01 §5). Asked each round: the family can come to list it. */
+  private removalIsLocal(session: ProfileSession, id: string): boolean {
+    const row = shell.snap.profiles.find((p) => p.id === id), snap = session.snapshot();
+    return row !== undefined && snap !== null ? unlistedChildProfile(snap, row) : this.localRemovals.has(id);
+  }
+  /** Removals of such a profile, from their progress: one that was stopped can have deleted the profile's row already. */
+  private localRemovals: ReadonlySet<string> = new Set();
 
   private isRegistered(session: ProfileSession, kind: string, id: string): boolean {
     return this.registered.get(session)?.has(`${kind}:${id}`) === true;
@@ -261,10 +336,11 @@ class FamilyHost {
         // A profile restored from a file finishes its recovery here, on this open and on every later one until it is done (spec 05 §9, 02 §2). The restore code loads only when it is needed.
         const { resumeRecovery } = await import('../../app/backup');
         recovering = await resumeRecovery(session, ports, () => {
-          if (!session.closed) session.wantListDevices(ports);
+          if (!session.closed) { session.wantListDevices(ports); void this.refresh(); }
         });
       }
       if (!recovering) session.wantListDevices(ports);
+      watchAfterRecovery(session, ports);
       // Spec 01 §6 (the two-step join, M4 task 11c): the managing guardian's profile asks before adding the vault of a guardian whose invite reply checked out.
       session.wantListGuardianVaults(ports);
       if (session.closed || cancel.aborted) return; // a read this host cancelled (stop) leaves nothing registered or armed behind it
@@ -295,6 +371,17 @@ class FamilyHost {
       if (session === null || ports === null) return false;
       const { stopFinishingRestore } = await import('../../app/backup');
       return stopFinishingRestore(session, ports);
+    });
+  }
+
+  /** The person's yes to going on without what the finishing-restore banner names (backup.ts `goOnWithRestore`; spec 02 §2). Returns whether it was saved. */
+  async goOnWithRestore(wait: RestoreWait): Promise<boolean> {
+    return shell.ordinary(async () => {
+      const session = this.session();
+      const ports = this.familyPorts();
+      if (session === null || ports === null) return false;
+      const { goOnWithRestore } = await import('../../app/backup');
+      return goOnWithRestore(session, ports, wait);
     });
   }
 
@@ -337,27 +424,35 @@ class FamilyHost {
     const flows = (await readFamilyMaking(db, session.profile.id)) ?? [];
     const here = new Set([...shell.snap.profiles.map((p) => p.device), ...settingUpDevices(flows)]); // a device still being set up is not a leftover (15 §3)
     const cuts = session.profile.role === 'guardian' ? pendingCuts(session.snapshot(), session.profile.person, here) : [];
+    const toTell = readTell(await db.setting(restoreTellKey(session.profile.id))).flatMap((device): ToTell[] => {
+      const at = session.snapshot(), person = at?.ledger.devices.get(device)?.person, child = at?.records.at(-1)?.children.find((c) => c.pubkey === person);
+      return at && child ? [{ device, name: child.name, label: devices(at, child.pubkey).find((d) => d.device === device)?.label ?? '' }] : [];
+    });
     return session.withHost(async (host) => {
       // spec 15 §3 "Family flows under way": the plain setting names the flows (a removal's progress outlives the profile's row, so the rows alone would lose it).
-      const removing = new Set<string>();
+      const removing = new Set<string>(), localRemovals = new Set<string>(), again: Found['again'] = [];
       for (const id of [...children.map((c) => c.id), ...flows.filter((f) => f.kind === 'remove-child' && f.profile !== null).map((f) => f.profile!)]) {
         if (removing.has(id)) continue;
-        if ((await readRemoveChildProgress(host.keyStore, id)) !== null) removing.add(id);
+        const removal = await readRemoveChildProgress(host.keyStore, id);
+        if (removal !== null) { removing.add(id); if (removal.told?.unlisted) localRemovals.add(id); if (removal.again !== null && (await db.profile(id)) === null) again.push({ profile: id, name: removal.name }); }
         else if (flows.some((f) => f.kind === 'remove-child' && f.profile === id)) await clearFlow(db, session.profile.id, { kind: 'remove-child', profile: id }); // finished (or given up): forget it
       }
+      if (flows.some((f) => f.kind === 'add-child')) await settleAddNote(host, db); // one a stop left would keep the child pass off the child
       let making: string | null = null;
       for (const f of flows) {
         if (f.kind !== 'child-profile' || !f.alone || f.profile === null) continue;
         if ((await readChildProfileProgress(host.keyStore, f.profile)) !== null) making = f.profile;
         else await clearFlow(db, session.profile.id, { kind: 'child-profile', profile: f.profile }); // finished (or given up): forget it
       }
-      const kept: string[] = [];
+      const kept: string[] = [], snap = session.snapshot();
       for (const c of children) {
         const key = await host.keyStore.get(childProfileKeyName(c.id));
-        if (key === null) kept.push(c.id);
+        if (key === null) { if (snap === null || !unlistedChildProfile(snap, c)) kept.push(c.id); } // one an add left needs no key: it can only be removed
         else key.fill(0);
       }
-      return { audience: await readCalendarAudience(host.keyStore), editing: await readMemberEdit(host.keyStore), storage: await peekStorageMode(host.keyStore), device: await peekDeviceRemoval(host.keyStore), adding: await addChildStatus(host.keyStore), removing: [...removing], making, unkept: session.profile.role === 'guardian' ? kept : [], cuts };
+      const under = await peekDeviceRemoval(host.keyStore), keysWait = waitsUnnamed(under, snap);
+      return { audience: await readCalendarAudience(host.keyStore), editing: await readMemberEdit(host.keyStore), storage: await peekStorageMode(host.keyStore), device: keysWait ? null : under, keysWait, adding: await addChildStatus(host.keyStore), removing: [...removing], localRemovals, again, making, unkept: session.profile.role === 'guardian' ? kept : [], cuts, toTell,
+        childDevices: await (await import('../../app/child-writing')).childDevicesBeingRemoved(host.keyStore, snap) };
     });
   }
 
@@ -372,7 +467,7 @@ class FamilyHost {
     if (JSON.stringify(found.storage) !== JSON.stringify(this.storage)) this.storage = found.storage;
     if (found.storage !== null && !this.isRegistered(session, 'storage', '')) this.register(session, 'storage', '');
     // A device removal that finished (its progress is gone and the device is removed): the screen reminds the person to disconnect it in My Signet.
-    const removedNow = this.deviceRemoval !== null && found.device === null ? this.deviceRemoval.device : null;
+    const removedNow = this.deviceRemoval !== null && found.device === null && !found.keysWait ? this.deviceRemoval.device : null; // `keysWait`: only no longer shown, as some new keys have still to come
     if (removedNow !== null && (session.snapshot()?.ledger.devices.get(removedNow)?.cut ?? null) !== null && !this.devicesRemoved.includes(removedNow)) this.devicesRemoved = [...this.devicesRemoved, removedNow];
     if (JSON.stringify(found.device) !== JSON.stringify(this.deviceRemoval)) this.deviceRemoval = found.device;
     if (found.device !== null && !this.isRegistered(session, 'device', '')) this.register(session, 'device', '');
@@ -380,8 +475,11 @@ class FamilyHost {
     if (session.snapshot()?.records.at(-1)?.storage.mode === 2 && (!this.isRegistered(session, 'seed', '') || storageDone)) this.register(session, 'seed', '');
     if (JSON.stringify(found.adding) !== JSON.stringify(this.adding)) this.adding = found.adding;
     if (!sameRemoving) this.removing = found.removing;
+    this.localRemovals = found.localRemovals;
+    if (JSON.stringify(found.again) !== JSON.stringify(this.again)) this.again = found.again;
     if (found.making !== this.making) this.making = found.making;
     if (JSON.stringify(found.unkept) !== JSON.stringify(this.unkept)) this.unkept = found.unkept;
+    if (JSON.stringify(found.toTell) !== JSON.stringify(this.toTell)) this.toTell = found.toTell;
     if (JSON.stringify(found.cuts) !== JSON.stringify(this.cuts)) {
       const gone = this.cuts.filter((c) => !found.cuts.some((n) => n.device === c.device)).map((c) => c.child);
       if (gone.length > 0) this.cutDone = [...this.cutDone, ...gone.filter((c) => !this.cutDone.includes(c))];
@@ -392,16 +490,24 @@ class FamilyHost {
     if (found.adding !== null && !this.isRegistered(session, 'add', '')) this.register(session, 'add', '');
     if (found.making !== null && !this.isRegistered(session, 'make', found.making)) this.register(session, 'make', found.making);
     for (const id of found.removing) if (!this.isRegistered(session, 'remove', id)) this.register(session, 'remove', id);
+    // A child's device removed before a reload: the removal goes on by itself, and its row says what it waits for.
+    for (const id of found.childDevices) if (!this.isRegistered(session, 'cut', id)) { this.cutting = new Set([...this.cutting, id]); this.register(session, 'cut', id); }
     // A flow ended: the registry changed (a child's profile made or gone, a solo adult who is now a guardian), so the shell reads the device again.
     if (finished) void this.afterFinish();
   }
 
   private async afterFinish(): Promise<void> {
     await shell.refreshSetups();
-    const before = shell.snap.profile?.role;
+    const before = shell.snap.profile?.role, id = shell.snap.profile?.id;
     await shell.refreshProfile();
     // A solo adult who added a child is a guardian now; the child pass is registered when the profile is opened (spec 15 §3), so open it again.
-    if (before !== undefined && shell.snap.profile?.role !== before) { this.cancelReads(); await shell.reopen(); }
+    if (before === undefined || shell.snap.profile?.role === before) return;
+    // Opening it again closes what is on the screen, so a recording goes into the draft first (spec 07 §7). One that cannot be kept is not lost for this: the next open does the same.
+    const work = underWay();
+    if (work !== null && !(await keepWithin(work, shell.after).catch(() => ({ kept: false }))).kept) return;
+    if (shell.snap.profile?.id !== id) return;
+    this.cancelReads();
+    await shell.reopen();
   }
 
   /**
@@ -477,8 +583,12 @@ class FamilyHost {
     this.cancelReads();
     // Audience membership is private profile state, not retained behind the next profile's frame.
     this.audiencePending = null;
+    this.unopened = [];
+    this.declined = [];
+    this.addedElsewhere = [];
     this.storage = null;
     this.deviceRemoval = null;
+    this.removalWaits = {};
     this.devicesRemoved = [];
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
@@ -489,6 +599,11 @@ class FamilyHost {
   /** What the scheduler says about a flow: waiting for the signer, or why it stopped. */
   waitingFor(id: string): Waiting | undefined {
     return shell.snap.sessionState?.scheduler.waiting.find((w) => w.what === id);
+  }
+
+  /** What Settings shows for a child's profile beside its lock: a removal's progress, and the ways on when this guardian cannot open it (spec 15 §3). */
+  childKey(profileId: string): { status: boolean; options: boolean } {
+    return childKeyView(profileId, { unkept: this.unkept, unopened: this.unopened, removing: this.removing, adding: this.adding?.profileId ?? null, waiting: shell.snap.sessionState?.scheduler.waiting ?? [] });
   }
 
   // ---- what the screens do -------------------------------------------------------------------------------------------------
@@ -583,7 +698,7 @@ class FamilyHost {
     const mine = {};
     this.guardianRegistration.set(session, mine);
     session.addHostPending(module.ADD_GUARDIAN_FLOW, async (host, signal) => {
-      const outcome = await module.runAddGuardian(host, ports, signal);
+      const outcome = await module.runAddGuardian(host, this.pairingPorts(ports, 'guardian'), signal);
       // Done: registered afresh by the next add. Refused: the slot stays as it is, blocked until the person asks again (spec 03 §3); registering it again here would run it at once, without end.
       if (outcome.status !== 'waiting') {
         if (outcome.status === 'done' && this.guardianRegistration.get(session) === mine) { regs!.delete('guardian:'); this.guardianRegistration.delete(session); }
@@ -645,6 +760,7 @@ class FamilyHost {
     const r = await session.withHost((host) => beginAddChild(host, ports, input));
     if (r.ok) {
       this.childUri = null;
+      this.addedElsewhere = [];
       this.register(session, 'add', '');
       await this.refresh();
     }
@@ -652,7 +768,7 @@ class FamilyHost {
   }
 
   /**
-   * Gives up an add-a-child that has made nothing the family could see (family.ts `cancelAddChild`). If the child's persona had been paired by then, its My
+   * Gives up an add-a-child that no accepted record lists yet (family.ts `cancelAddChild`). If the child's persona had been paired by then, its My
    * Signet still lists this device's guardian-link client key under Connections, and Fathom cannot end that connection: the short npub of that key is
    * saved as a disconnect reminder (spec 01 §5, 17 S10; ui/setup/reminder.ts), shown on the next screen until the person has read it.
    */
@@ -681,8 +797,8 @@ class FamilyHost {
     if (held !== null) return { ok: false, reason: held };
     const r = await session.withHost((host) => beginChildProfile(host, ports, args));
     if (r.ok) {
-      // beginChildProfile noted the flow in `family-making:<profile id>` (spec 15 §3), which `read` follows.
-      this.register(session, 'make', r.profileId);
+      this.declined = this.declined.filter((d) => d.child !== args.child);
+      this.register(session, 'make', r.profileId); // beginChildProfile noted the flow in `family-making:<profile id>` (spec 15 §3), which `read` follows
       await this.refresh();
     }
     return r;
@@ -717,6 +833,11 @@ class FamilyHost {
     if (session === null || ports === null) return 'unavailable';
     const { escrowChildProfile } = await import('../../app/rekey');
     const r = await session.withHost((host) => escrowChildProfile(ports, host.keyStore, profileId, pin));
+    if (r === 'done') {
+      const listed = !this.unkept.includes(profileId);
+      this.unopened = this.unopened.filter((id) => id !== profileId);
+      if (listed) session.retry(); // the child pass remembers that the key held before did not open it: look again with this one
+    }
     await this.refresh();
     return r;
   }
@@ -775,6 +896,20 @@ class FamilyHost {
     return { ok: true };
   }
 
+  /** "Remove it now", for a removal the person chose to wait with (02 §4): they are asked again. */
+  async removeUnread(device: string): Promise<void> {
+    const session = this.session();
+    if (session === null || this.held !== null) return;
+    await session.withHost((host) => removeUnread(host, device));
+    session.retry(); // pressing the button is asking (spec 03 §3)
+  }
+
+  /** "Try again" for a device that stays removed and whose removal isn't confirmed yet (02 §4): My Signet is asked for it once more, also after a no and while the removal waits for something else. */
+  confirmStaying(device: string): void {
+    askedAgain(device);
+    shell.retryWork();
+  }
+
   /** Gives up a device removal the person has not confirmed yet. */
   async cancelDeviceRemoval(): Promise<boolean> {
     const session = this.session();
@@ -782,6 +917,15 @@ class FamilyHost {
     const ok = await session.withHost((host) => cancelRemoveDevice(host));
     await this.refresh();
     return ok;
+  }
+
+  /** The person has seen that a removed phone doesn't know it, and will tell the child. */
+  async toldChild(device: string): Promise<void> {
+    const session = this.session(), db = shell.db;
+    if (session === null || db === null) return;
+    const key = restoreTellKey(session.profile.id), left = readTell(await db.setting(key)).filter((d) => d !== device);
+    await db.putSetting(key, left.length > 0 ? JSON.stringify(left) : null);
+    await this.refresh();
   }
 
   /** Removes an old child device a recovery left (spec 02 §2), after the guardian confirms how many of the child's facts that cuts. */
@@ -796,12 +940,22 @@ class FamilyHost {
     return { ok: true };
   }
 
+  /** "Remove it anyway", once My Signet has said no to confirming what the child wrote on the device (02 §4): the person is asked once more. */
+  async removeChildAnyway(device: string): Promise<void> {
+    const session = this.session();
+    if (session === null || this.held !== null) return;
+    await session.withHost(async (host) => (await import('../../app/child-writing')).askAnyway(host, device));
+    session.retry(); // pressing the button is asking (spec 03 §3)
+  }
+
   /** A guardian resets a child's lock (spec 15 §3, §4): a new PIN or passphrase, or none. */
   async resetPin(profileId: string, next: { secret: string; kind: 'pin' | 'passphrase' } | null): Promise<ResetPinResult | { ok: false; reason: 'unavailable' }> {
     const session = this.session();
     const ports = this.familyPorts();
     if (session === null || ports === null) return { ok: false, reason: 'unavailable' };
     const r = await session.withHost((host) => resetChildPin(ports, host.keyStore, profileId, next));
+    if (r.ok) this.unopened = this.unopened.filter((id) => id !== profileId); // the key opened it after all
+    else if ((r.reason === 'key-lost' || r.reason === 'wrong-key') && !this.unopened.includes(profileId)) this.unopened = [...this.unopened, profileId];
     await shell.refreshSetups();
     return r;
   }

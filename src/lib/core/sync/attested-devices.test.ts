@@ -24,7 +24,7 @@ function family(listDevice = true) {
   return s;
 }
 async function snapshotOf(s: ReturnType<typeof family>) {
-  return (await rebuild({ events: s.events, seedRecords: s.fx.recordEvents, anchor: s.fx.people.mum.pubkey, familyId: s.fx.familyId,
+  return (await rebuild({ removals: [], events: s.events, seedRecords: s.fx.recordEvents, anchor: s.fx.people.mum.pubkey, familyId: s.fx.familyId,
     keys: async () => ({ keyFor: () => null, tierIndex: () => null }), caches: { verify: new Set(), open: new Map() } }))!;
 }
 const deviceFact = (key = deviceKey): VerifiedEvent => verifySignedEvent(finalizeEvent({ kind: 4460, created_at: 1_800_000_000, tags: [['v', 'cd'.repeat(16)]], content: 'sealed' }, key))!;

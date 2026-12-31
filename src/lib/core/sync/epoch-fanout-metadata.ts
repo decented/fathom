@@ -4,6 +4,7 @@ import { isPlainObject } from '../facts/content';
 import type { VaultEntry } from '../family/record';
 import { currentRootFp, firstEpoch, isAudienceTier, parseVaultConfig, type ParsedConfig } from '../keys/ring-metadata';
 import { parseEpochId } from '../keys/vault';
+import { EPOCHS_KNOWN_MAX } from './epoch-choice';
 
 export const EPOCH_FANOUT_CONFIG_MAX_BYTES = JSON_CAPTURE_MAX_BYTES;
 export const EPOCH_FANOUT_CONFIG_MAX_NODES = JSON_CAPTURE_MAX_NODES;
@@ -52,10 +53,8 @@ export function captureSourceEpochMetadata(entry: VaultEntry, raw: unknown, chec
       const names = keys(owned.roots, check);
       for (const fp of names) {
         const info = owned.roots[fp];
-        if (!HEX64.test(fp) || !isPlainObject(info)
-          || Object.hasOwn(info, 'current') && typeof info.current !== 'boolean'
-          || Object.hasOwn(info, 'n') && (!Number.isSafeInteger(info.n) || (info.n as number) < 1)
-          || info.current === true && !Number.isSafeInteger(info.n)) fail('invalid-local-state');
+        // A number no root can have makes the note none (spec 04 §6); it holds nothing else up.
+        if (!HEX64.test(fp) || !isPlainObject(info) || Object.hasOwn(info, 'current') && typeof info.current !== 'boolean') fail('invalid-local-state');
       }
     }
     if (Object.hasOwn(owned.tiers, tier)) {
@@ -64,7 +63,7 @@ export function captureSourceEpochMetadata(entry: VaultEntry, raw: unknown, chec
       if (!isPlainObject(value) || (Object.hasOwn(value, 'name') ? value.name !== tierName : isAudienceTier(tierName))) fail('invalid-local-state');
       if (Object.hasOwn(value, 'epochs')) {
         if (!Array.isArray(value.epochs)) fail('invalid-local-state');
-        if (value.epochs.length > EPOCH_FANOUT_METADATA_MAX_ENTRIES) fail('scope-too-large');
+        if (value.epochs.length > EPOCHS_KNOWN_MAX) fail('scope-too-large');
         for (let index = 0; index < value.epochs.length; index++) {
           const epoch: unknown = value.epochs[index];
           if (!isPlainObject(epoch) || typeof epoch.id !== 'string' || typeof epoch.root_fp !== 'string' || !HEX64.test(epoch.root_fp)
@@ -82,7 +81,7 @@ export function captureSourceEpochMetadata(entry: VaultEntry, raw: unknown, chec
   }
   const currentRoot = currentRootFp(entry, config), roots = new Set([entry.rootFp, currentRoot, ...(config?.roots ?? [])]), epochs = new Set<string>();
   const addEpoch = (epoch: string): void => {
-    if (!epochs.has(epoch) && epochs.size >= EPOCH_FANOUT_METADATA_MAX_ENTRIES) fail('scope-too-large'); epochs.add(epoch);
+    if (!epochs.has(epoch) && epochs.size >= EPOCHS_KNOWN_MAX) fail('scope-too-large'); epochs.add(epoch);
   };
   for (const root of roots) addEpoch(firstEpoch(root));
   for (const value of config?.epochs.get(tier) ?? []) addEpoch(value.id);

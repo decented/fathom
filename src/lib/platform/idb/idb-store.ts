@@ -1,4 +1,4 @@
-import { checkMetaNameRead, type MetaNamePage, blobMetadataOf, dbName, META, SCHEMA_VERSION, type BlobMetadata, type BarrierKey, type BlobRow, type CommitOptions, type DeletedRow, type DraftRow, type EventRow, type OutboxRow, type ParkedRow, type Store, type StoreTestHooks, type Write } from '../../core/store/store';
+import { checkMetaNameRead, mustReachDisk, type MetaNamePage, blobMetadataOf, dbName, META, SCHEMA_VERSION, type BlobMetadata, type BarrierKey, type BlobRow, type CommitOptions, type DeletedRow, type DraftRow, type EventRow, type OutboxRow, type ParkedRow, type Store, type StoreTestHooks, type Write } from '../../core/store/store';
 import { planOutboxV2, readStoreSchema } from '../../core/store/outbox-migration';
 import { captureFactIds, captureFactPageOptions, captureFactWrite, checkedFactMetadata, checkedFactRevision, FactMetadataError, factMetadataOf, incrementFactRevision, type FactMetadata, type FactMetadataKey, type FactMetadataPage } from '../../core/store/fact-metadata';
 import { stepAside } from './step-aside';
@@ -190,11 +190,11 @@ export async function openIdbStore(args: { factory: IDBFactory; devicePubkey: st
 
   return {
     commit(w: Write, options?: CommitOptions): Promise<void> {
-      const strict = options?.durability === 'strict';
       let captured: Write;
       try { captured = captureFactWrite(w); } catch (error) { return Promise.reject(error); }
       const original = w;
       w = captured;
+      const strict = options?.durability === 'strict' || mustReachDisk(w);
       // Spec 05 §4: writes that belong together commit in one transaction over every store they touch.
       const touched = new Set<StoreName>();
       if (w.events && ((w.events.put?.length ?? 0) > 0 || (w.events.del?.length ?? 0) > 0)) touched.add('events');

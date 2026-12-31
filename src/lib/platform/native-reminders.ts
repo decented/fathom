@@ -26,13 +26,17 @@ export function toNativeItem(item: ScheduledReminderItem, generic: GenericRemind
 
 export const openedPath = (value: { path: string | null }): string | null => isScheduledOpenPath(value.path) ? value.path : null;
 
-/** A forgotten profile, or a re-key that retires one, cancels what it had scheduled (spec 14 §4). Every removal goes through `DeviceDb.removeProfile`, so this one wrap covers them all. The cancel goes through the
+/** A forgotten profile, or a re-key that retires one, cancels what it had scheduled (spec 14 §4). A profile leaves the list by `DeviceDb.removeProfile`, or by `addProfile` of the one that takes its place, so this one wrap covers them all. The cancel goes through the
  * page's one native queue, so no hand-over still in line can land after it, and comes first; its failure does not stop the removal: deleting a profile's data matters more than one leftover generic reminder,
  * which the sweep at the next start drops. */
 export function clearRemindersOnRemoval(db: DeviceDb, scheduled: () => Pick<ScheduledReminders, 'clear'>): DeviceDb {
+  const cancel = async (id: string): Promise<void> => { try { await serialNativeReminderWork(() => scheduled().clear(id)); } catch { /* see above */ } };
   return { ...db, async removeProfile(id) {
-    try { await serialNativeReminderWork(() => scheduled().clear(id)); } catch { /* see above */ }
+    await cancel(id);
     await db.removeProfile(id);
+  }, async addProfile(row) {
+    for (const gone of row.replaced ?? []) await cancel(gone.id);
+    return db.addProfile(row);
   } };
 }
 

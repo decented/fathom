@@ -1,6 +1,7 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { checkBundle, checkInitialChunks, checkNoPeerConnection, checkAndroidCode, checkTargetCode, ANDROID_MARKERS, DESKTOP_MARKERS, initialChunks, LAZY_MARKERS, MARKERS } from '../scripts/check-bundle.mjs';
 
@@ -61,6 +62,34 @@ describe('checkInitialChunks', () => {
   it('fails when the markers are nowhere in the build, so a renamed message cannot make it pass', () => {
     const dir = build({ 'index.html': html('chunks/a.js'), '_app/immutable/chunks/a.js': 'x', '_app/immutable/entry/start.js': 'x', '_app/immutable/entry/app.js': 'x' });
     expect(checkInitialChunks(dir).ok).toBe(false);
+  });
+});
+
+// A marker whose last use has gone fails every build as "not in the build at all", so it is caught here, without one.
+describe('the lazy-code markers', () => {
+  /** The markers a dependency holds, and the file of it that does. */
+  const DEPENDENCY: Record<string, string> = { 'keystore-kit-encryption-key': 'keystore-kit/dist/keystore.js' };
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  /** The build writes a list of strings with backticks and no spaces. */
+  const asBuilt = (text: string): string => text.replace(/,\s+/g, ',').replace(/['"]/g, '`');
+  it('each still occur in the source, or in the dependency named for it', () => {
+    const sources: string[] = [];
+    const walk = (dir: string): void => {
+      for (const each of readdirSync(dir, { withFileTypes: true })) {
+        const path = join(dir, each.name);
+        if (each.isDirectory()) walk(path);
+        else if (/\.(ts|svelte)$/.test(each.name) && !/\.test\.ts$/.test(each.name)) sources.push(readFileSync(path, 'utf8'));
+      }
+    };
+    walk(join(root, 'src'));
+    sources.push(readFileSync(join(root, 'messages/en-GB.json'), 'utf8'));
+    const built = sources.map(asBuilt);
+    const gone = LAZY_MARKERS.filter((marker) => {
+      const file = DEPENDENCY[marker];
+      if (file !== undefined) return !readFileSync(join(root, 'node_modules', file), 'utf8').includes(marker);
+      return !(marker.includes('`') ? built : sources).some((text) => text.includes(marker));
+    });
+    expect(gone).toEqual([]);
   });
 });
 

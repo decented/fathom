@@ -28,6 +28,16 @@ export type ExplicitFactRepairResult =
   | Observations & { readonly kind: 'stopped'; readonly comparison: FactComparisonSummary }
   | Observations & { readonly kind: 'bounded'; readonly reason: 'payload-byte-limit'; readonly comparison: FactComparisonSummary }
   | Observations & { readonly kind: 'refused'; readonly reason: FactReconciliationRefusal | FactRepairRefusal | 'permission-required' };
+const NEVER_RAN: ReadonlySet<string> = new Set(['busy', 'cancelled', 'closed', 'stale-scope', 'stale-record', 'stale-configuration']);
+/**
+ * Whether a repair got as far as the relay (spec 05 §6, the weekly repair). It did not when this device refused it or stopped it itself: no free connection, hidden,
+ * offline, closed, or a record or scope that moved. The relay's own answer counts, whatever it was, and so does a connection that failed: a relay that is down
+ * would otherwise be tried, with all the others, every round.
+ */
+export function factRepairRan(result: ExplicitFactRepairResult): boolean {
+  if (result.kind === 'refused') return !NEVER_RAN.has(result.reason);
+  return !(result.kind === 'stopped' && result.comparison.stop.kind === 'unavailable' && NEVER_RAN.has(result.comparison.stop.reason));
+}
 export interface ExplicitFactRepairOperation {
   readonly result: Promise<ExplicitFactRepairResult>;
   /** Actual Core preparation, AUTH, sends, receipts, transport and origin work. */

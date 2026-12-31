@@ -2,7 +2,7 @@ import { type ClientKey, type Rng } from '../core';
 import { npubShort } from '../views/people';
 import type { Disconnect, PairingErrorName } from './first-run';
 import { logoutAndClose } from './leaving-connection';
-import { readSessionKey, SESSION_KEY_NAME, startSessionPairing, usingClientKey, writeSignerUri } from './key-names';
+import { readSessionKey, SESSION_KEY_NAME, SIGNER_KEY_NAME, startSessionPairing, usingClientKey, writeSignerUri } from './key-names';
 import type { SessionKeyStore, SessionSigner } from './runtime-ports';
 
 // Pairing again on an open profile (spec 01 §2): a trial profile on its device key, a lost session key, corrupt data, a different signer, or a link on a relay this build does not allow.
@@ -36,6 +36,31 @@ export interface PairAgainContext {
   stillOpen(): boolean;
   /** Takes the connection into the session lane. Only after the link is stored. */
   attach(signer: SessionSigner, clientPubkey: string): void;
+}
+
+/**
+ * The two slots for a link that is replaced though it may still be good (a removal waits for a signer that doesn't answer, spec 01 §2): the attempt keeps its session key to itself, so the old link
+ * stays as it is when the attempt fails or is given up. The new link is written with its key in the order the invariant below asks: the old `signer` goes, then `session`, then `signer`. A write that
+ * fails puts the old two back in the same order; where the store is closed by then, what it holds is a pair or no link at all.
+ */
+export function stagedSlots(ks: PairAgainContext['ks']): PairAgainContext['ks'] {
+  let session: Uint8Array | null = null;
+  const drop = (): void => { session?.fill(0); session = null; };
+  return {
+    get: async (name) => name === SESSION_KEY_NAME ? session?.slice() ?? null : ks.get(name),
+    async delete(name) { if (name === SESSION_KEY_NAME) drop(); },
+    async put(name, value) {
+      if (name === SESSION_KEY_NAME) { drop(); session = value.slice(); return; }
+      if (session === null) throw new Error('no session key to store the link with');
+      const write = async (key: Uint8Array, link: Uint8Array): Promise<void> => { await ks.delete(SIGNER_KEY_NAME); await ks.put(SESSION_KEY_NAME, key); await ks.put(SIGNER_KEY_NAME, link); };
+      const oldKey = await ks.get(SESSION_KEY_NAME), oldLink = await ks.get(SIGNER_KEY_NAME);
+      try { await write(session, value); drop(); }
+      catch (error) {
+        if (oldKey !== null && oldLink !== null) await write(oldKey, oldLink).catch(() => undefined);
+        throw error;
+      } finally { oldKey?.fill(0); oldLink?.fill(0); }
+    },
+  };
 }
 
 const NAMED: readonly PairingErrorName[] = ['AbortError', 'TimeoutError', 'SignerUnavailable', 'SignerRejected'];

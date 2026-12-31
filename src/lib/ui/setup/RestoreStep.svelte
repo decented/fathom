@@ -1,5 +1,8 @@
 <script lang="ts">
-  import type { AnchorChoice, RestoreOutcome, RestoreProgressInfo } from '../../app/backup';
+  import type { AnchorChoice, BackupShown, RestoreOutcome, RestoreProgressInfo } from '../../app/backup';
+  import { dateIn } from '../../views';
+  import { longDate } from '../log/format';
+  import { deviceClock } from '../plan/browser';
   import { pickedSource, type PickedFile } from '../../platform/browser/files';
   import { pickDeviceExport } from '../device-files';
   import { restoreProblem, type RestoreFailure, sizeParts, stopsForGood } from '../backup/outcomes';
@@ -78,6 +81,7 @@
   let problem = $state<MessageId | null>(null);
   let failure = $state.raw<RestoreFailure | null>(null);
   let progress = $state.raw<RestoreProgressInfo | null>(null);
+  let shownBackup = $state.raw<{ shown: BackupShown; answer(yes: boolean): void } | null>(null);
   let anchor = $state.raw<{ choice: AnchorChoice; answer(yes: boolean): void } | null>(null);
   let giveUp = $state<'asking' | null>(null);
   // A restore that stopped for good (spec 01 §4 "Resuming, in detail": another live device, a file that cannot be opened, a family that does not match; also a record that does not name the
@@ -114,6 +118,20 @@
     } finally {
       picking = false;
     }
+  }
+
+  /** How old the backup is, before anything of it is stored (spec 05 §9). */
+  function confirmBackup(shown: BackupShown, signal: AbortSignal): Promise<boolean> {
+    return new Promise((resolve) => {
+      const settle = (yes: boolean): void => {
+        signal.removeEventListener('abort', onAbort);
+        shownBackup = null;
+        resolve(yes);
+      };
+      const onAbort = (): void => settle(false);
+      signal.addEventListener('abort', onAbort, { once: true });
+      shownBackup = { shown, answer: settle };
+    });
   }
 
   function confirmAnchor(choice: AnchorChoice, signal: AbortSignal): Promise<boolean> {
@@ -155,6 +173,7 @@
         if (ordinarySignal.aborted || controller.signal.aborted) return;
         const { restoreFromFile } = await import('../../app/backup');
         const out: RestoreOutcome = await restoreFromFile({ id }, source, ports, {
+          confirmBackup,
           confirmAnchor,
           onProgress: (p) => (progress = p),
           signal: AbortSignal.any([ordinarySignal, controller.signal]),
@@ -229,7 +248,10 @@
     <RemoveSetup profileId={focus.profileId} ondone={() => shell.navigate('/', { replaceState: true })} onkeep={() => (removing = false)} />
   {:else}
     <h1 tabindex="-1" use:focusOnMount>{t('setup.restore.title')}</h1>
-    {#if focus === null}
+    <!-- A finished set-up leaves the unfinished list before the page changes: with nothing in focus, this screen has just restored, not "not signed in yet". -->
+    {#if focus === null && done && leftOut === null}
+      <p class="status" role="status">{t('setup.restore.done')}</p>
+    {:else if focus === null && !done}
       <p class="lede">{t('setup.restore.signInFirst')}</p>
       <div class="actions">
         <a class="button primary" href="/setup/sign-in?from=restore">{t('setup.restore.signIn')}</a>
@@ -240,7 +262,7 @@
       <div class="actions">
         <a class="button primary" href={forgottenLockHref(rekey.oldId)}>{t('setup.restore.rekeyContinue')}</a>
       </div>
-    {:else if otherStep}
+    {:else if otherStep && focus}
       <p>{t('setup.restore.otherSetup')}</p>
       <div class="actions">
         <a class="button primary" href={stepHref(focus.next)}>{t('setup.restore.otherContinue')}</a>
@@ -253,7 +275,17 @@
         <p class="notice">{t('setup.restore.resumeNote')}</p>
       {/if}
 
-      {#if anchor}
+      {#if shownBackup}
+        <section aria-labelledby="backup-date-title" class="notice">
+          <h2 id="backup-date-title">{t('setup.restore.dateTitle')}</h2>
+          <p>{shownBackup.shown.at === null ? t('setup.restore.dateUnknown') : t(shownBackup.shown.from === 'file' ? 'setup.restore.dateFile' : 'setup.restore.dateNewest', { date: longDate(dateIn(shownBackup.shown.at, deviceClock().tz)) })}</p>
+          <p>{t(shownBackup.shown.deviceOnly ? 'setup.restore.dateDeviceOnly' : 'setup.restore.dateAfter')}</p>
+          <div class="actions">
+            <button type="button" class="primary" onclick={() => shownBackup?.answer(true)}>{t('setup.restore.dateYes')}</button>
+            <button type="button" onclick={() => shownBackup?.answer(false)}>{t('setup.restore.dateNo')}</button>
+          </div>
+        </section>
+      {:else if anchor}
         <section aria-labelledby="anchor-title" class="notice">
           <h2 id="anchor-title">{t('setup.restore.anchorTitle')}</h2>
           <p>

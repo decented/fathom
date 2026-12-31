@@ -184,11 +184,13 @@ describe('bounded inventory capture and malformed storage', () => {
     expect(ids(await op.inventory({ get maxItems() { reads++; nested = op.ingest('{}'); return 1; } }))).toEqual([idOf(1)]);
     expect(reads).toBe(1); expect(await nested).toMatchObject({ kind: 'refused', reason: 'busy' });
   });
-  it('filters private and out-of-window unsupported times before refusing eligible unsupported time', async () => {
+  it('leaves out a fact whose time no relay can be asked about, and names every other one', async () => {
     const h = await ownerHarness(), unsafe = Number.MAX_SAFE_INTEGER + 1;
     feed(h, [metadata(h, 1, { tierId: h.s.fx.vaults.dad.tiers.private!, createdAt: -1 }), metadata(h, 2, { createdAt: unsafe }), metadata(h, 3, { createdAt: NOW }), metadata(h, 4, { createdAt: -1 })]);
     const bounded = await h.open({ since: NOW, until: NOW }); expect(ids(await bounded.inventory())).toEqual([idOf(3)]); bounded.cancel();
-    const op = await h.open(); expect(await op.inventory()).toEqual({ kind: 'refused', reason: 'unsupported-time' }); expect(op.signal.aborted).toBe(false);
+    const op = await h.open(); expect(ids(await op.inventory())).toEqual([idOf(3)]); expect(op.signal.aborted).toBe(false);
+    // A time left out takes no place in the count.
+    expect(ids(await op.inventory({ maxItems: 1 }))).toEqual([idOf(3)]);
   });
   it.each(['oversized', 'nonmonotone', 'empty-next', 'wrong-next', 'bad-revision', 'changed-revision', 'conflict', 'unknown-field', 'bad-row'])('refuses %s without partial output', async (which) => {
     const h = await ownerHarness(), op = await h.open();

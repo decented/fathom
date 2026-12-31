@@ -5,7 +5,7 @@ import { tempDir } from './fixtures/exports';
 import { createRelay, type RelayFilter, type RelayFixture, type RelayOptions } from './fixtures/relay';
 import { makeSyncFamilyFixture } from './fixtures/sync-family';
 import { selfSignedTls } from './fixtures/tls';
-import { exportToFile, nav, writeEntry } from './helpers';
+import { exportToFile, nav, writeEntry, pressRestoreIt, restoreOver } from './helpers';
 
 // Spec 05 §6 (M4 task 12c): an ingress operation holds the Core's one finite receive only while it ingests, never while it waits on the network, so live
 // entries keep arriving while a catch-up comparison or a paged read waits on a relay. Two browsers of one family on two fixture relays: one normal, one other:
@@ -19,9 +19,9 @@ import { exportToFile, nav, writeEntry } from './helpers';
 //
 // How the two devices come to be (as in sync-live.spec.ts) (real add-a-device needs a camera and a QR code, and a restore REPLACES the exporting device, spec 02 §2, so "A exports, B restores" alone would cut A):
 //   1. A and B each open "I have used Fathom before" and stop at "Restore from a file": the profile (and its device key) exists, nothing is restored.
-//   2. A file is made in Node for the fake person in mode 2 with the two relays, and with B's device key already bound (a `device` fact by the exporting device).
-//   3. A restores it: the exporting device is replaced by A, B's key stays bound. A lists B in the family record (the confirmation it offers) and exports from Settings → Backup.
-//   4. B restores A's export. B is already bound and already listed, so the replacement is skipped and A stays live; the record B holds lists A, so B fetches A's facts.
+//   2. A file is made in Node for the fake person in mode 2 with the two relays, and with both browsers' device keys already bound (`device` facts by the exporting device) and listed.
+//   3. A restores it and exports from Settings → Backup. A is already bound and listed, so no recovery runs: nothing is asked about any device, and the exporting device stays live.
+//   4. B restores A's export. B is bound and listed too, so the same holds and A stays live; the record B holds lists A, so B fetches A's facts.
 test.use(appOriginUse);
 test.describe.configure({ mode: 'serial' });
 
@@ -67,14 +67,10 @@ async function restoreWith(page: Page, file: string): Promise<void> {
   await chooser.setFiles(file);
   await expect(page.getByText(/\.fathom \(/)).toBeVisible();
   await page.getByRole('button', { name: 'Restore', exact: true }).click();
+  await pressRestoreIt(page); // how old the backup is (05 §9)
   await expect(page.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
   // The recovery after a restore (closing batch, replacement, listing) finishes before the profile takes new entries.
-  await expect(page.getByText(/Finishing your restore|could not be finished/)).toHaveCount(0, { timeout: 60_000 });
-}
-async function listNewDevice(page: Page): Promise<void> {
-  const list = page.getByRole('dialog').getByRole('button', { name: 'List the device' });
-  await list.click({ timeout: 60_000 });
-  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await restoreOver(page, { timeout: 150_000 });
 }
 async function openLog(page: Page): Promise<void> {
   await nav(page, '/log');
@@ -107,9 +103,8 @@ for (const { mode, relay: relayOptions, started, title, agreed } of cases) test.
     await openRestore(a); await openRestore(b);
     const dir = tempDir(`sync-neg-stall-${mode}`);
     mkdirSync(dir, { recursive: true });
-    const { path: seed } = await makeSyncFamilyFixture(dir, 'seed.fathom', { relays: [normal.endpoint, other.endpoint], otherDevice: await deviceKey(b), facts: 2 });
+    const { path: seed } = await makeSyncFamilyFixture(dir, 'seed.fathom', { relays: [normal.endpoint, other.endpoint], listed: [{ device: await deviceKey(a), label: 'First browser' }, { device: await deviceKey(b), label: 'Second browser' }], facts: 2 });
     await restoreWith(a, seed);
-    await listNewDevice(a);
     const fromA = await exportToFile(a, dir);
     startedBeforeB = started(other);
     await restoreWith(b, fromA);
