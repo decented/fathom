@@ -167,6 +167,11 @@ class RekeyFlow {
     return this.go(this.finishing, false, this.answered, { acceptKeys: root });
   }
 
+  /** The yes to going on where a child's device can't be seen yet, as the `unseen` question named the children (spec 02 §2). */
+  goOnUnseen(children: readonly string[]): Promise<void> {
+    return this.go(this.finishing, false, this.answered, { acceptUnseen: children });
+  }
+
   /** "Finish anyway" (spec 15 §4), after the warning: the old profile's stray changes are discarded. */
   finishAnyway(): Promise<void> {
     return this.go(true);
@@ -178,7 +183,7 @@ class RekeyFlow {
     return this.go(this.finishing, false, this.answered);
   }
 
-  private async go(anyway: boolean, setAsideFamily = false, acceptDamaged?: number, answer: Pick<RekeyOptions, 'childAnswer' | 'goneDevice' | 'acceptUnread' | 'acceptKeys'> = {}): Promise<void> {
+  private async go(anyway: boolean, setAsideFamily = false, acceptDamaged?: number, answer: Pick<RekeyOptions, 'childAnswer' | 'goneDevice' | 'acceptUnread' | 'acceptKeys' | 'acceptUnseen'> = {}): Promise<void> {
     return shell.ordinary(async ordinarySignal => {
       if (this.busy) return;
       this.finishing = anyway;

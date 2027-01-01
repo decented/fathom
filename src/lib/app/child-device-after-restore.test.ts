@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { addressedTo, shows, takes } from '../../../test/fixtures/family-on-relay';
-import { closeFamily, comesRight, device, f, finish, lostPhone, NOBODYS, ROOT, rootOf, samGoesOn, spare, until } from '../../../test/fixtures/lost-phone';
-import { backupOf, type Restored, restoredPhone } from '../../../test/fixtures/restored-family';
+import { closeFamily, comesRight, device, f, finish, type Lost, lostPhone, NOBODYS, ROOT, rootOf, samGoesOn, spare, until } from '../../../test/fixtures/lost-phone';
+import { backupOf, type Restored, restoredPhone, signingInAgain } from '../../../test/fixtures/restored-family';
 import { buildRootLock, epochId, readFactTags, rootFingerprint, rootKeyName, rootsIndexName, tierKey, type VerifiedEvent, wireJson } from '../core';
 import { sealFact } from '../core/events/seal';
 import { insecureSeededRng } from '../core/ports';
@@ -9,6 +9,7 @@ import { keepUnseenKid } from './backup';
 import { readSeenKids, removeChildDevice, unseenKids } from './child-devices';
 import type { Confirmation } from './confirm';
 import { restoreSeenKey } from './device-db';
+import type { RekeyOptions, RekeyResult } from './rekey';
 import type { RestoreWait } from './restore-wait';
 
 // The children's devices in a parent's restore (spec 02 §2): whose writing keeps a root alive, and a device that can't be seen until later. The parent's only phone is lost (`lost-phone.ts`).
@@ -51,12 +52,26 @@ describe('nothing of a child\'s vault can be read in a restore, and the lost pho
     await lost.other!.close(); return { lost, file: at.file! };
   }
   /** What this phone itself has made for a device: its messages lie in its own store. */
-  const sentTo = async (p: Restored, to: string): Promise<number> => (await p.w.stores.get(p.key.pubkey)!.events()).filter((r) => r.kind === 1059 && addressedTo(JSON.parse(r.wire) as VerifiedEvent, to)).length;
-  const unseen = async (p: Restored): Promise<string[]> => unseenKids(p.session.snapshot(), f.mum.pubkey, readSeenKids(await p.w.db.setting(restoreSeenKey(p.id))), new Set()).map((d) => d.device).sort();
+  const sentTo = async (p: Pick<Restored, 'w' | 'key'>, to: string): Promise<number> => (await p.w.stores.get(p.key.pubkey)!.events()).filter((r) => r.kind === 1059 && addressedTo(JSON.parse(r.wire) as VerifiedEvent, to)).length;
+  const unseen = async (p: Pick<Restored, 'w' | 'id' | 'session'>): Promise<string[]> => unseenKids(p.session.snapshot(), f.mum.pubkey, readSeenKids(await p.w.db.setting(restoreSeenKey(p.id))), new Set()).map((d) => d.device).sort();
 
-  it('the person is told so once before the restore goes on; what shows later is asked about, and gets nothing from here until it is answered', async () => {
-    const { lost, file } = await withoutKey('unseen'), p = await restoredPhone(f, 'mum', file), asked: RestoreWait[] = [], theirs = [device('samPhone'), device('tabletSam'), spare.pubkey].sort(); expect(await finish(p, [], undefined, asked)).toBeNull();
-    expect(asked.filter((w) => w.kind === 'unseen')).toEqual([{ kind: 'unseen', children: [f.sam.pubkey], names: ['Sam'], others: false }]); expect(await unseen(p)).toEqual([]);
+  /** The same phone signed in again instead, its PIN forgotten: what it asked about those children, and the new profile. */
+  async function anew(old: Lost['old']) {
+    await old.open(); const { run, phone } = await signingInAgain(f, old), asked: Extract<RekeyResult, { reason: 'unseen' }>[] = []; let r = await run();
+    for (let n = 0; n < 12 && !r.ok; n++) {
+      let next: Partial<RekeyOptions>;
+      if (r.reason === 'unseen') { asked.push(r); expect(await run()).toEqual(r); next = { acceptUnseen: r.children }; } else if (r.reason === 'child-device') next = { childAnswer: { device: r.device, remove: false } }; else if (r.reason === 'stay-removed') next = { acceptStay: { devices: [...r.stay, ...(r.added ?? []), ...(r.kids?.named ?? [])].map((d) => d.device), hidden: r.hidden, lost: r.lost ?? 0 } }; else break;
+      r = await run(next);
+    }
+    if (!r.ok) throw new Error(JSON.stringify(r)); const p = phone(r.profile.id); await p.open(); return { p, asked };
+  }
+
+  it.each([['restore', false], ['new sign-in after a forgotten PIN', true]] as const)('the person is told so once before the %s goes on; what shows later is asked about, and gets nothing from here until it is answered', async (_name, forgotten) => {
+    const { lost, file } = await withoutKey(`unseen ${forgotten}`), theirs = [device('samPhone'), device('tabletSam'), spare.pubkey].sort(); let p: Awaited<ReturnType<typeof anew>>['p'];
+    if (forgotten) { const made = await anew(lost.old); p = made.p; expect(made.asked).toEqual([{ ok: false, reason: 'unseen', step: 'recovering', children: [f.sam.pubkey], names: ['Sam'] }]); } else {
+      const asked: RestoreWait[] = [], restored = await restoredPhone(f, 'mum', file); p = restored; expect(await finish(restored, [], undefined, asked)).toBeNull(); expect(asked.filter((w) => w.kind === 'unseen')).toEqual([{ kind: 'unseen', children: [f.sam.pubkey], names: ['Sam'], others: false }]);
+    }
+    expect(await unseen(p)).toEqual([]);
     // The other parent's phone comes back, and once the new one knows it, a message from it with the vault's root arrives.
     const { dadPhone } = f.sc.fx.devices, { sam } = f.sc.fx.vaults; await lost.other!.open(); await until(() => takes(p as never, dadPhone.pubkey) === 'live');
     f.relay.publish(buildRootLock({ device: dadPhone, recipient: f.mum.pubkey, vaultId: sam.vaultId, root: sam.root, rng: insecureSeededRng('comes'), clock: f.w.clock })); p.session.openMessages(); await until(() => takes(p as never, spare.pubkey) === 'live'); await f.pass(20); expect(theirs.map((d) => takes(p as never, d))).toEqual(['live', 'live', 'live']);
