@@ -127,7 +127,7 @@ export interface RotationStep {
  * Every device a rotation of `tierId` already answered: the `removed` lists on the tier's epochs in the accepted `vault.config`. A list with no epoch of the vault's current root answers nothing (04 §6): the phone
  * that wrote it knew only an older root, and the current one's first key can have gone to a device it names. Nor does one on an epoch whose number doesn't count, or below a missing number (04 §1).
  */
-function answered(snap: Snapshot, entry: VaultEntry, tierId: string): Set<string> {
+export function answered(snap: Snapshot, entry: VaultEntry, tierId: string): Set<string> {
   const state = snap.model.items.get(itemKey(entry.pubkey, entry.vaultId, 'vault.config'))?.result.state;
   const tier = state && !state.tombstoned && isObject(state.fields['tiers']) ? (state.fields['tiers'] as Record<string, unknown>)[tierId] : undefined;
   return new Set(isObject(tier) && Array.isArray(tier['epochs']) ? answeredOn(tier['epochs'] as unknown[], currentRootOf(snap, entry)) : []);

@@ -25,7 +25,7 @@ vi.mock('./family-host.svelte', () => ({
   familyHost: { cuts: [], cutDone: [], cutting: new Set<string>(), devicesRemoved: [], removalWaits: {}, get deviceRemoval() { return mocks.removal; }, waitingFor: (id: string) => (mocks.waits?.what === id ? mocks.waits : null) },
 }));
 vi.mock('../../app/device-removal', () => ({ DEVICE_REMOVAL_FLOW: 'device-removal', removableDevices: () => [] }));
-vi.mock('../../app/roots-after-restore', () => ({ rootsOwed: () => null }));
+vi.mock('../../app/roots-after-restore', () => ({ rootsOwed: () => null, stillReading: () => new Set() }));
 vi.mock('../../app/removal-signature', () => ({ countsAgain: (_snap: unknown, device: string) => mocks.again.includes(device), notHeldYet: () => [] }));
 vi.mock('../../views', async (original) => ({
   ...(await original<typeof import('../../views')>()),

@@ -15,7 +15,7 @@ import { DEVICE_REMOVAL_NAME, writeSealedJson } from './key-names';
 import { removalFacts } from './removal-signature';
 import type { PendingOutcome, ProfileSession } from './runtime';
 import type { SessionHost } from './runtime-ports';
-import { currentRootOf, mayBeKnownSoon } from './tier-rotation';
+import { answered, currentRootOf, mayBeKnownSoon, pendingRotations } from './tier-rotation';
 import { stillUnheard } from './unread-guardians';
 
 // New roots after a removal that made none (spec 04 §6). A restore and a new sign-in remove the devices they replace by the person's identity, and a removal by hand can be left half-way. The person's vault
@@ -44,6 +44,24 @@ export function rootsOwed(snap: Snapshot, person: string, me: string): OwedRoots
 
 /** The vaults whose current root doesn't answer a removal of one of this person's devices, by the same rule, asked by a device of anybody's; a removal that only a device signed counts too. */
 export const rootsOwedFor = (snap: Snapshot, person: string): readonly VaultEntry[] => owedTo(snap, person, null)?.vaults ?? [];
+
+/**
+ * The removed devices that have a key of what this person writes, by the accepted facts (spec 04 §6): one of their own for as long as a vault it had the root of owes the next one, whichever device removed it and
+ * makes that; and in a family with sync a child's, until the child's own keys and those of this person's vault that it was sent have moved on without it. Only then does a screen say that a device is removed.
+ */
+export function stillReading(snap: Snapshot, person: string): ReadonlySet<string> {
+  const { record } = snap.ledger, out = new Set(owedTo(snap, person, null)?.devices.map((d) => d.device) ?? []);
+  if (record.storage.mode !== 2) return out;
+  const children = new Set(record.children.map((c) => c.pubkey));
+  // The child's keys are moved by any parent the child has a link to, so all of them are asked; of the other vaults only this person's can be told here.
+  for (const g of record.guardians) for (const { entry, removed } of pendingRotations(snap, g.pubkey, () => true)) if (entry.pubkey === person || children.has(entry.pubkey)) for (const device of removed) out.add(device);
+  // Nobody moves the keys of a child without a link to any parent.
+  for (const child of record.children) {
+    const entry = record.vaults.find((v) => v.pubkey === child.pubkey), tier = entry?.tiers['own']; if (!entry || tier === undefined || child.links.some((l) => record.guardians.some((g) => g.pubkey === l.guardian))) continue;
+    const done = answered(snap, entry, tier); for (const [device, { person: whose }] of snap.ledger.devices) if (whose === child.pubkey && removedHere(snap.ledger, device) && !done.has(device)) out.add(device);
+  }
+  return out;
+}
 
 function owedTo(snap: Snapshot, person: string, me: string | null): OwedRoots | null {
   const { ledger } = snap, record = snap.records.at(-1);

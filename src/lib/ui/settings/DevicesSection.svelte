@@ -4,7 +4,7 @@
   import { chosenChildDevice } from '../../app/tier-rotation';
   import { LIST_DEVICE_FLOW, waitsForListing } from '../../app/list-device';
   import { DEVICE_REMOVAL_FLOW, removableDevices, unsignedForGood } from '../../app/device-removal';
-  import { rootsOwed } from '../../app/roots-after-restore';
+  import { rootsOwed, stillReading } from '../../app/roots-after-restore';
   import { getLocale } from '../../paraglide/runtime.js';
   import { devices, members, signetName } from '../../views';
   import type { MessageId } from '../t';
@@ -26,6 +26,7 @@
   import { countsAgain } from '../../app/removal-signature';
   import DevicesStatus from './DevicesStatus.svelte';
   import StillReads from './StillReads.svelte';
+  import { personal } from './personal-words';
   import { localSettingsState } from './local-state.svelte';
   import RemovedDeviceStatus from './RemovedDeviceStatus.svelte';
 
@@ -47,7 +48,9 @@
   const cuts = $derived(familyHost.cuts);
   /** What a child wrote on a device being removed couldn't be confirmed, so nothing is removed yet (02 §4). */
   const writingLost = (device: string): boolean => /^child-writing-/.test(familyHost.waitingFor(cutId(device))?.detail ?? '');
-  const done = $derived(familyHost.cutDone.map((c) => people.find((m) => m.pubkey === c)?.name ?? '').filter((n) => n !== ''));
+  // Removed, while a vault this person writes in is still on keys it has (04 §6): the screen says that it isn't finished, and never "Removed", until the new ones count.
+  const reading = $derived<ReadonlySet<string>>(live.value && profile && profile.role !== 'child' ? stillReading(live.value, profile.person) : new Set());
+  const done = $derived(familyHost.cutDone.flatMap((c) => people.find((m) => m.pubkey === c) ?? []).map((m) => ({ name: m.name, reads: [...reading].some((d) => live.value?.ledger.devices.get(d)?.person === m.pubkey) })));
   // Items a recovery cut from a retired device of this person (spec 15 §4): counted from the live snapshot, so the line follows a batch that arrives later. Done is kept on this device per
   // retired device and per count (holes.ts): it shows again only if that device's count grows. Nothing shows until what was dismissed has been read.
   let holesDone = $state.raw<HolesDone | null>(null);
@@ -162,15 +165,15 @@
         {/if}
       </div>
     {/each}
-    {#each done as name (name)}
-      <p role="status" class="ok">{t('devices.cut.done', { name })}</p>
+    {#each done as { name, reads } (name)}
+      {#if reads}<p role="status">{t('devices.cut.reads', { name })}</p>{:else}<p role="status" class="ok">{t('devices.cut.done', { name })}</p>{/if}
       <p><a href="/settings/this-device">{t('devices.cut.again', { name })}</a></p>
     {/each}
   </section>
 {/if}
 
 {#each removedHere as device (device)}
-  <RemovedDeviceStatus name={labelOf(device)} />
+  <RemovedDeviceStatus name={labelOf(device)} reads={reading.has(device)} />
   {@const npub = nameOf(device)}
   <p class="help">{npub === null ? t('devices.disconnectUnknown') : t('devices.disconnect', { npub })}</p>
 {/each}
@@ -207,7 +210,7 @@
                 {#if d.platform}<span class="row-meta">{d.platform === 'web' ? t('devices.platformWeb') : d.platform === 'android' ? t('devices.platformAndroid') : d.platform === 'desktop' ? t('devices.platformDesktop') : d.platform}</span>{/if}
               </span>
               <span class="row-meta">
-                {#if d.isThis}{t('devices.thisOne')}{:else if d.status === 'removed'}{t(unfinished.includes(d.device) ? 'devices.removedUnfinished' : 'devices.removed')}{/if}
+                {#if d.isThis}{t('devices.thisOne')}{:else if d.status === 'removed'}{t(unfinished.includes(d.device) || reading.has(d.device) ? 'devices.removedUnfinished' : 'devices.removed')}{/if}
               </span>
               {#if person.role === 'child'}
                 <span class="row-meta npub">{d.npub}</span>
@@ -224,7 +227,7 @@
                   unsigned={live.value.ledger.identityCuts(d.device, person.pubkey).length === 0} here={unfinished.includes(d.device)}
                   finish={finishable(d.device) ? 'here' : person.pubkey === profile.person ? 'elsewhere' : null} />
               {/if}
-              {#if stillReads.includes(d.device) && removing !== d.device}<StillReads snapshot={live.value} person={person.pubkey} me={profile.device} device={labelOf(d.device)} />{/if}
+              {#if stillReads.includes(d.device) && removing !== d.device}<StillReads snapshot={live.value} person={person.pubkey} me={profile.device} device={labelOf(d.device)} />{:else if d.status === 'removed' && reading.has(d.device)}<p class="help row-note" role="status">{t(personal('devices.stillReads.until', 'solo.devices.stillReads.until'), { device: d.label ?? t('devices.unnamed') })}</p>{/if}
               {#if !d.isThis && countsAgain(live.value, d.device) && !familyHost.deviceRemoval?.stay.some((one) => one.device === d.device)}<p class="problem row-note">{t('devices.countsAgain')}</p>{/if}
               {#if unconfirmed !== null}<p class="help row-note">{unconfirmed.pubkey === profile.person ? t('devices.unconfirmedYou') : t('devices.unconfirmed', { name: unconfirmed.name })}</p>{/if}
               {#if removing === d.device && familyHost.deviceRemoval}
