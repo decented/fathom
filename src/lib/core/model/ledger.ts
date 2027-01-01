@@ -79,14 +79,6 @@ export interface LedgerFact {
   root?: string;
 }
 
-/** The root under which what is accepted of an epoch was first written, where its id can stand for several; else null (spec 04 §6). No device writes below the `l` of its own `device` fact, so a root that came
- * later isn't the first, whoever names it and whenever. */
-export function firstRoot(ledger: Pick<Ledger, 'facts'>, tierId: string, epochId: string): string | null {
-  let first: LedgerFact | null = null;
-  for (const f of ledger.facts.values()) if (f.root !== undefined && f.tierId === tierId && f.epochId === epochId && (first === null || compareFacts(f, first) < 0)) first = f;
-  return first?.root ?? null;
-}
-
 /** A fact event held of a device, whatever became of it: what can be counted of what a removal cuts (spec 02 §2). */
 export interface HeldFact {
   id: string;

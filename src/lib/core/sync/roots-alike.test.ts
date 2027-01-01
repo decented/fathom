@@ -5,7 +5,7 @@ import { sealFact } from '../events/seal';
 import { rootFingerprint, epochId, newRoot, tierKey } from '../keys/vault';
 import { foldedConfigs } from '../keys/vault-configs';
 import { epochIndexName, epochKeyName, loadKeyRing, rootKeyName, storeRoot } from '../keys/keyring';
-import { firstRoot } from '../model/ledger';
+import { firstRoot } from '../model/first-root';
 import { OpeningScope } from '../opening';
 import { rebuild } from '../pipeline/rebuild';
 import { insecureSeededRng, memoryKeyStore } from '../ports';

@@ -36,7 +36,7 @@ import type { VaultEntry } from '../core/family/record';
 import { isPlainObject } from '../core/facts/content';
 import { parseVaultConfig } from '../core/keys/ring-metadata';
 import { rootsApart, rootsOnlyRead } from '../core/keys/roots-read';
-import { firstRoot } from '../core/model/ledger';
+import { firstRoot } from '../core/model/first-root';
 import { chooseEpochs, neverLeftOut } from '../core/sync/epoch-choice';
 import { removalNamedDevices, removedHere, signerOnlyDevices } from '../core/bindings/signer-only';
 import type { EpochHandoverCarried } from '../core/sync/epoch-handover';

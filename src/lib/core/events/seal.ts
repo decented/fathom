@@ -72,7 +72,7 @@ export function stillOpens(r: OpenResult, keyFor: KeyLookup): boolean {
   const { root } = r.fact, able = all.keys.filter(({ key }) => key.length === 32);
   return able.length === 1 ? root === undefined || root === able[0]!.root : root !== undefined && able.some((x) => x.root === root);
 }
-/** The one key for an epoch, for whoever can hold only one: that of the root what is accepted of it was first written under (`firstRoot`, model/ledger.ts), else the lookup's own. A copy. */
+/** The one key for an epoch, for whoever can hold only one: that of the root what is accepted of it was first written under (`firstRoot`, model/first-root.ts), else the lookup's own. A copy. */
 export function oneKey(keyFor: KeyLookup, tierId: string, epochId: string, root: string | null): Uint8Array | null {
   const first = root === null ? undefined : keyFor.all?.(tierId, epochId); if (!first) return keyFor(tierId, epochId);
   try { const found = first.keys.find((x) => x.root === root); return found ? found.key.slice() : keyFor(tierId, epochId); } finally { wipe(first); }

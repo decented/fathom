@@ -31,7 +31,8 @@ import { DEVICE_SETUP_META_PREFIX, isSealedMetaName, type MetaVault, openMetaVau
 import type { Clock, Held, IdentitySigner, KeyStore, Locks, Rng } from './ports';
 import { applyDeletions, liftBarrier } from './pipeline/deletion';
 import { admit, claimedIds, notWriter, type ReceiveResult } from './pipeline/receive';
-import { type ErasedFact, firstRoot } from './model/ledger';
+import { firstRoot } from './model/first-root';
+import type { ErasedFact } from './model/ledger';
 import { rebuild, reconcile, type Snapshot } from './pipeline/rebuild';
 import type { CloseChildOptions, CloseChildResult, RecoverOptions, RecoverResult, SelfBindResult } from './pipeline/recover';
 import { RESTORE_MARKER } from './pipeline/recovery-meta';

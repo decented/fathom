@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { SyncStatusState } from '../../app/sync-status';
-import { keyRefusalReason, laneMessages, networkMessage, queueBlockerMessage, relayHost, relayStateMessage, serverText, statusForProfile } from './sync-status';
+import { statusForProfile } from './status-for-profile';
+import { keyRefusalReason, laneMessages, networkMessage, queueBlockerMessage, relayHost, relayStateMessage, serverText } from './sync-status';
 import { keysAreOpen, SYNC_TRANSPORT_OFF } from '../../app/sync-status';
 
 const ready: SyncStatusState = {

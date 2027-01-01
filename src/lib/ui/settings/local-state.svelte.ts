@@ -2,7 +2,7 @@ import type { Snapshot } from '../../core';
 import type { LeftRelay, ProfileSession } from '../../app/runtime';
 import type { SyncStatusState } from '../../app/sync-status';
 import { shell } from '../shell/shell.svelte';
-import { statusForProfile } from './sync-status';
+import { statusForProfile } from './status-for-profile';
 
 /** Bind local-only observers to the actual open session, never the person-space switcher.
  * Ownership guards also hide the previous profile before Svelte runs effect cleanup.

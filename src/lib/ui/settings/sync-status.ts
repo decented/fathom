@@ -51,13 +51,6 @@ export function keyRefusalReason(note: string | null): { phrase: MessageId | nul
   return phrase ? { phrase, text: match![2]! } : { phrase: null, text: shown };
 }
 
-/** A shared family record ID alone cannot identify a profile's private local queue. */
-export function statusForProfile(status: SyncStatusState, owner: object | null, current: object | null, recordId: string | null): SyncStatusState {
-  if (!current) return { kind: 'closed' };
-  if (owner !== current || (status.kind === 'ready' && status.recordId !== recordId)) return { kind: 'loading' };
-  return status;
-}
-
 /** Spec 05 §6 network lease status for the sync panel. Says what this tab holds or waits for, never that a server has the data. */
 export function networkMessage(transport: SyncTransportStatus, readOnly: boolean): MessageId {
   switch (transport.network) {
