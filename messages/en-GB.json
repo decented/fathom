@@ -2304,7 +2304,7 @@
   "setup.restore.dateNewest": "This file doesn't say when it was made. The newest thing in it is from {date}.",
   "setup.restore.dateUnknown": "This file doesn't say when it was made.",
   "setup.restore.dateAfter": "Fathom looks on your relays for what was written after that. If sync has been turned off since, it finds only what was written until then; “Look for it now” in Settings, Sync, then finds out whether sync is on again. What your old device wrote after this backup, and nobody else has yet, may be hidden on every phone in your family. It stays stored.",
-  "setup.restore.dateDeviceOnly": "Anything written after that isn't in this file. The file says your family keeps its data on this device only, so Fathom doesn't look on any relay. If sync was turned on later, what was synced since is not looked for.",
+  "setup.restore.dateDeviceOnly": "Anything written after that isn't in this file. What you have deleted or made private since then comes back as it was. The file says your family keeps its data on this device only, so Fathom doesn't look on any relay. If sync was turned on later, what was synced since is not looked for.",
   "setup.restore.dateYes": "Restore it",
   "setup.restore.dateNo": "Stop",
   "setup.restore.problem.stopped": "You stopped, so nothing was restored.",
