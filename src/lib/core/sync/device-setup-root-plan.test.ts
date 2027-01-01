@@ -100,11 +100,13 @@ describe('private ordinary historical-root declaration proposal', () => {
 
   it('leaves no binding, config, counter or outbox prefix on actual ordinary atomic abort', async () => {
     const h = await harness(), before = await h.store.readAll(), meta = await Promise.all(Object.values(META).map(name => h.store.meta(name)));
+    const reads = () => [h.v.root, OLD].map(root => h.core.canReadEpoch(h.v.tiers.private!, epochId(1, root))), had = reads();
     h.store.hooks.beforeComplete = write => { if (write.events?.put?.some(event => event.authored)) throw Error('atomic abort'); };
     await expect(h.core.saveMany(h.requests())).rejects.toThrow('atomic abort');
     expect(await h.store.readAll()).toEqual(before); expect(await Promise.all(Object.values(META).map(name => h.store.meta(name)))).toEqual(meta);
     expect(h.core.snapshot()!.ledger.devices.has(h.target.pubkey)).toBe(false);
     expect(foldedConfigs(h.core.snapshot()!).has(h.v.vaultId)).toBe(false);
+    expect(reads()).toEqual(had);
   });
 
   it('gives additional proved history ordinary durability only through a real declaration, binding and cold reload', async () => {
