@@ -2426,7 +2426,7 @@
   "lock.rekey.back": "Back to Fathom",
   "restore.apart.title": "You won’t see each other’s entries",
   "restore.apart.managing": "Sync is off in your family. If you go on, you no longer see what {names} shared with you or set for the children, and {names} won’t see what you write or set from then on, and can’t save anything for the children.",
-  "restore.apart.other": "Sync is off in your family. If you go on, you no longer see what {names} shared with you or set for the children. What you share can still be seen there.",
+  "restore.apart.other": "Sync is off in your family. If you go on, you no longer see what {names} shared with you or set for the children.",
   "restore.apart.back": "Nothing of it is deleted. It comes back once the managing guardian has turned sync on, and the others have opened their own Fathom and pressed “Look for it now” in Settings, Sync. What couldn’t be saved meanwhile has to be entered again. Until then, {names} shouldn’t restore a backup or reset a forgotten PIN where their Fathom still works: then none of you would see the others’ entries.",
   "restore.apart.yes": "Go on all the same",
   "restore.finishing.running": "Finishing your restore. You can't save or change anything here until it is done.",
