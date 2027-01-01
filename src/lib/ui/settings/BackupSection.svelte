@@ -67,6 +67,7 @@
     <p class="notice">{t('backup.childNote')}</p>
   {:else}
     <h3>{t('backup.exportTitle')}</h3>
+    <p>{t('backup.noFile')}</p>
     <ExportPanel onsaved={() => void backup.refresh()} />
     <h3>{t('backup.restoreTitle')}</h3>
     <p>{t('backup.restoreHelp')}</p>

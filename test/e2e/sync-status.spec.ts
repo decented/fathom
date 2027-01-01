@@ -168,7 +168,7 @@ test('mode1 keeps export advice and recent batch timing while child profiles kee
   await addChildWithProfile(page, { name: 'Sam', birth: '2016-04' });
   await writeEntry(page, { title: 'Recent local work', text: 'Unconfirmed work after a recent valid batch.' });
   await openSection(page, 'storage'); await expect(page.getByText('This device only', { exact: true })).toBeVisible();
-  await expect(page.getByText('Turn on sync to use Fathom on more than one device. Until then, make an export from Backup to keep a copy elsewhere.', { exact: true })).toBeVisible();
+  await expect(page.getByText('Turn on sync to use Fathom on more than one device. Make an export from Backup as well: if you lose your only device, sync alone doesn’t bring back what you wrote.', { exact: true })).toBeVisible();
   await openSection(page, 'sync');
   await expect(page.getByRole('button', { name: 'Sync now', exact: true })).toHaveCount(0);
   await expect(page.getByText(/^The next batch is due /)).toBeVisible(); await expect(page.getByText('A batch is due now.', { exact: true })).toHaveCount(0);

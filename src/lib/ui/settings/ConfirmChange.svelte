@@ -54,6 +54,7 @@
         <p>{t(solo ? 'solo.storage.confirm.offLook' : 'storage.confirm.offLook')}</p>
       {:else}
         <p>{request.from === 2 ? t('storage.confirm.changeBody') : t(solo ? 'solo.storage.confirm.onBody' : 'storage.confirm.onBody')}</p>
+        {#if request.from !== 2}<p>{t('backup.noFile')}</p>{/if}
         {#if request.again}<p>{t(solo ? 'solo.storage.confirm.onLook' : 'storage.confirm.onLook')}</p>{/if}
         <p>{t('storage.confirm.relays')}</p>
         <ul class="plain">{#each request.relays as relay (relay)}<li><code dir="ltr">{relay}</code></li>{/each}</ul>

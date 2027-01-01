@@ -101,7 +101,7 @@ Profile-picker names and colours are device-local caches, refreshed from accepte
 
 First run on the first device (15 §2):
 1. Sign in (§2). The storage mode starts as **this device only** (05 §1).
-2. Fathom checks whether this person already has a vault (04 §3). In mode 1 on a fresh install there is nothing to check against, so Fathom also asks plainly: "Have you used Fathom before? If so, restore from your export file or connect to your family's relays first." Only a definite "no" leads on.
+2. Fathom checks whether this person already has a vault (04 §3). In mode 1 on a fresh install there is nothing to check against, so Fathom also asks plainly: "Have you used Fathom before? If so, restore from your export file first." Fathom can't set up a new device from the relays alone, so it never offers them as a way back; it says so when sync is turned on and beside the export. Only a definite "no" leads on.
 3. Choose a style (13 §3). "Is this just for you, or for a family?" A family of one needs nothing more.
 4. Fathom creates the person's vault, then writes the family record (version 1).
 
