@@ -187,7 +187,7 @@
       {:else if phase.failure.reason === 'own-device'}
         {@const { device, label, children, hidden, unread } = phase.failure}
         <p role="status">{t('lock.rekey.stay')}</p>
-        {#key device}<OwnDeviceAsk {label} {children} {hidden} {unread} busy={flow.busy} gone={() => void flow.goneDevice(device, hidden)} />{/key}
+        {#key device}<OwnDeviceAsk {label} {children} {hidden} {unread} busy={flow.busy} gone={() => void flow.goneDevice(device, hidden, unread !== undefined)} />{/key}
       {:else if phase.failure.reason === 'relays'}
         {@const { relays, part } = phase.failure}
         <p role="status">{t(relays.every((r) => r === 'inbox') ? 'lock.rekey.relaysInbox' : part ? 'lock.rekey.relaysPart' : 'lock.rekey.relays', { relays: relays.join(', ') })}</p>

@@ -178,7 +178,7 @@ export interface RekeyOptions {
   childAnswer?: { device: string; remove: boolean; /** As the question said (`hidden`). */ hidden?: number };
   /** The person's yes to the `own-device` question: they no longer have this device of theirs, and it is removed with the old one (spec 02 §2). `hidden`: how many items the question said would be hidden; where it is
    * more by now, it is asked again. Kept with the progress. */
-  goneDevice?: { device: string; hidden?: number };
+  goneDevice?: { device: string; hidden?: number; /** The question named relays that weren't read. */ unread?: true };
   /** The person's yes to going on without these relays, as the `relays` question named them (spec 02 §2). Kept with the progress; another one is asked about again. */
   acceptUnread?: readonly string[];
   /** The person's yes to going on without this root of their own vault, as the `keys` question named it (spec 02 §2, 04 §6). Kept with the progress; another root is asked about again. */
@@ -984,9 +984,8 @@ async function stepRecovering(c: Ctx): Promise<void> {
   if (listed.length > 0 && removed) return refused(c, 'removed-here');
   const next = listed.find((d) => !agreed.includes(d) || lost(d) > toldHidden(d));
   if (next !== undefined) {
-    // What would show that this device was removed can be on the relays alone.
-    if (c.blind) return refused(c, 'other-unread');
-    if (c.opts.goneDevice?.device === next && lost(next) <= (c.opts.goneDevice.hidden ?? 0)) { await move(c, { step: 'recovering', gone: [...new Set([...agreed, next])], ...told([next]) }); return stepRecovering(c); }
+    // What would show that this device was removed can be on the relays alone: where none was read, only a yes to the question that says so counts.
+    if (c.opts.goneDevice?.device === next && (!c.blind || unread.length === 0 || c.opts.goneDevice.unread === true) && lost(next) <= (c.opts.goneDevice.hidden ?? 0)) { await move(c, { step: 'recovering', gone: [...new Set([...agreed, next])], ...told([next]) }); return stepRecovering(c); }
     const record = before!.records.at(-1)!, theirs = new Set((record.storage.mode === 2 ? [] : childDevicesBoundBy(before, [next], here)).map((d) => before!.ledger.devices.get(d)!.person)), hidden = lost(next);
     return halt({ ok: false, reason: 'own-device', step: c.p.step, device: next, label: addedAs(before!, person, next), children: record.children.filter((k) => theirs.has(k.pubkey) && k.links.some((l) => l.guardian === person)).map((k) => k.name), ...(hidden > 0 ? { hidden } : {}), ...(unread.length > 0 ? { unread } : {}) });
   }

@@ -2368,7 +2368,6 @@
   "lock.rekey.removedUse": "This device was removed from your family. If you use “{device}” now, go on there instead. A yes here removes it, and what was written on it and isn’t confirmed yet will be hidden.",
   "lock.rekey.removedUseAny": "This device was removed from your family. If you use one of the devices named as added for you now, go on there instead. A yes here removes them all, and what was written on them and isn’t confirmed yet will be hidden.",
   "lock.rekey.removedYes": "Yes, remove and go on",
-  "lock.rekey.otherUnread": "Your family record lists another device of yours. Fathom couldn’t read any of your relays, so it can’t tell whether this device has been removed, and it doesn’t go on. None of your devices has been changed yet. Try again once you’re online.",
   "lock.rekey.relays": "Fathom hasn’t finished reading what your family sent to: {relays}. Nothing is lost by waiting, and none of your devices has been changed yet.",
   "lock.rekey.relaysPart": "Fathom has read all it can get from: {relays}. It can’t get everything that was saved in one go there, so some of it may be missing. None of your devices has been changed yet.",
   "lock.rekey.relaysInbox": "Fathom hasn’t finished opening the messages sent to you in Signet, which may hold changes to your family. Nothing is lost by waiting, and none of your devices has been changed yet.",

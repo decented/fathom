@@ -20,7 +20,7 @@ async function answer(run: Run, a: { own?: (device: string) => boolean; child?: 
   for (let r = await run(first), n = 0; ; n++) {
     if (r.ok || n > 20) return { asked, end: r };
     asked.push(r);
-    if (r.reason === 'own-device' && a.own?.(r.device)) r = await run({ goneDevice: { device: r.device } });
+    if (r.reason === 'own-device' && a.own?.(r.device)) r = await run({ goneDevice: { device: r.device, ...(r.unread ? { unread: true as const } : {}) } });
     else if (r.reason === 'child-device' && a.child) r = await run({ childAnswer: { device: r.device, remove: a.child(r.device) } });
     else if (r.reason === 'relays' && a.unread) r = await run({ acceptUnread: r.relays });
     else if (r.reason === 'stay-removed') r = await run({ acceptStay: { devices: [...r.stay, ...(r.added ?? []), ...(r.kids?.named ?? [])].map((d) => d.device), hidden: r.hidden } });
@@ -88,15 +88,19 @@ describe('a new sign-in on a phone whose PIN is forgotten', { timeout: 900_000 }
     expect([dad, p as unknown as Phone].map((x) => ALL.map((n) => shows(x, n)))).toEqual([ALL.map(() => true), ALL.map(() => true)]);
   });
 
-  it('says so first where no relay answers: nothing is signed, another device of theirs can\'t be removed, and the question about the child\'s phone says that what was written since is hidden', async () => {
-    const { run, relay, w, ports, dad } = await writes('no relay answers'); relay.opens = false;
+  it('says so first where no relay answers: nothing is signed, each question about another device says what couldn\'t be read, a yes from before that doesn\'t count, and then it finishes', async () => {
+    const { run, relay, w, ports, dad, phone } = await writes('no relay answers'); relay.opens = false;
     const r = await run(); expect(r).toMatchObject({ ok: false, reason: 'relays', relays: [expect.stringContaining('relay.example')] });
     expect(await canCancelRekey(ports, (await findRekey(w.db, 'a'.repeat(32)))!.id)).toBe(true);
-    const { end } = await answer(run, { unread: true, own: () => true, child: (d) => d === sams() });
-    // The phone could have been removed meanwhile, and nothing here would show it.
-    expect(end).toMatchObject({ ok: false, reason: 'refused', detail: 'other-unread' }); expect([f.laptop.pubkey, f.tablet.pubkey].map((d) => takes(dad, d))).toEqual(['live', 'live']);
-    // Trying again once the relay answers reads it all, and then it asks.
-    relay.opens = true; expect(reason(await run())).toBe('own-device');
+    // The phone could have been removed meanwhile, and nothing here would show it: the question says so, and a yes to one that didn't say it is no answer.
+    const asks = await run({ acceptUnread: r.ok || r.reason !== 'relays' ? [] : r.relays }); expect(asks).toMatchObject({ ok: false, reason: 'own-device', step: 'recovering', unread: [expect.stringContaining('relay.example')] });
+    if (asks.ok || asks.reason !== 'own-device') return; expect(await run({ goneDevice: { device: asks.device } })).toEqual(asks);
+    expect(w.guardianSigner.requests.filter((q) => q.method === 'sign_event')).toEqual([]); expect(await canCancelRekey(ports, (await findRekey(w.db, 'a'.repeat(32)))!.id)).toBe(true); expect([f.laptop.pubkey, f.tablet.pubkey].map((d) => takes(dad, d))).toEqual(['live', 'live']);
+    const { asked, end } = await answer(run, { own: () => true, child: (d) => d === sams() }); if (!end.ok) throw new Error(JSON.stringify(end));
+    expect(asked.filter((x) => x.reason === 'own-device').map((x) => [x.device, x.unread?.length])).toEqual(expect.arrayContaining([f.laptop.pubkey, f.tablet.pubkey].map((d) => [d, 1]))); expect(asked.find((x) => x.reason === 'child-device' && x.device === sams())).toMatchObject({ unread: true });
+    relay.opens = true; const p = phone(end.profile.id); await p.open(); const gone = [f.laptop.pubkey, f.tablet.pubkey, sams()];
+    await until(() => gone.every((d) => takes(dad, d) === 'removed')); expect([...gone, p.key.pubkey].map((d) => takes(dad, d))).toEqual(['removed', 'removed', 'removed', 'live']);
+    await save(p as unknown as Phone, f.mum.pubkey, 41); expect(await until(() => shows(dad, 41))).toBe(true);
   });
 
   it('and where those are the only devices that go, says at that question what would be hidden', async () => {

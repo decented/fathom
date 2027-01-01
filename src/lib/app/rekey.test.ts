@@ -2274,13 +2274,13 @@ describe('the record lists the new device and a second re-key removes the previo
   });
 
   // It asks about that device once the relays were read (spec 02 §2 "Another device", rekey-reads-relays.test.ts). Here none can be, and what would show that this device was removed itself can be there.
-  it('where no relay can be read, says so first, and doesn\'t go on while the record lists another live device of the person, whatever is answered; nothing is stored, and the re-key can be cancelled', async () => {
+  it('where no relay can be read, says so first, then asks about another live device of the person that the record lists and says that this couldn\'t be checked; until that is answered nothing is stored, and the re-key can be cancelled', async () => {
     const w = familyWorld();
     // Its own phone had set it up, so it counts here; one more that isn't listed changes nothing.
     const other = newDeviceKey(insecureSeededRng('another live device')), d = await lockedDad(w, 2, { extraLive: other.pubkey, added: [other, newDeviceKey(insecureSeededRng('unlisted'))] });
     const p = d.ports();
     expect(await rekeyProfile(d.old, p, opts(p.uris))).toEqual({ ok: false, reason: 'relays', step: 'recovering', relays: [RELAY] });
-    for (const more of [{ acceptUnread: [RELAY] }, { goneDevice: { device: other.pubkey } }]) expect(await rekeyProfile(d.old, p, { ...opts(p.uris), ...more })).toEqual({ ok: false, reason: 'refused', step: 'recovering', detail: 'other-unread' });
+    for (const more of [{ acceptUnread: [RELAY] }, { goneDevice: { device: other.pubkey } }]) expect(await rekeyProfile(d.old, p, { ...opts(p.uris), ...more })).toMatchObject({ ok: false, reason: 'own-device', step: 'recovering', device: other.pubkey, unread: [RELAY] });
     const row = (await findRekey(w.db, d.old.id))!;
     expect(await canCancelRekey(p, row.id)).toBe(true);
     expect(await cancelRekey(p, row.id)).toMatchObject({ ok: true });

@@ -47,3 +47,7 @@ it('says whose device can\'t be seen yet, offers to try again, to go on and to g
   await rekeyFlow.begin(); const html = shown(); expect(html).toContain('anything written for Sam, Ada.'); for (const press of ['Try again', 'Go on without it', 'Give this attempt up']) expect(html.split(`${press}</button>`)).toHaveLength(2);
   await rekeyFlow.goOnUnseen([child]); expect(rekey.given.map((g) => (g as { acceptUnseen?: string[] }).acceptUnseen)).toEqual([undefined, [child]]);
 });
+it('hands on that the question named relays that weren\'t read', async () => {
+  rekey.given.length = 0; const e = 'e'.repeat(64); rekey.answers.push({ ok: false, reason: 'waiting', step: 'recovering' });
+  await rekeyFlow.goneDevice(e, 0, true); expect(rekey.given.map((g) => g['goneDevice'])).toEqual([{ device: e, unread: true }]);
+});

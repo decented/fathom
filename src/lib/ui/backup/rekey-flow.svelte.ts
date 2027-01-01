@@ -153,8 +153,8 @@ class RekeyFlow {
   }
 
   /** The yes to the `own-device` question (spec 02 §2): the person no longer has that device of theirs. */
-  goneDevice(device: string, hidden = 0): Promise<void> {
-    return this.go(this.finishing, false, this.answered, { goneDevice: { device, ...(hidden > 0 ? { hidden } : {}) } });
+  goneDevice(device: string, hidden = 0, unread = false): Promise<void> {
+    return this.go(this.finishing, false, this.answered, { goneDevice: { device, ...(hidden > 0 ? { hidden } : {}), ...(unread ? { unread: true as const } : {}) } });
   }
 
   /** The yes to going on without the relays the `relays` question named (spec 02 §2). */

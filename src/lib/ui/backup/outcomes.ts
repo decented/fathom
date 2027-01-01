@@ -130,8 +130,6 @@ export function rekeyProblem(r: RekeyFailure): { id: MessageId; anyway: boolean;
           return r.step === 'cleaning' ? { id: 'lock.rekey.changed', anyway: true, cancellable: false } : plain('lock.rekey.changedEarly', true);
         case 'removed-here':
           return plain('lock.rekey.removedHere', true);
-        case 'other-unread':
-          return plain('lock.rekey.otherUnread', true);
         case 'signer-refused':
           return plain('lock.rekey.signerRefused');
         default: {
