@@ -2373,6 +2373,8 @@
   "lock.rekey.relaysPart": "Fathom has read all it can get from: {relays}. It can’t get everything that was saved in one go there, so some of it may be missing. None of your devices has been changed yet.",
   "lock.rekey.relaysInbox": "Fathom hasn’t finished opening the messages sent to you in Signet, which may hold changes to your family. Nothing is lost by waiting, and none of your devices has been changed yet.",
   "lock.rekey.relaysWarning": "If you go on without it and a device is removed, what was written on that device after this profile was last open here can be hidden for your whole family, for good.",
+  "lock.rekey.keys": "The newest keys of your own diary aren’t here, nor on any relay Fathom could read, and no device in use has shown that it has them. If they may still arrive, try again later. None of your devices has been changed yet.",
+  "lock.rekey.keysWarning": "Go on without them? What was written with them, if anything, stays hidden here.",
   "lock.rekey.signerRefused": "Signet refused a request. Check that “Allow always” is on for Fathom, then try again.",
   "recover.final.cutMismatch": "Your Signet changed what Fathom asked it to sign, so the old device cannot be closed safely. Nothing is lost. Try again when you are ready.",
   "recover.final.childTier": "This device does not hold the key to one of your children's data, so it cannot close that child's old device. Nothing is lost.",

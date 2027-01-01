@@ -32,6 +32,7 @@ import {
   rootFingerprint,
   rootKeyName,
   settleRestoredBlob,
+  type Snapshot,
   type Store,
   toHex,
   verifySignedEvent,
@@ -43,7 +44,7 @@ import type { StaysRemovedList } from './confirm';
 import { signStaying, stayingRemoved } from './stays-removed';
 import { type ChildProfileProgress, profileOf, readChildProfileProgress, Stop, signAndSaveVersion, unlistedChildProfile, vaultFor, writeChildProfileProgress } from './child-profile';
 import { CHUNK_BYTES, publishOwn, replayState, takeFor, replayTo } from './exchange';
-import { addedAs, kidsNamed, namedKid, otherLiveDevices, readBeforeCut, readRecoverNote, UNLISTED_NAMED } from './backup';
+import { addedAs, kidsNamed, namedKid, nobodysRoot, otherLiveDevices, readBeforeCut, readRecoverNote, rootLookedFor, UNLISTED_NAMED } from './backup';
 import { removalNamedDevices } from '../core/bindings/signer-only';
 import { cannotKeep } from './child-writing';
 import { type KidsNamed, readRestoreWait } from './restore-wait';
@@ -59,6 +60,7 @@ import { createProfile, type ProfileRow, recordRole, removeProfile, updateProfil
 import { acceptedRecordChain } from './records';
 import { RECONNECT_MS } from './runtime';
 import type { RuntimePorts, SessionHost, SessionKeyStore, SessionSigner } from './runtime-ports';
+import { nextRootFirst } from './roots-after-restore';
 import { createSignerLane, type LaneProxy } from './signer-lane';
 import { REKEY_STEPS, type RekeyProgress, type RekeyStep, type SkippedChild, type SkippedWhy, findRekey, rekeyOf } from './rekey-state';
 
@@ -179,6 +181,8 @@ export interface RekeyOptions {
   goneDevice?: { device: string; hidden?: number };
   /** The person's yes to going on without these relays, as the `relays` question named them (spec 02 §2). Kept with the progress; another one is asked about again. */
   acceptUnread?: readonly string[];
+  /** The person's yes to going on without this root of their own vault, as the `keys` question named it (spec 02 §2, 04 §6). Kept with the progress; another root is asked about again. */
+  acceptKeys?: string;
 }
 
 export interface UnescrowedChild {
@@ -232,6 +236,9 @@ export type RekeyResult =
   /** Nothing is signed yet. These relays couldn't be read to the end (`inbox`: the messages to the person's identity; `part`: they gave all they can, and not everything), so what was written elsewhere since this profile was last open
    * may be hidden by what comes next. The person tries again, or goes on with `acceptUnread` (spec 02 §2). */
   | { ok: false; reason: 'relays'; step: RekeyStep; relays: string[]; part?: true }
+  /** Nothing is signed yet. The newest root of the person's own vault, `root`, isn't here, the relays and the messages to them have been read, and no device in use has shown that it has it (04 §6 "A root nobody
+   * stands behind"). The person tries again, or goes on without it with `acceptKeys` (spec 02 §2). */
+  | { ok: false; reason: 'keys'; step: RekeyStep; root: string }
   /** The signer is not this profile's person (spec 15 §4: the same person). The new keys are gone; the person disconnects the new key in My Signet. */
   | { ok: false; reason: 'different-identity'; disconnect: Disconnect }
   | { ok: false; reason: 'pairing-failed'; error: PairingErrorName }
@@ -639,6 +646,7 @@ async function ensureOpen(c: Ctx, lane: ReturnType<typeof createSignerLane>): Pr
 }
 
 const F = (c: Ctx): Fathom => c.fathom!;
+const hostOf = (c: Ctx): SessionHost => ({ profile: c.row, fathom: () => F(c), store: c.store!, keyStore: c.kc, device: c.device, signer: c.proxy! });
 const waiting = (c: Ctx): never => halt({ ok: false, reason: 'waiting', step: c.p.step });
 const refused = (c: Ctx, detail: string): never => halt({ ok: false, reason: 'refused', step: c.p.step, detail });
 
@@ -701,19 +709,27 @@ async function importGap(c: Ctx, contents: ExportContents<BlobEntries> | null): 
   const have = new Set(chain.map((e) => e.id));
   for (const id of (await sealedRecordIds(store, c.kc)) ?? []) have.add(id);
   if ((c.p.recordVersions ?? []).some((id) => !have.has(id))) return 'incomplete-record-chain';
-  // spec 04 §3: the person holds the root of their own vault and, as a guardian, of each child's vault (the roots arrive as locks to the identity, opened by `restore`).
-  // Of a version that only a relay brought, a root can still be on its way: the new profile waits for it once it is open, as a restored one does.
+  // With relays a root that isn't here can be in a message that waits there, so it is looked for after they are read (`stepRecovering`, before the first signature).
+  if (c.p.step === 'importing' && snap.records.at(-1)!.storage.mode === 2) return null;
+  return await rootGap(c, snap) ? 'missing-root' : null;
+}
+
+/**
+ * Whether a root isn't here that the record says the person holds (spec 04 §3): of their own vault and, as a guardian, of each child's (the roots arrive as locks to the identity, opened by `restore`). One of their own
+ * vault that they agreed to go on without is none (spec 02 §2 "A root nobody has"). Of a version that only a relay brought, a root can still be on its way: the new profile waits for it once it is open, as a restored one does.
+ */
+async function rootGap(c: Ctx, snap: Snapshot): Promise<boolean> {
   const record = snap.records.find((r) => r.eventId === c.p.imported) ?? snap.records[snap.records.length - 1]!;
   const guardian = recordRole(record, c.row.person) === 'guardian';
   const children = new Set(record.children.map((x) => x.pubkey));
   for (const v of record.vaults) {
-    if (v.pubkey !== c.row.person && !(guardian && children.has(v.pubkey))) continue;
+    if (v.pubkey !== c.row.person && !(guardian && children.has(v.pubkey)) || v.pubkey === c.row.person && v.rootFp === c.p.keys) continue;
     const bytes = await c.kc.get(rootKeyName(v.vaultId, v.rootFp));
     const whole = bytes !== null && bytes.length === 32 && rootFingerprint(toHex(bytes)) === v.rootFp;
     bytes?.fill(0);
-    if (!whole) return 'missing-root';
+    if (!whole) return true;
   }
-  return null;
+  return false;
 }
 
 /** The record versions in a store's sealed `records` (the accepted chain, byte for byte, spec 05 §4), as event ids; null when there is none or it will not open. */
@@ -907,20 +923,20 @@ async function readFirst(c: Ctx): Promise<string[]> {
   const person = c.row.person, snap = F(c).snapshot(), clock = c.ports.clock;
   if (snap?.records.at(-1)?.storage.mode !== 2 || snap.ledger.devices.get(c.device.pubkey)?.person === person || c.moves >= MOVES) return c.unread;
   const reading = (c.reading ??= readRelays({ fathom: F(c), keyStore: c.kc, device: c.device.pubkey, connected: () => c.signer !== null }, c.ports)), begun = clock.nowSeconds();
-  const host = { profile: c.row, fathom: () => F(c), store: c.store!, device: c.device };
   for (;;) {
     if (c.signal.aborted) return waiting(c);
     const without = c.p.without ?? [], sec = reading.able() ? clock.nowSeconds() - begun : Infinity;
     // One the person agreed to go on without gets a pass all the same: it may answer by now.
     if (without.length > 0 && reading.passes() === 0 && sec < READ_WITHIN_SEC) { await ask(c, reading.next()); continue; }
     // What is missing is counted for each device where it is asked about, not here.
-    const wait = await readBeforeCut({ restoreReading: () => reading.now() }, host, c.ports, { from: c.p.oldDevice, label: '', platform: '', without, missing: Number.MAX_SAFE_INTEGER, unsure: true, ...(c.p.gone ? { gone: c.p.gone } : {}) }, { sec, passes: reading.passes() });
+    const wait = await readBeforeCut({ restoreReading: () => reading.now() }, hostOf(c), c.ports, { from: c.p.oldDevice, label: '', platform: '', without, missing: Number.MAX_SAFE_INTEGER, unsure: true, ...(c.p.gone ? { gone: c.p.gone } : {}) }, { sec, passes: reading.passes() });
     if (wait?.status === 'waiting') { await ask(c, reading.next()); continue; }
     const found = wait?.status === 'refused' ? readRestoreWait(wait.detail) : null, relays = found?.kind === 'relays' ? found.relays : [];
     if (relays.length > 0) {
       if (relays.every((x) => c.opts.acceptUnread?.includes(x))) { await move(c, { step: 'recovering', without: [...new Set([...without, ...relays])] }); continue; }
       const at = F(c).snapshot()!, mine = [c.p.oldDevice, ...(c.p.restoreFrom !== undefined ? [c.p.restoreFrom] : [])], here = new Set((await c.ports.db.profiles()).map((p) => p.device));
-      if (mine.length > 1 || otherLiveDevices(at, person, [...mine, c.device.pubkey]).length > 0 || childDevicesBoundBy(at, mine, here).length > 0) return halt({ ok: false, reason: 'relays', step: c.p.step, relays, ...(found?.kind === 'relays' && found.part ? { part: true as const } : {}) });
+      // A root of their own vault that isn't here may be on that relay, and it isn't asked about before the person has agreed to do without it.
+      if (mine.length > 1 || otherLiveDevices(at, person, [...mine, c.device.pubkey]).length > 0 || childDevicesBoundBy(at, mine, here).length > 0 || await nobodysRoot(hostOf(c), at, [...mine, ...(c.p.gone ?? [])]) !== null) return halt({ ok: false, reason: 'relays', step: c.p.step, relays, ...(found?.kind === 'relays' && found.part ? { part: true as const } : {}) });
     }
     const through = reading.now()?.through ?? [];
     c.blind = through.length === 0;
@@ -970,6 +986,7 @@ async function stepRecovering(c: Ctx): Promise<void> {
   const unsure = others.map((d) => d.device).filter((d) => !listed.includes(d)), gone = [...new Set([...(c.p.added ?? []), ...unsure])], leaving = [...new Set([...own, ...agreed.filter(bound), ...gone.filter(bound)])];
   // spec 02 §2: with relays a child's device can be the child's own phone, so the person is asked about each. What they said in a restore this re-key takes over stands.
   const noted = c.p.restoreFrom === undefined ? null : readRecoverNote(await c.ports.db.setting(restoreRecoverKey(c.id))), said = noted === 'corrupt' ? null : noted;
+  if (said?.keys !== undefined && c.p.keys === undefined) await move(c, { step: 'recovering', keys: said.keys });
   let kidsKept = [...new Set([...(said?.kidsKept ?? []), ...(c.p.kidsKept ?? [])])], kidsGone = [...new Set([...(said?.kidsGone ?? []), ...(c.p.kidsGone ?? [])])];
   const relays = before?.records.at(-1)?.storage.mode === 2, left = () => (before === null ? null : childrenLeft(before, person, leaving, here, { kept: kidsKept, gone: kidsGone.filter((d) => !relays || lost(d) <= toldHidden(d)) }, UNLISTED_NAMED));
   let kids = left();
@@ -1007,9 +1024,19 @@ async function stepRecovering(c: Ctx): Promise<void> {
     }
     kidsGone = [...new Set([...kidsGone, ...tell])];
     if (warn || JSON.stringify([now.stay, now.hidden, gone, kidsGone]) !== JSON.stringify([c.p.stay ?? [], c.p.hidden ?? 0, c.p.added ?? [], c.p.kidsGone ?? []])) await move(c, { step: 'recovering', stay: now.stay, hidden: now.hidden, ...(gone.length > 0 ? { added: gone } : {}), ...(kidsGone.length > 0 ? { kidsGone } : {}), ...told([...fresh, ...tell]), ...(warn ? { removedSaid: true as const } : {}) });
+    // spec 02 §2 "A root nobody has": by now it is known which of the person's devices go, so none that may have that root is left. Asked as a restore asks it, and before the first signature.
+    const none = await nobodysRoot(hostOf(c), before, leaving);
+    if (none !== null && none.root !== c.p.keys && rootLookedFor(c.reading?.now() ?? null, new Set(c.p.without ?? []))) {
+      if (c.opts.acceptKeys !== none.root) return halt({ ok: false, reason: 'keys', step: c.p.step, root: none.root });
+      await move(c, { step: 'recovering', keys: none.root });
+    }
+    // The old profile goes only where every other root is here (spec 15 §4), and from the first signature on there is no way back to it.
+    if (await rootGap(c, before)) return refused(c, 'missing-root');
     await unsigned(false);
   }
-  let r = await ask(c, F(c).recover(c.proxy!, { ...args, ...(c.p.stay && c.p.stay.length > 0 ? { stay: c.p.stay.map((d) => d.device) } : {}) }));
+  // Worked out anew each time, as in a restore: the root can have come, or a device in use can have shown that it has it.
+  const agreedRoot = c.p.keys, none = agreedRoot === undefined ? null : await nobodysRoot(hostOf(c), F(c).snapshot()!, leaving), under = none?.root === agreedRoot ? none?.under : undefined;
+  let r = await ask(c, F(c).recover(c.proxy!, { ...args, ...(c.p.stay && c.p.stay.length > 0 ? { stay: c.p.stay.map((d) => d.device) } : {}), ...(under === undefined ? {} : { under }) }));
   // A restored profile that had never bound, with no other device listed or named: this is the person's first device (02 §2 case 1), which binds itself.
   if (!r.ok && r.reason === 'nothing-to-recover' && c.p.restoreFrom !== undefined) {
     const s = await ask(c, F(c).selfBind({ label: args.label, platform: args.platform }));
@@ -1024,7 +1051,7 @@ async function stepRecovering(c: Ctx): Promise<void> {
     if (r.willCut !== undefined && r.willCut.length > 0 && c.p.willCut === undefined) await move(c, { step: 'recovering', willCut: r.willCut });
     // This device can save in the vaults now, so those removals are stored where every phone can read them.
     await unsigned(true);
-    await listNewDevice(c, replacedKeys(c, snap));
+    await listNewDevice(c, replacedKeys(c, snap), agreedRoot !== undefined);
     // The recovery a restore had left to do is done by this one: its note is not needed any more.
     if (c.p.restoreFrom !== undefined) await c.ports.db.putSetting(restoreRecoverKey(c.id), null);
     return;
@@ -1052,7 +1079,7 @@ async function stepRecovering(c: Ctx): Promise<void> {
  * recovery; the recovery itself is the confirmation. Any other member's new device is listed by the managing guardian's profile (list-device.ts). The signed template is
  * kept sealed in the new KeyStore before the signer is asked, so a stop in between signs the same event.
  */
-async function listNewDevice(c: Ctx, keep: readonly string[]): Promise<void> {
+async function listNewDevice(c: Ctx, keep: readonly string[], rootFirst: boolean): Promise<void> {
   const person = c.row.person;
   const record = F(c).snapshot()?.records.at(-1);
   if (!record) return refused(c, 'no-family-record');
@@ -1061,8 +1088,11 @@ async function listNewDevice(c: Ctx, keep: readonly string[]): Promise<void> {
     await c.kc.delete(REKEY_LIST_NAME);
     return;
   }
+  const host = hostOf(c);
+  // That version is written in this person's own vault: where its newest root is one they went on without, the next one comes first, as in a restore (spec 02 §2).
+  const first = rootFirst ? await ask(c, nextRootFirst(host, { clock: c.ports.clock, rng: c.ports.rng, ...(c.ports.onError ? { onError: c.ports.onError } : {}) }, c.signal)) : null;
+  if (first !== null) return first.status === 'refused' ? refused(c, first.detail ?? 'refused') : waiting(c);
   const slot = await sealedSlot(c.kc, REKEY_LIST_NAME);
-  const host: SessionHost = { profile: c.row, fathom: () => F(c), store: c.store!, keyStore: c.kc, device: c.device, signer: c.proxy! };
   try {
     await signAndSaveVersion(host, c.ports, c.signal, slot, (prev, rec) => listingContent(prev, rec, person, c.device.pubkey, keep), 'rekey-list');
   } catch (e) {

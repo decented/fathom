@@ -5,7 +5,7 @@ import OwnDeviceAsk from './OwnDeviceAsk.svelte';
 // Spec 02 §2 "Another device": what a new sign-in says of another device of the person's, of relays it couldn't read, and of a phone that was removed itself. The real flow and screen, with the re-key stood in for.
 const rekey = vi.hoisted(() => ({ given: [] as Record<string, unknown>[], answers: [] as unknown[], cancellable: true }));
 vi.mock('$app/state', () => ({ page: { url: new URL('http://localhost/setup/forgotten?profile=p1') } }));
-vi.mock('../../app/rekey', () => ({ rekeyProfile: async (_p: unknown, _ports: unknown, { goneDevice, childAnswer, acceptUnread, acceptStay }: Record<string, unknown>) => { rekey.given.push(JSON.parse(JSON.stringify({ goneDevice, childAnswer, acceptUnread, acceptStay })) as Record<string, unknown>); return rekey.answers.shift(); }, finishRekeyAnyway: async () => { throw new Error('not in this test'); }, canCancelRekey: async () => rekey.cancellable }));
+vi.mock('../../app/rekey', () => ({ rekeyProfile: async (_p: unknown, _ports: unknown, { goneDevice, childAnswer, acceptUnread, acceptStay, acceptKeys }: Record<string, unknown>) => { rekey.given.push(JSON.parse(JSON.stringify({ goneDevice, childAnswer, acceptUnread, acceptStay, acceptKeys })) as Record<string, unknown>); return rekey.answers.shift(); }, finishRekeyAnyway: async () => { throw new Error('not in this test'); }, canCancelRekey: async () => rekey.cancellable }));
 vi.mock('../../app/rekey-state', () => ({ findRekey: async () => ({ id: 'new' }), rekeyOf: () => null, rekeyRoute: () => 'rekey' }));
 vi.mock('../shell/shell.svelte', () => ({ shell: { snap: { screen: 'picker', sessionState: null, rekeys: [] }, db: { profile: async () => null }, device: null, ordinary: (run: (s: AbortSignal) => unknown) => Promise.resolve(run(new AbortController().signal)),
   rekeyPorts: (extra: object) => extra, restorePorts: () => ({}), refreshSetups: async () => undefined } }));
@@ -36,4 +36,9 @@ it('and where the attempt can\'t be given up any more, leaving it comes first', 
 });
 it('asks before it says that the device is gone', () => {
   const html = render(OwnDeviceAsk, { props: { label: '', gone: () => { throw new Error('not yet'); } } }).body; expect(html).toContain('lists another device of yours, and signing in again'); expect(html).not.toContain('Yes, remove it');
+});
+it('says that the newest keys aren\'t there, offers to try again, to go on and to give up, and hands on the yes for that root', async () => {
+  rekey.given.length = 0; const root = 'c'.repeat(64); rekey.answers.push({ ok: false, reason: 'keys', step: 'recovering', root }, { ok: false, reason: 'waiting', step: 'recovering' });
+  await rekeyFlow.begin(); const html = shown(); expect(html).toContain('The newest keys of your own diary aren’t here'); for (const press of ['Try again', 'Go on without it', 'Give this attempt up']) expect(html.split(`${press}</button>`)).toHaveLength(2);
+  await rekeyFlow.goOnWithoutKeys(root); expect(rekey.given.map((g) => (g as { acceptKeys?: string }).acceptKeys)).toEqual([undefined, root]);
 });

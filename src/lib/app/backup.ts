@@ -63,6 +63,7 @@ import { currentRootOf, newestEpochOf } from './tier-rotation';
 export type { RestoreWait } from './restore-wait';
 import { RECONNECT_MS, type PendingOutcome, type ProfileSession } from './runtime';
 import type { SessionHost, SessionKeyStore, SessionSigner } from './runtime-ports';
+import type { RestoreReading } from './runtime-outbox';
 import { createSignerLane } from './signer-lane';
 
 // Export, restore and the recovery that follows a restore (spec 05 §9; 02 §2; 01 §4 "Resuming, in detail"; M2 plan Task 20).
@@ -952,12 +953,12 @@ async function rootNeeded(host: Pick<SessionHost, 'fathom' | 'profile' | 'device
 
 /**
  * The current root of the person's own vault where it isn't here and nobody who counts stands behind it, with the epoch the recovery is stored under instead: the newest of the newest root here (spec 04 §6 "A
- * root nobody stands behind"). The devices this restore replaces don't count. A device of the person's in use that wrote under the root does, also where that can't be opened here: then it has the root, and it is waited for.
+ * root nobody stands behind"). The devices this restore or new sign-in removes (`replaced`) don't count. A device of the person's in use that wrote under the root does, also where that can't be opened here: then it has the root, and it is waited for.
  */
-async function nobodysRoot(host: SessionHost, snap: Snapshot, note: RecoverNote): Promise<{ root: string; under: string } | null> {
+export async function nobodysRoot(host: Pick<SessionHost, 'fathom' | 'profile' | 'store'>, snap: Snapshot, replaced: readonly string[]): Promise<{ root: string; under: string } | null> {
   const f = host.fathom(), { person } = host.profile, { ledger } = snap, entry = snap.records.at(-1)?.vaults.find((v) => v.pubkey === person), tier = entry?.tiers['family'];
   if (!entry || tier === undefined) return null;
-  const root = currentRootOf(snap, entry), replaced = lostDevices(note), tiers = new Set(Object.values(entry.tiers)), listed = new Set(ledger.record.devices[person] ?? []);
+  const root = currentRootOf(snap, entry), tiers = new Set(Object.values(entry.tiers)), listed = new Set(ledger.record.devices[person] ?? []);
   if (await f.holdsRoot(entry.vaultId, root, true)) return null;
   // Only the person's own devices can have a root of theirs. A child's never does, whatever it wrote here.
   const inUse = (d: string): boolean => !replaced.includes(d) && (ledger.devices.get(d)?.person ?? (listed.has(d) ? person : null)) === person && !removedHere(ledger, d);
@@ -988,9 +989,13 @@ async function askedAbout(db: DeviceDb, snap: Snapshot, person: string, me: stri
   return { kind: 'device', device, label: addedAs(snap, person, device), children, ...(listed ? {} : { unconfirmed: true as const }), ...(boundItself(snap, me) ? { again: true as const } : {}), others: othersListed(snap, except) };
 }
 
+/** Whether a root that isn't here was looked for as far as it can be (04 §6): the messages to the person were read to the end, and no relay that gives the facts keeps those back. One that couldn't be read at all, which
+ * they agreed to do without, isn't waited for. */
+export const rootLookedFor = (reading: RestoreReading | null, agreed: ReadonlySet<string>): boolean => reading?.inbox === true && reading.through.length > 0 && !reading.hidden.some((x) => reading.through.includes(x) || !agreed.has(x));
+
 /**
  * Before a restored device's recovery (spec 02 §2, mode 2): null once the relays are read through, or the person has agreed to go on without what is named; else what it waits for. `nobodys`, for a restore
- * alone (04 §6): the newest root of the person's own vault where nobody stands behind it. A new sign-in reads the same way and doesn't ask about it.
+ * alone (04 §6): the newest root of the person's own vault where nobody stands behind it. A new sign-in reads the same way, and asks about it itself once the other devices are answered for (rekey.ts).
  */
 export async function readBeforeCut(session: Pick<ProfileSession, 'restoreReading'>, host: Pick<SessionHost, 'fathom' | 'profile' | 'device' | 'store'>, ports: Pick<RecoveryPorts, 'db'>, note: RecoverNote, waited: { sec: number; passes: number }, nobodys?: (snap: Snapshot) => Promise<{ root: string } | null>): Promise<PendingOutcome | null> {
   const f = host.fathom(), snap = f.snapshot(), person = host.profile.person, record = snap?.records.at(-1);
@@ -1015,8 +1020,7 @@ export async function readBeforeCut(session: Pick<ProfileSession, 'restoreReadin
   }
   const missing = devices.length === 0 ? { count: 0, unsure: false } : await missingFrom(host, snap, devices);
   if (missing.count > (note.missing ?? 0) || (missing.unsure && note.unsure !== true)) return refusedFor({ kind: 'missing', ...missing, others });
-  // The root may still be in the messages to the person where a relay that gives the facts keeps those back: then it is waited for. A relay that couldn't be read at all, which they agreed to do without, isn't.
-  if (nobodys === undefined || reading?.inbox !== true || reading.through.length === 0 || reading.hidden.some((x) => reading.through.includes(x) || !agreed.has(x))) return null;
+  if (nobodys === undefined || !rootLookedFor(reading, agreed)) return null;
   const none = await nobodys(snap);
   return none === null || none.root === note.keys ? null : refusedFor({ kind: 'keys', root: none.root, others: false });
 }
@@ -1092,7 +1096,7 @@ export async function resumeRecovery(session: ProfileSession, ports: RecoveryPor
     // Read again each round: the person may have agreed to go on without something.
     const saved = readRecoverNote(await ports.db.setting(restoreRecoverKey(session.profile.id))), now = saved === null || saved === 'corrupt' ? note : saved;
     waited.sec = ports.clock.nowSeconds() - begun;
-    const wait = await readBeforeCut(session, host, ports, now, waited, (snap) => nobodysRoot(host, snap, now));
+    const wait = await readBeforeCut(session, host, ports, now, waited, (snap) => nobodysRoot(host, snap, lostDevices(now)));
     if (wait !== null) return wait;
     if (moves >= MOVES_BEFORE_ASKING && now.later !== true) {
       moves = 0; // Try again looks again as often.
@@ -1216,7 +1220,7 @@ export async function recoverRestored(host: SessionHost, ports: RecoveryPorts, n
       const again = f.snapshot() ?? snap, replaces = (await childrenOf(ports.db, again, person, note)).own, leaves = kids.all.filter((d) => !kids.goes.includes(d));
       replaces.push(...childDevicesBoundBy(again, replaces, new Set()).filter((d) => goes.includes(d)));
       // Worked out anew each time: a device in use can have shown since that it has that root, and the root can have come.
-      const none = note.keys === undefined ? null : await nobodysRoot(host, again, note), under = none?.root === note.keys ? none?.under : undefined;
+      const none = note.keys === undefined ? null : await nobodysRoot(host, again, lostDevices(note)), under = none?.root === note.keys ? none?.under : undefined;
       // Kept before the save that removes the old devices: every other device of a child's that one of them turns out to have set up is asked about, and gets nothing from here until then (`unseenKids`).
       const seenKey = restoreSeenKey(host.profile.id), had = readSeenKids(await ports.db.setting(seenKey)), seen = seenToo(had, { makers: own, known: staysInUse(again, person, await childrenOf(ports.db, again, person, note, rest)) });
       if (JSON.stringify(seen) !== JSON.stringify(had)) await ports.db.putSetting(seenKey, JSON.stringify(seen));

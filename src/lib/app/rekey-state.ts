@@ -66,6 +66,8 @@ export interface RekeyProgress {
   toldHidden?: { device: string; count: number }[];
   /** From `recovering`: the relays the person agreed to go on without (02 §2 "The relays are read before the cut"). */
   without?: string[];
+  /** From `recovering`: the root of their own vault that nobody has shown to have, which the person agreed to go on without (04 §6). */
+  keys?: string;
   /** From `recovering`: the newest record version the import brought. A later one, read from a relay, can name a root that is still on its way: that is no gap in the import (15 §4). */
   imported?: string;
 }
@@ -160,6 +162,10 @@ export function rekeyOf(row: Pick<ProfileRow, 'setup'>): RekeyProgress | null {
   if (r['imported'] !== undefined) {
     if (typeof r['imported'] !== 'string' || !HEX64.test(r['imported'])) throw new CorruptSetup('re-key progress');
     out.imported = r['imported'];
+  }
+  if (r['keys'] !== undefined) {
+    if (typeof r['keys'] !== 'string' || !HEX64.test(r['keys'])) throw new CorruptSetup('re-key progress');
+    out.keys = r['keys'];
   }
   if (r['hidden'] !== undefined) {
     if (!Number.isSafeInteger(r['hidden'])) throw new CorruptSetup('re-key progress');

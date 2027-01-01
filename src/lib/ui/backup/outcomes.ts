@@ -116,6 +116,7 @@ export function rekeyProblem(r: RekeyFailure): { id: MessageId; anyway: boolean;
     case 'child-device':
     case 'own-device':
     case 'relays':
+    case 'keys':
       return plain('lock.rekey.stay', true);
     case 'many-damaged':
       return plain('lock.rekey.stopped', true);

@@ -162,6 +162,11 @@ class RekeyFlow {
     return this.go(this.finishing, false, this.answered, { acceptUnread: relays });
   }
 
+  /** The yes to going on without the newest root of the person's own vault, which the `keys` question named (spec 02 §2). */
+  goOnWithoutKeys(root: string): Promise<void> {
+    return this.go(this.finishing, false, this.answered, { acceptKeys: root });
+  }
+
   /** "Finish anyway" (spec 15 §4), after the warning: the old profile's stray changes are discarded. */
   finishAnyway(): Promise<void> {
     return this.go(true);
@@ -173,7 +178,7 @@ class RekeyFlow {
     return this.go(this.finishing, false, this.answered);
   }
 
-  private async go(anyway: boolean, setAsideFamily = false, acceptDamaged?: number, answer: Pick<RekeyOptions, 'childAnswer' | 'goneDevice' | 'acceptUnread'> = {}): Promise<void> {
+  private async go(anyway: boolean, setAsideFamily = false, acceptDamaged?: number, answer: Pick<RekeyOptions, 'childAnswer' | 'goneDevice' | 'acceptUnread' | 'acceptKeys'> = {}): Promise<void> {
     return shell.ordinary(async ordinarySignal => {
       if (this.busy) return;
       this.finishing = anyway;
