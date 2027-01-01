@@ -3,6 +3,7 @@ import { MAX_LISTED_DEVICES } from './device-room';
 import { type VerifiedEvent, type VerifyCache, verifySignedEvent } from '../events/event';
 import type { FamilyView } from '../facts/authority';
 import { isPlainObject } from '../facts/content';
+import { rootNumberFits } from '../keys/ring-metadata';
 
 export const KIND_FAMILY_RECORD = 4464;
 export const KIND_GUARDIAN_LINK = 4465;
@@ -216,6 +217,24 @@ export function parseFamilyRecord(ev: VerifiedEvent, cache?: VerifyCache): Famil
 }
 
 /**
+ * The same versions with the number that counts for each vault's root (spec 01 §3 "A root's number"): the one signed, up to 1,000 above the one that counted before it in the chain. Beyond that the same root
+ * keeps its number and another gets the next. Only a vault's first root has number 1; another one signed with it has 2. It goes by the chain alone, so every device has the same numbers, and one worked out again stays as it is.
+ */
+function countedNumbers(chain: readonly FamilyRecord[]): FamilyRecord[] {
+  const before = new Map<string, VaultEntry>(), first = new Map<string, string>();
+  return chain.map((record) => {
+    const vaults = record.vaults.map((v) => {
+      const was = before.get(v.vaultId), n = was?.rootN ?? 0;
+      if (v.rootN === 1 && (first.get(v.vaultId) ?? v.rootFp) !== v.rootFp) return { ...v, rootN: 2 };
+      return v.rootN <= n || rootNumberFits(v.rootN, n) ? v : { ...v, rootN: was?.rootFp === v.rootFp ? n : n + 1 };
+    });
+    for (const v of vaults) if (!first.has(v.vaultId)) first.set(v.vaultId, v.rootFp);
+    for (const v of [...vaults].reverse()) before.set(v.vaultId, v); // of two entries for one vault the first is the one that is read
+    return vaults.every((v, i) => v === record.vaults[i]) ? record : { ...record, vaults };
+  });
+}
+
+/**
  * The accepted chain of record versions, oldest first (spec 01 §3): start at the earliest version signed by the
  * anchor; each next version must be signed by the previous version's `handover_to`, else by its managing guardian.
  * Same-version tie: the lower event id wins. Stops at the first missing version. A chain never crosses families;
@@ -226,6 +245,8 @@ export function parseFamilyRecord(ev: VerifiedEvent, cache?: VerifyCache): Famil
  * where the held one has none, never replaces or shortens it, and a device seeded after version 1 starts from the seed.
  * Only when `held` has no anchor-signed record (a device with no seed yet, so `[]`) does the start come from all the records.
  * `held` is required, and a subset of `records`: a caller with nothing held passes `[]`.
+ *
+ * The versions come with the root numbers that count (`countedNumbers`): what asks for a vault's root goes by these, never by a version parsed alone.
  */
 export function resolveFamilyRecord(records: readonly FamilyRecord[], anchor: string, familyId: string | undefined, held: readonly FamilyRecord[]): FamilyRecord[] {
   const inFamily = (r: FamilyRecord): boolean => r.author === anchor && (familyId === undefined || r.familyId === familyId);
@@ -243,7 +264,7 @@ export function resolveFamilyRecord(records: readonly FamilyRecord[], anchor: st
     const next = records
       .filter((r) => r.version === prev.version + 1 && r.author === signer && r.familyId === prev.familyId)
       .sort((a, b) => (a.eventId < b.eventId ? -1 : 1))[0];
-    if (!next) return chain;
+    if (!next) return countedNumbers(chain);
     chain.push(next);
   }
 }

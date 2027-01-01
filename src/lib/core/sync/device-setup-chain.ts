@@ -77,7 +77,7 @@ export function captureDeviceSetupChain(input: readonly string[], anchor: string
   const wires = captureWires(input, check), { events, records } = parseRecords(wires, familyId, check);
   const resolved = resolveFamilyRecord(records, anchor, familyId, [records[0]!]); check();
   if (resolved.length !== records.length || resolved.some((record, index) => record.eventId !== records[index]!.eventId)) fail('invalid-chain');
-  return finish(wires, events, records, anchor, check);
+  return finish(wires, events, resolved, anchor, check);
 }
 
 /** Provisional trust verification only. Caller still proves actual person/bindings/roots and owns profile gating. */

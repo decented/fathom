@@ -137,7 +137,8 @@ describe('fresh same-person adult source root proof', () => {
 
   it('proves actual ordinary authority and the complete authenticated own/linked-child roots without writing or widening ordinary credit', async () => {
     const h = await harness({ historical: true }), before = await h.store.readAll();
-    expect(h.core.canReadEpoch(h.own.tiers.private!, epochId(1, OLD))).toBe(false);
+    // The record has given the vault another root than its first, so this device reads under the first as well (04 §6); the proof leaves it at that.
+    const credit = () => [h.own.root, OLD].map(root => h.core.canReadEpoch(h.own.tiers.private!, epochId(1, root))), had = credit(); expect(had[1]).toBe(true);
     const writes = vi.spyOn(h.store, 'commit'), puts = vi.spyOn(h.keys, 'put'), deletes = vi.spyOn(h.keys, 'delete');
     const proof = await h.prove();
     expect(proof.roots.map(root => [root.vault, root.fp])).toEqual([
@@ -148,7 +149,7 @@ describe('fresh same-person adult source root proof', () => {
     expect(proof.binding).toBe(h.snapshot.ledger.devices.get(h.s.fx.devices.mumPhone.pubkey)?.bindingFactId);
     expect(proof.roots.every(root => rootFingerprint(Buffer.from(root.bytes).toString('hex')) === root.fp)).toBe(true);
     expect(writes).not.toHaveBeenCalled(); expect(puts).not.toHaveBeenCalled(); expect(deletes).not.toHaveBeenCalled();
-    expect(await h.store.readAll()).toEqual(before); expect(h.core.canReadEpoch(h.own.tiers.private!, epochId(1, OLD))).toBe(false);
+    expect(await h.store.readAll()).toEqual(before); expect(credit()).toEqual(had);
     h.scope.cancel(); expect(proof.roots.every(root => root.bytes.every(byte => byte === 0))).toBe(true);
   });
 

@@ -204,12 +204,12 @@ describe('the numbers of roots', () => {
     expect(under(await kid.f.save({ vaultOwner: sam, tierName: 'own', content: ENTRY(12) }))).toBe(`e1-${rootsOf(w.phone.f, sam).current}`);
   });
 
-  it('where no number is left for a next root, the removal says so and isn\'t finished', async () => {
-    const w = await removalWorld(), v4 = recordBy(w, (v) => ({ ...v, root_n: TOP }));
-    expect((await w.lap.f.save({ vaultOwner: w.mum, tierName: 'family', content: { type: 'family', item: w.s.fx.familyId, op: 'edit', set: { record: JSON.parse(wireJson(v4)) as unknown } } })).ok).toBe(true);
-    expect((await w.lap.f.requestBatch())?.state).toBe('signed'); await w.phone.f.receive(await wires(w.lap));
-    const { out, waits } = await removeOn(w, 2);
-    expect(out.slice(1)).toEqual([{ status: 'waiting', cause: 'working' }, { status: 'waiting', cause: 'working' }]);
+  it('where a device in use has named the highest number that counts, none is left for a next root: the removal says so and isn\'t finished', async () => {
+    const w = await removalWorld(), two = 'd2'.repeat(32);
+    for (const d of [w.lap, w.phone]) await storeRoot(d.keyStore, w.s.fx.vaults.mum.vaultId, two);
+    await name(w.lap.f, w.mum, rootFingerprint(two), 1001); await w.phone.f.receive(await wires(w.lap));
+    const waits: unknown[] = []; expect(await beginRemoveDevice(w.phone.host, w.tablet.pubkey)).toEqual({ ok: true });
+    for (let i = 0; i < 2; i++) expect(await runRemoveDevice(w.phone.host, { ...w.ports, waits: (_d, wait) => void waits.push(wait) }, signal())).toEqual({ status: 'waiting', cause: 'working' });
     expect(waits.at(-1)).toMatchObject({ kind: 'number' }); expect(await peekDeviceRemoval(w.phone.keyStore)).not.toBeNull();
   });
 

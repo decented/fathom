@@ -210,3 +210,39 @@ describe('childRootLockTargets (spec 04 §3, the child root lock sweep)', () => 
     expect(childRootLockTargets(parseFamilyRecord(record(2, mum, three({ handover_to: ana.pubkey })))!, ana.pubkey)).toEqual([dad.pubkey]);
   });
 });
+
+describe('the number of a vault\'s root (spec 01 §3 "A root\'s number")', () => {
+  const TOP = Number.MAX_SAFE_INTEGER, one = '2b'.repeat(32), two = '3c'.repeat(32), other = '4d'.repeat(32);
+  /** The chain of versions that give Sam's vault these roots and numbers, whatever order they come in. */
+  const numbers = (...roots: readonly (readonly [fp: string, n: number] | null)[]): (readonly [string, number] | null)[] => {
+    const all = roots.map((root, i) => parseFamilyRecord(record(i + 1, mum, { vaults: root ? [{ pubkey: sam.pubkey, vault_id: '1a'.repeat(16), root_fp: root[0], root_n: root[1], tiers: {} }] : [] }))!);
+    const of = (records: typeof all) => resolveFamilyRecord(records, mum.pubkey, undefined, []).map((r) => (r.vaults[0] ? [r.vaults[0].rootFp, r.vaults[0].rootN] as const : null));
+    const found = of(all);
+    expect(of([...all].reverse())).toEqual(found);
+    // A chain that was worked out already, with newer versions that weren't, gives the same.
+    const known = resolveFamilyRecord(all.slice(0, 2), mum.pubkey, undefined, []);
+    expect(resolveFamilyRecord([...all.slice(2), ...known], mum.pubkey, undefined, known).map((r) => (r.vaults[0] ? [r.vaults[0].rootFp, r.vaults[0].rootN] : null))).toEqual(found);
+    return found;
+  };
+  it('counts up to 1,000 above the version\'s before it', () => {
+    expect(numbers([one, 1], [two, 1001], [other, 1003])).toEqual([[one, 1], [two, 1001], [other, 1003]]);
+  });
+  it('beyond that the same root keeps the number it had, in the versions that repeat it too, and the next root counts', () => {
+    expect(numbers([one, 1], [one, 1002], [one, 1002], [two, 2], [two, TOP])).toEqual([[one, 1], [one, 1], [one, 1], [two, 2], [two, 2]]);
+  });
+  it('beyond that another root is the vault\'s all the same, one above the one before', () => {
+    expect(numbers([one, 3], [two, TOP], [two, TOP], [other, 5])).toEqual([[one, 3], [two, 4], [two, 4], [other, 5]]);
+  });
+  it('only a vault\'s first root has number 1: another one signed with it has 2, and the first one again has its own', () => {
+    expect(numbers([one, 1], [two, 1], [two, 1], [other, 3])).toEqual([[one, 1], [two, 2], [two, 2], [other, 3]]);
+    expect(numbers([one, 1], [two, 2], [one, 1])).toEqual([[one, 1], [two, 2], [one, 1]]);
+  });
+  it('a vault\'s first number counts up to 1,000, and one that comes back goes on from the one it had', () => {
+    expect(numbers([one, TOP], [one, 2])).toEqual([[one, 1], [one, 2]]);
+    expect(numbers([one, 900], null, [one, 1900], [two, TOP])).toEqual([[one, 900], null, [one, 1900], [two, 1901]]);
+  });
+  it('leaves everything else in such a version as it was signed', () => {
+    const v1 = parseFamilyRecord(record(1))!, v2 = parseFamilyRecord(record(2, mum, { vaults: [{ pubkey: sam.pubkey, vault_id: '1a'.repeat(16), root_fp: '2b'.repeat(32), root_n: TOP, tiers: { own: '3c'.repeat(16) } }] }))!;
+    expect(resolveFamilyRecord([v1, v2], mum.pubkey, undefined, [])).toEqual([v1, { ...v2, vaults: [{ ...v2.vaults[0]!, rootN: 1 }] }]);
+  });
+});

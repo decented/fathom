@@ -75,8 +75,9 @@ async function harness(options: { config?: Record<string, unknown> | ((s: Return
 describe('private ordinary historical-root declaration proposal', () => {
   it('adds no private-history durability before a real atomic ordinary declaration and reads old facts on cold reopen afterward', async () => {
     const h = await harness();
-    expect(h.core.canReadEpoch(h.v.tiers.private!, epochId(1, OLD))).toBe(false);
-    expect(h.core.snapshot()!.ledger.facts.has(h.oldNote.id)).toBe(false);
+    // The record has given the vault another root than its first, so what lies under the first is read by what this device keeps, also before the declaration (04 §6).
+    expect(h.core.canReadEpoch(h.v.tiers.private!, epochId(1, OLD))).toBe(true);
+    expect(h.core.snapshot()!.ledger.facts.has(h.oldNote.id)).toBe(true);
     const proposal = h.own();
     expect(proposal.roots).toEqual([rootFingerprint(h.v.root), OLD_FP].sort());
     expect(proposal.currentRoot).toBe(rootFingerprint(h.v.root));
@@ -104,7 +105,6 @@ describe('private ordinary historical-root declaration proposal', () => {
     expect(await h.store.readAll()).toEqual(before); expect(await Promise.all(Object.values(META).map(name => h.store.meta(name)))).toEqual(meta);
     expect(h.core.snapshot()!.ledger.devices.has(h.target.pubkey)).toBe(false);
     expect(foldedConfigs(h.core.snapshot()!).has(h.v.vaultId)).toBe(false);
-    expect(h.core.canReadEpoch(h.v.tiers.private!, epochId(1, OLD))).toBe(false);
   });
 
   it('gives additional proved history ordinary durability only through a real declaration, binding and cold reload', async () => {
