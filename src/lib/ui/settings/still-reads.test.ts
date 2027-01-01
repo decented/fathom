@@ -27,7 +27,7 @@ describe('under a device that is gone while the vaults are still on the keys it 
     expect(line({ pubkey: 'mum', name: 'Mum' })).toContain('has said yes to this device'); mocks.unheard = [];
   });
   it('after some hours says that the new keys can be made now, where the button for that is there: not before, nor while this device waits for a yes', () => {
-    const PRESS = 'You don’t have to wait for that: press “Remove this device” below, and Fathom makes the new keys now.';
+    const PRESS = 'You can press “Remove this device” below to change your keys now. What you write here from then on it can’t read. What a child’s phone writes it may still read until the wait is over.';
     mocks.unheard = [{ name: 'Mum', several: false }]; expect(line(null, 'guardian', 7)).toBe(`“Dad’s old phone” can still read what your family writes until Mum has opened Fathom. ${PRESS}`); mocks.unheard = [];
     // With nobody to wait for, it is the servers; then others don't see what is written until one has the new keys.
     const SERVERS = 'This is taking long. Most likely no server has taken the new keys yet. You can press “Remove this device” below to use them now. Until a server has them, your';

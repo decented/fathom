@@ -34,6 +34,8 @@ describe('removed by hand while the new roots wait', { timeout: 900_000 }, () =>
     const done = await removeDevice(f, as(mum), old.key.pubkey); expect(done).toMatchObject({ minutes: expect.any(Number) }); await some(f, 5);
     expect([owed(mum), [...stillReading(mum.session.snapshot()!, f.mum.pubkey)], numbers(f, mum)]).toEqual([false, [], [2, 1, 2, 2]]);
     const since = [await save(as(mum), f.mum.pubkey, 4), await todo(mum, f.sam.pubkey, 5)]; await some(f, 5); expect(await Promise.all(since.map((id) => canOpen(f, old, id)))).toEqual([false, false]);
+    // Sam's phone hears of her new one only through his, so what Sam writes lies under the keys there were until his phone is on, and the lost phone can read that. The row says so.
+    const his = await save(sam, f.sam.pubkey, 6, 'own'); await some(f, 20); expect([takes(sam, old.key.pubkey), await canOpen(f, old, his)]).toEqual(['live', true]);
     await hours(f, 48); await dad.open(); await f.until(() => [1, 2, 3, 4, 5].every((n) => shows(dad, n)) && takes(dad, old.key.pubkey) === 'removed', 90); await some(f, 10);
     expect([1, 2, 3, 4, 5].map((n) => shows(dad, n)), 'what he finds').toEqual(Array(5).fill(true)); expect(numbers(f, dad)).toEqual(numbers(f, mum)); await allIsWell(f, [mum, dad], sam, old, 10);
   });

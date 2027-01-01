@@ -2061,7 +2061,7 @@
   "devices.stillReads.unreadPress": "“{device}” can still read what your family writes until {name} has opened Fathom and pressed “Open them with My Signet” in Settings, Sync.",
   "devices.stillReads.unreadMany": "“{device}” can still read what your family writes until {names} have each opened Fathom. What to ask them is in Settings, Sync.",
   "devices.stillReads.soon": "Fathom makes new keys by itself, because “{device}” is gone. Until that’s done, it can still read what your family writes. Keep Fathom open and online.",
-  "devices.stillReads.press": "You don’t have to wait for that: press “Remove this device” below, and Fathom makes the new keys now.",
+  "devices.stillReads.press": "You can press “Remove this device” below to change your keys now. What you write here from then on it can’t read. What a child’s phone writes it may still read until the wait is over.",
   "devices.stillReads.pressServers": "This is taking long. Most likely no server has taken the new keys yet. You can press “Remove this device” below to use them now. Until a server has them, your family may not see what you write from then on.",
   "devices.stillReads.until": "Until the new keys are made, “{device}” can still read what your family writes.",
   "devices.remove.finish": "Finish removing",
