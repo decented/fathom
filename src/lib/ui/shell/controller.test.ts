@@ -766,7 +766,8 @@ describe('sync indicator (spec 15 §1)', () => {
     expect(syncIndicator(null)).toEqual({ kind: 'unknown' });
     expect(syncIndicator(null, true)).toEqual({ kind: 'problem' });
     expect(syncIndicator(sched({}), false, 3)).toEqual({ kind: 'unavailable' });
-    expect(syncIndicator(sched({}), false, 2)).toEqual({ kind: 'synced' });
+    // With relays the scheduler alone can't say it (05 §5): what was sent isn't known here.
+    expect(syncIndicator(sched({}), false, 2)).toEqual({ kind: 'unknown' });
     // Keys that are still to come or to go (04 §5): not up to date, and still offline first.
     expect(syncIndicator(sched({}), false, 2, true)).toEqual({ kind: 'syncing' });
     expect(syncIndicator(sched({ offline: true }), false, 2, true)).toMatchObject({ kind: 'offline' });

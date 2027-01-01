@@ -89,13 +89,27 @@ function harness(options: { managing?: boolean; rows?: PlanRow[]; prepare?: (whi
       rows: options.rows ?? [wrapRow('11'.repeat(32))] }) }),
     wrapPublication: () => port,
   } as unknown as Fathom;
-  const synced = vi.fn(), onError = vi.fn(), blocked = vi.fn(), identityRefused = vi.fn(), farewellDone = vi.fn(), keysWaiting = vi.fn(), ownKeysWait = vi.fn(), keysLeftOut = vi.fn();
+  const synced = vi.fn(), onError = vi.fn(), blocked = vi.fn(), identityRefused = vi.fn(), farewellDone = vi.fn(), keysWaiting = vi.fn(), ownKeysWait = vi.fn(), keysLeftOut = vi.fn(), unsent = vi.fn();
   const transport: WrapTransport = { beginFactPublication: vi.fn(),
     ...(options.identity ? { beginIdentityPublication: (input: { endpoint: { id: string } }) => ({ result: Promise.resolve(options.identity!(input.endpoint.id)), settled: Promise.resolve() }) } : {}) };
-  const publisher = createWrapPublisher({ core, live: () => true, transport, clock, timers: clock, synced, onError, blocked, keysWaiting, ownKeysWait, keysLeftOut, identityRefused, farewellDone, startDelayMs: 0, ...(options.readingStill ? { readingStill: options.readingStill } : {}), ...(options.idle ? { idle: options.idle } : {}), ...(options.factsRead ? { factsRead: options.factsRead } : {}),
+  const publisher = createWrapPublisher({ core, live: () => true, transport, clock, timers: clock, synced, onError, blocked, keysWaiting, ownKeysWait, keysLeftOut, unsent, identityRefused, farewellDone, startDelayMs: 0, ...(options.readingStill ? { readingStill: options.readingStill } : {}), ...(options.idle ? { idle: options.idle } : {}), ...(options.factsRead ? { factsRead: options.factsRead } : {}),
     ...(options.deferred ? { deferred: options.deferred } : {}) });
-  return { publisher, core, port, calls, clock, synced, onError, devices, blocked, keysWaiting, ownKeysWait, keysLeftOut, identityRefused, farewellDone };
+  return { publisher, core, port, calls, clock, synced, onError, devices, blocked, keysWaiting, ownKeysWait, keysLeftOut, unsent, identityRefused, farewellDone };
 }
+
+describe('whether keys and copies are still to go out (spec 05 §5)', () => {
+  const row = () => wrapRow('11'.repeat(32)), run = async (h: ReturnType<typeof harness>) => { h.publisher.trigger(); await h.publisher.settled(); h.publisher.stop(); await h.publisher.settled(); };
+  it('says so from the moment one is found until enough relays have it', async () => {
+    const h = harness({ rows: [row()], answer: async () => ({ kind: 'accepted' }) }); await run(h);
+    expect(h.unsent.mock.calls.map(([some]) => some)).toEqual([true, false]);
+  });
+  it('goes on saying so while a relay refuses it or isn\'t there', async () => {
+    for (const outcome of [{ kind: 'refused', note: 'blocked' }, { kind: 'error', code: 'connection' }] as const) { const h = harness({ rows: [row()], answer: async (_, endpoint) => (endpoint === R1 ? { kind: 'accepted' } : outcome) }); await run(h); expect(h.unsent).toHaveBeenLastCalledWith(true); }
+  });
+  it('doesn\'t count one that is never to go, or not this device\'s to send', async () => {
+    for (const reason of ['superseded', 'unsupported-purpose'] as const) { const h = harness({ rows: [row()], prepare: () => ({ kind: 'refused', reason }) }); await run(h); expect(h.unsent).toHaveBeenLastCalledWith(false); }
+  });
+});
 
 describe('until the family\'s facts are read (spec 04 §5, facts before sending)', () => {
   const [RECORD, KEYS, ROOT] = ['11', '22', '33'].map((byte) => byte.repeat(32)) as [string, string, string];

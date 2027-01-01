@@ -278,6 +278,8 @@ interface State {
   ownKeysWait: boolean;
   /** Some keys are left out of what this device sends, as a device takes 256 of a tier (04 §5): the publish lane's to say. */
   keysLeftOut: boolean;
+  /** Keys or copies for other devices that this one can send aren't on enough relays yet (05 §5): the publish lane's to say. */
+  wrapsUnsent: boolean;
   /** The identity inbox's wires of wraps the signer gave no answer for (`IdentityInboxPorts.kept`), kept for this lease's life. */
   kept: Map<string, string>;
   reading: RestoreReading | null;
@@ -357,11 +359,11 @@ export function createRuntimeOutboxCoordinator() {
       ingress: lane(state, 'ingress'), media: lane(state, 'media'), lastSyncAtSec: state.lastSyncAtSec, poolFailed: !held && state.poolHeld, poolKeepsFailing: !held && state.poolHeld && keepsFailing(state),
       relays: Object.freeze([...state.relays].map(([endpoint, value]) => Object.freeze({ endpoint, state: value }))), lastCatchUpAtSec: state.lastCatchUpAtSec, checks: checksOf(state),
       wrapBlocker: state.wrapBlocker, keysWaiting: state.keysWaiting, keysRefused: state.keysRefused, identityRefused: state.identityRefused, inbox: state.inbox,
-      ...(state.keysHeld.length ? { keysHeld: state.keysHeld } : {}), ...(state.ownKeysWait ? { ownKeysWait: true as const } : {}), ...(state.keysLeftOut ? { keysLeftOut: true as const } : {}),
+      ...(state.keysHeld.length ? { keysHeld: state.keysHeld } : {}), ...(state.ownKeysWait ? { ownKeysWait: true as const } : {}), ...(state.keysLeftOut ? { keysLeftOut: true as const } : {}), ...(state.wrapsUnsent ? { wrapsUnsent: true as const } : {}),
       ...(state.messagesWaiting ? { messagesWaiting: state.messagesWaiting } : {}),
       ...(state.factsRead?.behind.size ? { readingDevices: Object.freeze([...state.factsRead.behind].sort()) } : {}), ...(state.factsRead?.part.length ? { partDevices: state.factsRead.part } : {}),
     });
-  const keyOf = (value: SyncTransportStatus): string => `${value.network}|${value.publish}|${value.live}|${value.ingress}|${value.media}|${value.lastSyncAtSec}|${value.poolFailed}|${value.poolKeepsFailing}|${value.lastCatchUpAtSec}|${value.wrapBlocker}|${value.keysWaiting}|${value.keysRefused}|${value.identityRefused}|${value.inbox ? `${value.inbox.opened}/${value.inbox.total}` : ''}|${value.relays.map(relay => relay.endpoint + '=' + relay.state).join(',')}|${value.checks.map(check => `${check.endpoint}=${check.checkedAtSec}/${check.paged}/${check.noNotices === true}`).join(',')}|${value.readingDevices?.join(',') ?? ''}|${value.partDevices?.join(',') ?? ''}|${value.messagesWaiting ?? 0}|${value.keysHeld?.join(',') ?? ''}|${value.ownKeysWait === true}|${value.keysLeftOut === true}`;
+  const keyOf = (value: SyncTransportStatus): string => `${value.network}|${value.wrapsUnsent === true}|${value.publish}|${value.live}|${value.ingress}|${value.media}|${value.lastSyncAtSec}|${value.poolFailed}|${value.poolKeepsFailing}|${value.lastCatchUpAtSec}|${value.wrapBlocker}|${value.keysWaiting}|${value.keysRefused}|${value.identityRefused}|${value.inbox ? `${value.inbox.opened}/${value.inbox.total}` : ''}|${value.relays.map(relay => relay.endpoint + '=' + relay.state).join(',')}|${value.checks.map(check => `${check.endpoint}=${check.checkedAtSec}/${check.paged}/${check.noNotices === true}`).join(',')}|${value.readingDevices?.join(',') ?? ''}|${value.partDevices?.join(',') ?? ''}|${value.messagesWaiting ?? 0}|${value.keysHeld?.join(',') ?? ''}|${value.ownKeysWait === true}|${value.keysLeftOut === true}`;
   function checksOf(state: State): readonly RelayCheck[] {
     return Object.freeze([...state.checks].map(([endpoint, value]) => Object.freeze({ endpoint, checkedAtSec: value.checkedAtSec, paged: value.paged, ...(value.noNotices ? { noNotices: true as const } : {}) })));
   }
@@ -617,6 +619,7 @@ export function createRuntimeOutboxCoordinator() {
     if (name === 'publish') actual = createSessionOutboxLifecycle({ ...shared, load: attachment => load(attachment).then(transport => noting(state, transport)),
       wrapBlocked: reason => { if (!state.closed && state.wrapBlocker !== reason) { state.wrapBlocker = reason; publish(); } },
       ...(state.ports.live && state.ports.automatic === true ? { factsRead: () => familyRead(state), readingStill: (device: string) => !familyRead(state, device) } : {}),
+      wrapsUnsent: some => { if (!state.closed && state.wrapsUnsent !== some) { state.wrapsUnsent = some; publish(); } },
       keysLeftOut: some => { if (!state.closed && state.keysLeftOut !== some) { state.keysLeftOut = some; publish(); } },
       ownKeysWait: waits => { if (!state.closed && state.ownKeysWait !== waits) { state.ownKeysWait = waits; publish(); } },
       keysWaiting: why => { if (!state.closed && state.keysWaiting !== why) { state.keysWaiting = why; publish(); } },
@@ -1011,7 +1014,7 @@ export function createRuntimeOutboxCoordinator() {
   }
   return Object.freeze({
     lease(ports: RuntimeOutboxLeasePorts): RuntimeOutboxLease {
-      const state: State = { ports, closed: false, halted: false, busy: false, requested: false, wanted: false, liveWanted: false, resume: false, lastSyncAtSec: null, messagesWaiting: 0, keysHeld: [], ownKeysWait: false, keysLeftOut: false, factsRead: null, askedInVain: false, poolHeld: false, poolRecord: null, failedTerminations: 0, terminated: clean => terminated(state, clean), relays: new Map(), lastCatchUpAtSec: null, checks: new Map(), lastRepairAtSec: null, lastLockRepairAtSec: null, locksAnswered: new Set(), repairingLocks: false, wrapBlocker: null, keysWaiting: null, keysRefused: null, identityRefused: false, inbox: null, kept: new Map(), reading: null, readers: new Set(), caughtUpRelays: 0,
+      const state: State = { ports, closed: false, halted: false, busy: false, requested: false, wanted: false, liveWanted: false, resume: false, lastSyncAtSec: null, messagesWaiting: 0, keysHeld: [], ownKeysWait: false, keysLeftOut: false, wrapsUnsent: false, factsRead: null, askedInVain: false, poolHeld: false, poolRecord: null, failedTerminations: 0, terminated: clean => terminated(state, clean), relays: new Map(), lastCatchUpAtSec: null, checks: new Map(), lastRepairAtSec: null, lastLockRepairAtSec: null, locksAnswered: new Set(), repairingLocks: false, wrapBlocker: null, keysWaiting: null, keysRefused: null, identityRefused: false, inbox: null, kept: new Map(), reading: null, readers: new Set(), caughtUpRelays: 0,
         owners: new Set(), entries: new Set(), offEnv: null, lifetime: null, closing: null, stopping: null,
         status: null as unknown as SyncTransportStatus, statusKey: '', emission: 0, listeners: new Set() };
       state.status = status(state); state.statusKey = keyOf(state.status);

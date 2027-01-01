@@ -7,14 +7,15 @@ import { statusForProfile } from './sync-status';
 /** Bind local-only observers to the actual open session, never the person-space switcher.
  * Ownership guards also hide the previous profile before Svelte runs effect cleanup.
  */
-export function localSettingsState(queue = false): { readonly snapshot: Snapshot | null; readonly status: SyncStatusState; readonly leftRelays: readonly LeftRelay[]; refresh(): void } {
+export function localSettingsState(queue: boolean | (() => boolean) = false): { readonly snapshot: Snapshot | null; readonly status: SyncStatusState; readonly leftRelays: readonly LeftRelay[]; refresh(): void } {
   let owner = $state.raw<ProfileSession | null>(null);
   let snapshot = $state.raw<Snapshot | null>(null);
   let status = $state.raw<SyncStatusState>({ kind: 'closed' });
   let left = $state.raw<readonly LeftRelay[]>([]);
   const open = $derived(shell.snap.session);
+  const wanted = $derived(typeof queue === 'function' ? queue() : queue);
   $effect(() => {
-    const session = open;
+    const session = open, queue = wanted;
     let alive = true;
     owner = session; snapshot = session?.snapshot() ?? null;
     status = queue ? session?.syncStatus() ?? { kind: 'closed' } : { kind: 'closed' };

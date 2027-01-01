@@ -6,7 +6,7 @@ import { keysAreOpen, SYNC_TRANSPORT_OFF } from '../../app/sync-status';
 const ready: SyncStatusState = {
   kind: 'ready', recordId: 'accepted-record', mode: 2, transport: { network: 'off', publish: 'off', live: 'off', ingress: 'idle', media: 'idle', lastSyncAtSec: null, poolFailed: false, poolKeepsFailing: false, relays: [], lastCatchUpAtSec: null, checks: [], wrapBlocker: null, keysWaiting: null, keysRefused: null, identityRefused: false, inbox: null }, lastBatchAtSec: 123,
   readOnly: false,
-  queue: { revision: 'queue', configurationRevision: 'configuration', servers: [], mediaBelowQuorum: [], keyDeliveryRefusals: [],
+  queue: { revision: 'queue', configurationRevision: 'configuration', servers: [], mediaBelowQuorum: [], keyDeliveryRefusals: [], unsent: 0, refused: 0,
     events: { total: 1, acceptedEnough: 0, acceptedEverywhere: 0, allTargetsRefused: 0, blocked: [], tooLarge: { count: 0, relays: [] } },
     blobs: { total: 0, acceptedEnough: 0, acceptedEverywhere: 0, allTargetsRefused: 0, blocked: [], tooLarge: { count: 0, relays: [] } } },
 };

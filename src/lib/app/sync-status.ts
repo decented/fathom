@@ -59,6 +59,8 @@ export interface SyncTransportStatus {
   readonly ownKeysWait?: true;
   /** Spec 04 §5: a tier has more epochs than a device takes, so this one's deliveries leave some out; absent when they don't. */
   readonly keysLeftOut?: true;
+  /** Spec 05 §5: keys or copies for other devices that this one can send aren't on enough relays yet; absent when there are none. */
+  readonly wrapsUnsent?: true;
 }
 /** Whether some keys are still to come or to go (spec 04 §5): no screen says "up to date" or "caught up" meanwhile. */
 export const keysAreOpen = (transport: SyncTransportStatus): boolean => (transport.keysHeld?.length ?? 0) > 0 || transport.keysRefused !== null || transport.ownKeysWait === true;

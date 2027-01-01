@@ -547,6 +547,8 @@
   "sync.offline": "Offline",
   "sync.offlineWaiting": "Offline, {count} waiting",
   "sync.problem": "Needs attention",
+  "sync.unchecked": "Not checked yet",
+  "sync.unsent": "Not everything is sent yet",
   "sync.title": "Sync",
   "sync.notConfirmed": "Not yet confirmed",
   "sync.confirmed": "Confirmed",

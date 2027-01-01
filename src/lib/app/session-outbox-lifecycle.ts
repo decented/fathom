@@ -33,6 +33,7 @@ export interface SessionOutboxLifecyclePorts {
   readingStill?(device: string): boolean;
   ownKeysWait?(waits: boolean): void;
   keysLeftOut?(some: boolean): void;
+  wrapsUnsent?(some: boolean): void;
   /** Spec 05 §5–6: every configured relay asks for AUTH before it takes an identity-addressed wrap (true), or one took one again (false). */
   identityRefused?(refused: boolean): void;
   /** spec 05 §1 (2 -> 1, M4 task 11b): the accepted record has just switched back to mode 1 here and its farewell to the relays it left is still owed. The lane
@@ -329,7 +330,7 @@ export function createSessionOutboxLifecycle(ports: SessionOutboxLifecyclePorts)
           if (!live(g)) { revoke(g); return; }
           g.wraps = createWrapPublisher({ core, live: () => live(g), transport: wrapTransport as WrapTransport, clock, timers, onError: report,
             idle: () => g.driver?.idle() ?? Promise.resolve(), deferred: revision => g.driver?.deferred?.(revision) ?? [],
-            ...(ports.wrapBlocked ? { blocked: ports.wrapBlocked } : {}), ...(ports.keysWaiting ? { keysWaiting: ports.keysWaiting } : {}), ...(ports.factsRead ? { factsRead: ports.factsRead } : {}), ...(ports.readingStill ? { readingStill: ports.readingStill } : {}), ...(ports.ownKeysWait ? { ownKeysWait: ports.ownKeysWait } : {}), ...(ports.keysLeftOut ? { keysLeftOut: ports.keysLeftOut } : {}), ...(ports.identityRefused ? { identityRefused: ports.identityRefused } : {}),
+            ...(ports.wrapBlocked ? { blocked: ports.wrapBlocked } : {}), ...(ports.keysWaiting ? { keysWaiting: ports.keysWaiting } : {}), ...(ports.factsRead ? { factsRead: ports.factsRead } : {}), ...(ports.readingStill ? { readingStill: ports.readingStill } : {}), ...(ports.ownKeysWait ? { ownKeysWait: ports.ownKeysWait } : {}), ...(ports.keysLeftOut ? { keysLeftOut: ports.keysLeftOut } : {}), ...(ports.wrapsUnsent ? { unsent: ports.wrapsUnsent } : {}), ...(ports.identityRefused ? { identityRefused: ports.identityRefused } : {}),
             ...(ports.farewellDone ? { farewellDone: ports.farewellDone } : {}) });
           g.wraps.trigger();
         }

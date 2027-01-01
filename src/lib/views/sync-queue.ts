@@ -40,6 +40,10 @@ export interface LocalQueueView {
   mediaBelowQuorum: readonly MediaQueueDetail[];
   /** One entry per configured relay that refused a staged gift wrap, sorted by endpoint; the reason is the one on that relay's newest refused wrap (newest row, then its reference). Nothing new is stored or fetched. */
   keyDeliveryRefusals: readonly KeyDeliveryRefusal[];
+  /** Changes, and photos no such change names, that aren't on enough relays or media servers yet; `refused`: those so many refuse that they can't be. Without what stays here or never goes, and without
+   * staged gift wraps, of which only the publish lane knows which those are (`SyncTransportStatus.wrapsUnsent`). */
+  unsent: number;
+  refused: number;
 }
 export type MediaHoldReason = 'authorization' | 'preparation' | 'invalid-blob' | 'invalid-blob-size';
 /** Private attempt metadata, consumed by the local projection and never included in its result. */
@@ -103,13 +107,22 @@ function blocker(row: PlanRow, reason: string | undefined, sent: boolean, mediaT
   }
 }
 
+const NEVER_GOES: ReadonlySet<LocalQueueBlocker | null> = new Set<LocalQueueBlocker>(['device-only-mode', 'unsupported-mode', 'local-only-media', 'not-authorized']);
+/** So many of the targets refuse the row that the rest are too few. A relay that asked for a pause takes it later. */
+function refusedFor(row: PlanRow, targets: readonly string[], accepted: ReadonlySet<string>): boolean {
+  const open = targets.filter((id) => accepted.has(id) || !row.tooLarge?.includes(id) && (row.row.relays[id]?.state !== 'refused' || row.row.relays[id]?.note?.startsWith('rate-limited:')));
+  return targets.length > 0 && open.length < Math.min(2, targets.length);
+}
+
 /** Queue eligibility/receipts only, with no preparation or dispatch authority. */
 export function localQueueView(snapshot: TrustedOutboxSnapshot, nowSec: number, mediaHolds: readonly MediaQueueHold[] = []): LocalQueueView {
   const plan = planOutbox({ snapshot, nowSec, active: false, reserved: [], cursors: { event: null, blob: null } });
   const lane = (): QueueLaneView => ({ total: 0, acceptedEnough: 0, acceptedEverywhere: 0, allTargetsRefused: 0, blocked: [], tooLarge: { count: 0, relays: [] } });
   const refusing = { event: new Set<string>(), blob: new Set<string>() };
   const events = lane(), blobs = lane();
-  const mediaTargets = [...new Set(snapshot.configuration.media.map(target => target.id))];
+  const mediaTargets = [...new Set(snapshot.configuration.media.map(target => target.id))], relayTargets = [...new Set(snapshot.configuration.relays.map(target => target.id))];
+  const photos: string[] = [], awaited = new Set<string>();
+  let unsent = 0, refusedRows = 0;
   const holds = new Map(mediaHolds.map(hold => [JSON.stringify([hold.ref, hold.endpoint]), hold.reason]));
   const mediaBelowQuorum: MediaQueueDetail[] = [];
   const blocked = { event: new Map<LocalQueueBlocker, number>(), blob: new Map<LocalQueueBlocker, number>() };
@@ -120,10 +133,16 @@ export function localQueueView(snapshot: TrustedOutboxSnapshot, nowSec: number, 
     if (status.complete) summary.acceptedEverywhere++;
     if (status.allRefused) summary.allTargetsRefused++;
     const wait = blocker(row, status.blocked, status.sent, mediaTargets);
+    if (status.key.type === 'event' && !status.sent && status.blocked !== 'unknown-wrap-provenance' && (status.blocked === 'media-not-ready' || !NEVER_GOES.has(wait))) {
+      unsent++;
+      for (const hash of [...(row.row.needs ?? []), ...row.dependencies.keys()]) awaited.add(hash);
+      if (refusedFor(row, relayTargets, new Set(relayTargets.filter(id => row.row.relays[id]?.state === 'ok')))) refusedRows++;
+    }
     if (status.key.type === 'blob' && mediaTargets.length > 0) {
       const accepted = new Set(row.media?.kind === 'uploadable' ? row.media.accepted : []);
       for (const endpoint of mediaTargets) if (row.row.relays[endpoint]?.state === 'ok') accepted.add(endpoint);
       if (mediaTargets.filter(endpoint => accepted.has(endpoint)).length < Math.min(2, mediaTargets.length)) {
+        if (!NEVER_GOES.has(wait)) { photos.push(status.key.ref); if (refusedFor(row, mediaTargets, accepted)) refusedRows++; }
         const servers = mediaTargets.map((endpoint): MediaServerResult => {
           const receipt = row.row.relays[endpoint], hold = holds.get(JSON.stringify([status.key.ref, endpoint]));
           const retryAt = receipt?.nextAt != null && receipt.nextAt > nowSec && receipt.nextAt <= nowSec + 600 ? receipt.nextAt : null;
@@ -185,7 +204,8 @@ export function localQueueView(snapshot: TrustedOutboxSnapshot, nowSec: number, 
     }
   }
   const keyDeliveryRefusals = [...refusedWraps].map(([endpoint, value]) => ({ endpoint, note: value.note })).sort((a, b) => a.endpoint < b.endpoint ? -1 : a.endpoint > b.endpoint ? 1 : 0);
-  return { revision: snapshot.revision, configurationRevision: snapshot.configuration.revision, events, blobs, servers, mediaBelowQuorum, keyDeliveryRefusals };
+  return { revision: snapshot.revision, configurationRevision: snapshot.configuration.revision, events, blobs, servers, mediaBelowQuorum, keyDeliveryRefusals,
+    unsent: unsent + photos.filter(hash => !awaited.has(hash)).length, refused: refusedRows };
 }
 
 /** Publication of this particular save, requiring quorum for every fact in a multi-fact edit. */

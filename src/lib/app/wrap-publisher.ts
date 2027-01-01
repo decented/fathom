@@ -1,5 +1,5 @@
 import type { Clock, Fathom } from '../core';
-import { farewellRecord, planOutbox, reduceEndpoint, type AttemptOutcome, type OutboxConfiguration, type ReservedAttempt } from '../core/sync/outbox';
+import { farewellRecord, outboxQuorum, planOutbox, reduceEndpoint, type AttemptOutcome, type OutboxConfiguration, type ReservedAttempt } from '../core/sync/outbox';
 import type { RecordCapabilityRefusal, RecordPublicationRelay, RecordRelayOutcome } from '../core/sync/record-publication-capability-types';
 import { hasRemovedDevice, keysWaitingFor, shownKeysWaiting, worseKeysWaiting, type KeysWaiting } from './keys-waiting';
 import type { OutboxSendInput } from './outbox-driver';
@@ -37,6 +37,8 @@ export interface WrapPublisherPorts {
   ownKeysWait?(waits: boolean): void;
   /** Whether some of a tier's keys were left out because a device takes 256 of a tier (spec 04 §5). Shown in the Sync panel. */
   keysLeftOut?(some: boolean): void;
+  /** Whether a staged wrap that this device can send isn't on enough relays yet (spec 05 §5). For the header. */
+  unsent?(some: boolean): void;
   /** Every configured relay answered an identity-addressed wrap with an AUTH demand (spec 05 §6: identity connections never authenticate), so none can be sent from
    * here (true); false once a relay takes one again, or the relays change. */
   identityRefused?(refused: boolean): void;
@@ -173,6 +175,7 @@ export function createWrapPublisher(ports: WrapPublisherPorts): WrapPublisher {
    * still proves what is staged, so an earlier delivery can be proved before its replacement exists; once staging completes under that basis, its dead mark and keys
    * answer are forgotten and it is proved again on that pass. */
   const provedInvalid = new Map<string, string>();
+  let toldUnsent: boolean | null = null;
   /** Every pass reports, and the owner of the line ignores a repeat: a new publisher (the lifecycle makes one per record and per return) must clear what an old one left, and a removal can raise the line between passes. */
   function reportWaiting(snapshot: NonNullable<ReturnType<Fathom['snapshot']>>): void {
     if (stageWaiting === undefined) return;
@@ -408,6 +411,11 @@ export function createWrapPublisher(ports: WrapPublisherPorts): WrapPublisher {
     try { ports.ownKeysWait?.(unread && Object.values(record.devices).reduce((sum, keys) => sum + keys.length, 0) > 1); } catch (error) { report(error); }
     // Staged wraps are the queue's 1059 rows; the plain outbox leaves them blocked (no generic wrap provenance) and this lane proves each one itself.
     const wraps = read.rows.filter(row => row.row.type === 'event' && row.source.kind === 'blocked' && row.source.reason === 'unknown-wrap-provenance');
+    const tellUnsent = (): void => {
+      const relays = configuration.relays.map(target => target.id), some = wraps.some(row => !dead.has(row.row.ref) && !outboxQuorum(row.row.relays, relays).sent);
+      if (some !== toldUnsent) { toldUnsent = some; try { ports.unsent?.(some); } catch (error) { report(error); } }
+    };
+    tellUnsent();
     // Facts first: while the outbox driver has a fact due for a relay or in flight there (its receipt says due until it ends), wraps for that relay wait (a wrap in
     // flight holds its relay's event slot).
     // Facts the driver holds back (not ready, ignored, unavailable) are not due: wraps never wait behind them.
@@ -453,6 +461,7 @@ export function createWrapPublisher(ports: WrapPublisherPorts): WrapPublisher {
         if (outcome.at !== undefined) soon(outcome.at);
       }
     }
+    tellUnsent();
     reportWaiting(snapshot);
     reportIdentity(configuration.relays.map(target => target.id));
     if (farewell) reportFarewell(stagedAll, read.rows);

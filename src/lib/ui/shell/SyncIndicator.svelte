@@ -1,8 +1,9 @@
 <script lang="ts">
   import { unreadGuardians } from '../../app/unread-guardians';
   import { liveSnapshot } from '../log/live.svelte';
+  import { localSettingsState } from '../settings/local-state.svelte';
   import { t } from '../t';
-  import { syncIndicator } from './indicator';
+  import { sendingOf, syncIndicator } from './indicator';
   import { SYNC_PANEL_HREF } from './nav';
   import { waitsHere } from './waits-here';
   import { shell } from './shell.svelte';
@@ -13,11 +14,15 @@
   const localOnly = $derived(profile?.role === 'adult' && record?.storage.mode === 1
     && record.devices[profile.person]?.length === 1 && record.devices[profile.person]?.[0] === profile.device);
 
+  // What was sent is read only where something is (05 §1).
+  const relays = $derived(record?.storage.mode === 2);
+  const sync = localSettingsState(() => relays);
+
   // A child has no sync page to open (spec 15 §5): the mark is words there, and says nothing until there is something to say.
   const child = $derived(profile?.role === 'child');
   // A restored device that can't read another guardian yet isn't up to date (05 §5): the sync panel says whom to ask.
   const unread = $derived(live.value !== null && profile?.role === 'guardian' && unreadGuardians(live.value, profile.person, profile.device).length > 0);
-  const found = $derived(syncIndicator(record ? shell.snap.sessionState?.scheduler ?? null : null, shell.snap.sessionState?.signerNeedsTap === true, record?.storage.mode, shell.snap.sessionState?.keysPending === true || unread));
+  const found = $derived(syncIndicator(record ? shell.snap.sessionState?.scheduler ?? null : null, shell.snap.sessionState?.signerNeedsTap === true, record?.storage.mode, shell.snap.sessionState?.keysPending === true || unread, sendingOf(sync.status)));
   // Nor is one that waits for a yes: the frame's line says what it waits for.
   const indicator = $derived(found.kind === 'synced' && waitsHere(live.value) ? { kind: 'unknown' as const } : found);
 </script>
@@ -38,6 +43,10 @@
       {t('sync.syncing')}
     {:else if indicator.kind === 'offline'}
       {t('sync.offlineWaiting', { count: indicator.count })}
+    {:else if indicator.kind === 'unchecked'}
+      {t('sync.unchecked')}
+    {:else if indicator.kind === 'unsent'}
+      {t('sync.unsent')}
     {:else}
       {t('sync.problem')}
     {/if}
@@ -78,11 +87,11 @@
   [data-kind='synced'] .glyph::before {
     content: '\2713';
   }
-  [data-kind='syncing'] .glyph {
+  :is([data-kind='syncing'], [data-kind='unchecked'], [data-kind='unsent']) .glyph {
     color: var(--accent);
     border-style: dotted;
   }
-  [data-kind='syncing'] .glyph::before {
+  :is([data-kind='syncing'], [data-kind='unchecked'], [data-kind='unsent']) .glyph::before {
     content: '\2026';
   }
   [data-kind='offline'] .glyph {
