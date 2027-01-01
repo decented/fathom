@@ -151,22 +151,29 @@ export function currentCut(snap: Snapshot, device: string, person: string): stri
 const cutN = (cut: string): number => (cut === '0' ? 0 : Number.parseInt(cut.split(':')[0]!, 10));
 
 /**
- * Whether `device` is removed for good (02 §4, 04 §6): another device (not it) wrote or carried a removal of it, and after that a device other than it named a new
- * current root of the person's vault (a re-root, which leaves removed devices out). A device that only removed itself (a stolen device with the signer can batch a
- * self-removal with a cut far past its chain, which keeps everything it wrote) is not: the owner can still write the real cut and re-root.
+ * Whether the device that made a root had written one of these removals itself before it named the root, in its own order of facts (04 §6 "A removal without new roots"): only then is it shown that the removed device
+ * wasn't sent the root. `named` is the version that notes the root `fp` as current: one that says whose root it is, a copy, shows nothing of its maker. Another device's `l` and any date say nothing of what the maker knew.
+ */
+export function madeKnowing(named: LedgerFact, fp: string, removals: readonly LedgerFact[]): boolean {
+  const roots = named.content.set?.['roots'], note = isObject(roots) ? roots[fp] : undefined;
+  return isObject(note) && !Array.isArray(note['by']) && removals.some((r) => r.author === named.author && BigInt(r.l) < BigInt(named.l));
+}
+
+/**
+ * Whether `device` is removed for good (02 §4, 04 §6): another device (not it) that wrote or carried a removal of it named a new current root of the person's vault after that (a re-root, which leaves removed devices
+ * out). A device that only removed itself (a stolen device with the signer can batch a self-removal with a cut far past its chain, which keeps everything it wrote) is not: the owner can still write the real cut and re-root.
  */
 export function removedForGood(snap: Snapshot, person: string, device: string): boolean {
   const byOthers = removalFacts(snap, person, device).filter((f) => f.author !== device);
   if (byOthers.length === 0) return false;
-  const first = byOthers.reduce((a, b) => (BigInt(a.l) <= BigInt(b.l) ? a : b));
   const own = snap.records.at(-1)?.vaults.find((v) => v.pubkey === person);
   if (!own) return false;
   const ids = snap.model.items.get(itemKey(person, own.vaultId, 'vault.config'))?.result.state?.factIds ?? [];
   return ids.some((id) => {
     const f = snap.ledger.facts.get(id);
-    if (!f || f.author === device || BigInt(f.l) <= BigInt(first.l)) return false;
+    if (!f || f.author === device) return false;
     const roots = isObject(f.content.set) ? f.content.set['roots'] : undefined;
-    return isObject(roots) && Object.entries(roots).some(([fp, r]) => isObject(r) && r['current'] === true && typeof r['n'] === 'number' && r['n'] > 1 && !rootNotes(snap, own).first.get(fp)?.gone.includes(device));
+    return isObject(roots) && Object.entries(roots).some(([fp, r]) => isObject(r) && r['current'] === true && typeof r['n'] === 'number' && r['n'] > 1 && madeKnowing(f, fp, byOthers) && !rootNotes(snap, own).first.get(fp)?.gone.includes(device));
   });
 }
 

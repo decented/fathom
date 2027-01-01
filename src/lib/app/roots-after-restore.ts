@@ -10,7 +10,7 @@ import { rootNotes } from '../core/keys/root-notes';
 import { rootsApart, rootsApartName } from '../core/keys/roots-read';
 import { parseEpochId } from '../core/keys/vault';
 import { itemKey } from '../core/model/context';
-import { currentCut, DEVICE_REMOVAL_FLOW, peekDeviceRemoval, type RerootStep, runRemoveDevice } from './device-removal';
+import { currentCut, DEVICE_REMOVAL_FLOW, madeKnowing, peekDeviceRemoval, type RerootStep, runRemoveDevice } from './device-removal';
 import { DEVICE_REMOVAL_NAME, writeSealedJson } from './key-names';
 import { removalFacts } from './removal-signature';
 import type { PendingOutcome, ProfileSession } from './runtime';
@@ -35,7 +35,7 @@ export interface OwedRoots {
 
 /**
  * The vaults whose current root this person's removed devices have, whichever device of the person removed them: the person's own and, for a guardian, every child's, as a removal by hand takes them. A root answers
- * every removal written before it was named, for as long as it or one with a higher number is the current one. One that the family record had by then answers none, though a first configuration has named it only since.
+ * every removal that its maker had written itself before (`madeKnowing`), for as long as it or one with a higher number is the current one. One that the family record had by then answers none, though a first configuration has named it only since.
  */
 export function rootsOwed(snap: Snapshot, person: string, me: string): OwedRoots | null {
   const { ledger } = snap, here = ledger.devices.get(me);
@@ -72,7 +72,7 @@ function owedTo(snap: Snapshot, person: string, me: string | null): OwedRoots | 
     const facts = removalFacts(snap, person, device).filter((f) => f.author !== device).sort((a, b) => (BigInt(a.l) < BigInt(b.l) ? -1 : 1));
     // The identity's removal can be here before the fact of the device that made it (02 §4): then when it was signed is all that is known.
     const at = facts[0]?.createdAt ?? Math.min(...ledger.removals.filter((r) => r.device === device && r.signer === person).map((r) => r.event.created_at));
-    return [{ device, cut: bound.cut ?? currentCut(snap, device, person), first: facts[0], at, theirs: facts.length > 0 ? facts.every((f) => f.author !== me && inUse(f.author)) : others }];
+    return [{ device, cut: bound.cut ?? currentCut(snap, device, person), facts, first: facts[0], at, theirs: facts.length > 0 ? facts.every((f) => f.author !== me && inUse(f.author)) : others }];
   });
   if (removals.length === 0) return null;
   /** For each root the family record has named, the lowest `l` of a fact that brought such a version: from then on it was there, whoever has noted it in the vault's configuration since. */
@@ -88,9 +88,9 @@ function owedTo(snap: Snapshot, person: string, me: string | null): OwedRoots | 
     const { first } = rootNotes(snap, v), count = (fp: string): number => (fp === v.rootFp ? v.rootN : first.get(fp)?.n ?? 0), current = currentRootOf(snap, v);
     // One whose note was left out is put back as it was (04 §6), so it counts as the current one here.
     const now = lostRoot(snap, v) ?? { fp: current, n: count(current) }, itself = first.get(now.fp);
-    const named = [now.fp, ...Object.keys(noted).filter((fp) => fp !== now.fp && count(fp) < now.n)].flatMap((fp) => { const note = first.get(fp); return note ? [{ ...note, had: inRecord.get(`${v.vaultId}|${fp}`) }] : []; });
-    // Another person's device can have named its root before it knew of the removal, and the order of the facts says little then: that root answers only where it is the later one by its date too.
-    const open = removals.filter((r) => itself?.gone.includes(r.device) === true || !named.some(({ fact: f, gone, had }) => r.first && BigInt(f.l) > BigInt(r.first.l) && !(had !== undefined && had <= BigInt(r.first.l)) && !gone.includes(r.device) && (ledger.devices.get(f.author)?.person === person || f.createdAt >= r.first.createdAt)));
+    const named = [now.fp, ...Object.keys(noted).filter((fp) => fp !== now.fp && count(fp) < now.n)].flatMap((fp) => { const note = first.get(fp); return note ? [{ ...note, fp, had: inRecord.get(`${v.vaultId}|${fp}`) }] : []; });
+    // Any other device, the person's own too, can have made its root before it heard of the removal, and have sent it to the removed one: neither the order of the facts nor a date tells. At worst one root more is made.
+    const open = removals.filter((r) => itself?.gone.includes(r.device) === true || !named.some(({ fact: f, fp, gone, had }) => r.first && madeKnowing(f, fp, r.facts) && !(had !== undefined && had <= BigInt(r.first.l)) && !gone.includes(r.device)));
     for (const r of open) owed.add(r);
     return open.length > 0;
   });
@@ -101,8 +101,9 @@ function owedTo(snap: Snapshot, person: string, me: string | null): OwedRoots | 
 
 /** Writes such a removal down as one that is under way, with new roots owed to these vaults: `runRemoveDevice` goes on from there. `sentFirst`: each is named only once the servers have taken its locks. */
 export async function takeUp(host: SessionHost, owed: OwedRoots, vaults: readonly VaultEntry[], sentFirst = false): Promise<void> {
-  const { device, cut } = owed.devices[0]!, steps = vaults.map((v): RerootStep => ({ vaultId: v.vaultId, owner: v.pubkey, fp: null, n: 0, locked: false, configured: false, hello: false }));
-  await writeSealedJson(host.keyStore, DEVICE_REMOVAL_NAME, { v: 1, device, confirmed: true, vaults: steps, record: null, stay: [], cut, ...(sentFirst ? { sentFirst: true } : {}) });
+  // The others stay removed by it (`stay`): this device then writes each one's removal before it names a root, so that one root for each vault answers all of them.
+  const { device, cut } = owed.devices[0]!, stay = owed.devices.slice(1).map((d) => ({ device: d.device, person: host.profile.person, cut: d.cut })), steps = vaults.map((v): RerootStep => ({ vaultId: v.vaultId, owner: v.pubkey, fp: null, n: 0, locked: false, configured: false, hello: false }));
+  await writeSealedJson(host.keyStore, DEVICE_REMOVAL_NAME, { v: 1, device, confirmed: true, vaults: steps, record: null, stay, cut, ...(sentFirst ? { sentFirst: true } : {}) });
 }
 
 /**

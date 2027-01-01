@@ -56,10 +56,9 @@ describe('the vaults a removal left on their roots', () => {
       copy({ by: [f.phone] }); const now = view(f.s, [own.id]); expect(currentRootOf(now, e)).toBe(THIRD); expect(f.owed(now)?.vaults).toEqual(['sam']); expect(f.owed()?.vaults).toEqual(['sam']);
     }
   });
-  it('the other parent\'s root answers where it is later by its date too', () => {
+  it('the other parent\'s root answers none, whatever its date, until this person\'s device has made its own: a later one by the other parent leaves nothing owed then', () => {
     const f = family(), gone = f.restored(); f.names(fresh, 'dad', SECOND, 2); f.names(fresh, 'ada', FOURTH, 2); const hers = f.names('mumPhone', 'sam', THIRD, 2), at = (n: number) => withCreatedAt(view(f.s), { [gone.id]: 1_700_000_100, [hers.id]: n });
-    expect(f.owed(at(1_700_000_099))!.vaults).toEqual(['sam']); expect(f.owed(at(1_700_000_100))).toBeNull();
-    // Once this person's device has made its own, a later one by the other parent leaves nothing owed, whatever its date.
+    for (const n of [1_700_000_099, 1_700_000_100]) expect(f.owed(at(n))!.vaults).toEqual(['sam']);
     f.names(fresh, 'sam', FOURTH, 3); f.names('mumPhone', 'sam', '8'.repeat(64), 4); expect(f.owed(at(1_700_000_099))).toBeNull();
   });
   it('a root whose note was left out since still answers: it is put back as it was', () => {
