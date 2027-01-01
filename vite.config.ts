@@ -69,6 +69,17 @@ export default defineConfig({
         });
       },
     },
+    // Kit preview names every file the page loads first in one `Link` header, which grows past the 16 KB that Node takes. Where the app is served from files nothing sends it, and the page names them itself.
+    {
+      name: 'fathom-preview-no-link-header',
+      configurePreviewServer(server) {
+        server.middlewares.use((_req, res, next) => {
+          const writeHead = res.writeHead.bind(res) as (...args: unknown[]) => typeof res;
+          res.writeHead = ((...args: unknown[]) => { res.removeHeader('link'); return writeHead(...args); }) as typeof res.writeHead;
+          next();
+        });
+      },
+    },
     // Each module registers the messages it names, so a chunk carries only its own (scripts/message-registry.mjs).
     fathomMessageRegistry(),
     fathomClosure({ main: true }),
