@@ -34,6 +34,10 @@ describe('the banner of a restore that is finishing', () => {
     at.waiting = [{ what: RESTORE_RECOVER_ID, reason: 'signer-refused', detail: `${WAIT_PREFIX}${JSON.stringify({ kind: 'unseen', children: ['ab'.repeat(32)], names: ['Sam'], others: false })}` }];
     const html = shown(); expect(html).toContain('Your old device wrote things for Sam that this device has no key for.'); expect(buttons(html)).toEqual(['Try again', 'Go on without it']);
   });
+  it('says who no longer sees what while sync is off, and offers to go on or to give the restore up', () => {
+    at.waiting = [{ what: RESTORE_RECOVER_ID, reason: 'signer-refused', detail: `${WAIT_PREFIX}${JSON.stringify({ kind: 'apart', names: ['Dad'], managing: true, others: false })}` }];
+    const html = shown(); expect(html).toContain('you no longer see what Dad shared with you'); expect(html).toContain('can’t save anything for the children'); expect(buttons(html)).toEqual(['Go on', t('setup.restore.giveUp')]);
+  });
   it('offers a way out where trying again may not help', () => {
     at.waiting = [{ what: RESTORE_RECOVER_ID, reason: 'signer-refused', detail: 'corrupt-setup' }]; expect(buttons(shown())).toHaveLength(2);
   });

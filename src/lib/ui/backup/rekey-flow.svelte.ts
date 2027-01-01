@@ -172,6 +172,11 @@ class RekeyFlow {
     return this.go(this.finishing, false, this.answered, { acceptUnseen: children });
   }
 
+  /** The yes to going on though sync is off and there is another adult (spec 02 §2). */
+  goOnApart(): Promise<void> {
+    return this.go(this.finishing, false, this.answered, { acceptApart: true });
+  }
+
   /** "Finish anyway" (spec 15 §4), after the warning: the old profile's stray changes are discarded. */
   finishAnyway(): Promise<void> {
     return this.go(true);
@@ -183,7 +188,7 @@ class RekeyFlow {
     return this.go(this.finishing, false, this.answered);
   }
 
-  private async go(anyway: boolean, setAsideFamily = false, acceptDamaged?: number, answer: Pick<RekeyOptions, 'childAnswer' | 'goneDevice' | 'acceptUnread' | 'acceptKeys' | 'acceptUnseen'> = {}): Promise<void> {
+  private async go(anyway: boolean, setAsideFamily = false, acceptDamaged?: number, answer: Pick<RekeyOptions, 'childAnswer' | 'goneDevice' | 'acceptUnread' | 'acceptKeys' | 'acceptUnseen' | 'acceptApart'> = {}): Promise<void> {
     return shell.ordinary(async ordinarySignal => {
       if (this.busy) return;
       this.finishing = anyway;

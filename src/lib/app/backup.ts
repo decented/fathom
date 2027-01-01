@@ -282,6 +282,8 @@ export interface RestoreProgress {
   from: string;
   /** Blobs in the file that didn't match their names (05 §9), once every event is in: kept here so a reload before the end can still say so. */
   damaged?: number;
+  /** The person agreed that they and the other adults don't see each other's entries until sync is on (`confirmApart`). */
+  apart?: true;
 }
 
 /** The restore progress on a profile row, checked; null for a row with none. Throws `CorruptSetup` for a field that is not what was written. */
@@ -296,7 +298,7 @@ export function restoreOf(row: Pick<ProfileRow, 'setup'>): RestoreProgress | nul
   }
   const damaged = r['damaged'];
   if (damaged !== undefined && (typeof damaged !== 'number' || !Number.isSafeInteger(damaged) || damaged <= 0)) throw new CorruptSetup('restore progress');
-  return { phase: r['phase'], hash: r['hash'], familyId: r['familyId'], anchor: r['anchor'], from: r['from'], ...(damaged !== undefined ? { damaged } : {}) };
+  return { phase: r['phase'], hash: r['hash'], familyId: r['familyId'], anchor: r['anchor'], from: r['from'], ...(damaged !== undefined ? { damaged } : {}), ...(r['apart'] === true ? { apart: true as const } : {}) };
 }
 
 // ---- restore ---------------------------------------------------------------------------------------------------------------------------
@@ -340,9 +342,19 @@ export interface RestorePorts {
 /** What the person is shown before anything of a backup is stored (spec 05 §9). `at`: the date the file carries, or (`from: 'newest'`) its newest entry's, in seconds; null when neither can be read. */
 export interface BackupShown { at: number | null; from: 'file' | 'newest'; /** The file's family keeps its data on this device only: later work is not looked for on any relay. */ deviceOnly: boolean }
 
+/** The other adults of a family that has sync off, whose sight of the person's entries, and the person's of theirs, ends with a new device key (spec 02 §2 "Two adults without sync"). `managing`: whether the person manages the family. */
+export interface Apart { names: string[]; managing: boolean }
+/** Null with sync, where the new device is sent keys and sends its own, and where there is no other adult. */
+export function apartFrom(record: Pick<FamilyRecord, 'storage' | 'guardians' | 'managing'>, person: string): Apart | null {
+  const names = record.guardians.filter((g) => g.pubkey !== person).map((g) => g.name);
+  return record.storage.mode !== 1 || names.length === 0 ? null : { names, managing: record.managing === person };
+}
+
 export interface RestoreHooks {
   /** Shown before the first store write: how old the backup is, and that work after it may be affected. Resolves false when the person stops. Absent: nothing is shown. */
   confirmBackup?(shown: BackupShown, signal: AbortSignal): Promise<boolean>;
+  /** Asked before the first store write where the file's family has sync off and another adult: who no longer sees what. Resolves false when the person stops. Absent: asked before the first signature instead. */
+  confirmApart?(apart: Apart, signal: AbortSignal): Promise<boolean>;
   /** Asked when the managing guardian the file names is not the person; resolves false when the person declines (or the signal aborts). */
   confirmAnchor(choice: AnchorChoice, signal: AbortSignal): Promise<boolean>;
   onProgress?(p: RestoreProgressInfo): void;
@@ -668,6 +680,8 @@ async function importOpened(r: Run, contents: OpenedExport, begun: RestoreProgre
     if (!latest) return halt('no-family-record');
     if (recordRole(latest, r.row.person) !== 'guardian') return halt('not-a-member');
     if (progress === null && hooks.confirmBackup && !(await ask(hooks.confirmBackup(backupShown(contents, latest), signal), signal))) return halt('stopped');
+    const apart = progress === null ? apartFrom(latest, r.row.person) : null;
+    if (apart !== null && hooks.confirmApart && !(await ask(hooks.confirmApart(apart, signal), signal))) return halt('stopped');
     let anchor: string;
     if (progress !== null) anchor = progress.anchor; // already confirmed by this person on an earlier run of this very file
     else {
@@ -685,7 +699,7 @@ async function importOpened(r: Run, contents: OpenedExport, begun: RestoreProgre
     if (from === undefined) return halt('cannot-open');
     if (progress === null) {
       // Written before the first store write: a reload finds which file this restore is of and who was confirmed.
-      progress = { phase: 'importing', hash: contents.hash, familyId, anchor, from };
+      progress = { phase: 'importing', hash: contents.hash, familyId, anchor, from, ...(apart !== null && hooks.confirmApart ? { apart: true as const } : {}) };
       r.row = await writeProgress(r, progress);
     }
     await ports.checkpoint?.('after-persist:importing');
@@ -761,7 +775,7 @@ async function finish(r: Run, p: RestoreProgress): Promise<RestoreOutcome> {
   const label = r.hooks.deviceLabel ?? 'This device';
   const platform = r.hooks.platform ?? 'web';
   // The recovery is noted BEFORE the setup is `done`, so a crash between the two leaves a restore to finish, never a done profile that forgot its recovery.
-  await ports.db.putSetting(restoreRecoverKey(r.id), JSON.stringify({ from: p.from, label, platform }));
+  await ports.db.putSetting(restoreRecoverKey(r.id), JSON.stringify({ from: p.from, label, platform, ...(p.apart ? { apart: true } : {}) }));
   await ports.checkpoint?.('after-persist:recover-note');
   const fresh = (await ports.db.profile(r.id))!;
   const seq = setupSeq(fresh.setup);
@@ -860,6 +874,8 @@ export interface RecoverNote {
   kidsGone?: string[];
   /** The children of whose vault nothing can be read, as the person was told: a device may have been set up for one of them that can't be seen yet. */
   unseen?: string[];
+  /** With sync off, the person agreed that they and the other adults don't see each other's entries until it is on (spec 02 §2 "Two adults without sync"). */
+  apart?: true;
 }
 
 /** The recovery's to-do note as saved (`restoreRecoverKey`): null when there is none, `'corrupt'` when there is one that is not what `finish` wrote (never read as "no recovery to do"). */
@@ -874,7 +890,7 @@ export function readRecoverNote(raw: string | null): RecoverNote | 'corrupt' | n
     const gone = keys(n['gone']), kidsKept = keys(n['kidsKept']), kidsGone = keys(n['kidsGone']), unseen = keys(n['unseen']);
     const stay = readStanding(n['stay']), hidden = typeof n['hidden'] === 'number' && Number.isSafeInteger(n['hidden']) && n['hidden'] > 0 ? n['hidden'] : 0;
     return { from: n['from'], label: n['label'], platform: n['platform'], ...(gone.length > 0 ? { gone } : {}), ...(kidsKept.length > 0 ? { kidsKept } : {}), ...(kidsGone.length > 0 ? { kidsGone } : {}), ...(unseen.length > 0 ? { unseen } : {}), ...(stay.length > 0 ? { stay } : {}), ...(hidden > 0 ? { hidden } : {}), ...(without.length > 0 ? { without } : {}), ...(missing > 0 ? { missing } : {}),
-      ...(n['unsure'] === true ? { unsure: true as const } : {}), ...(n['later'] === true ? { later: true as const } : {}), ...(typeof n['keys'] === 'string' && HEX64.test(n['keys']) ? { keys: n['keys'] } : {}) };
+      ...(n['unsure'] === true ? { unsure: true as const } : {}), ...(n['later'] === true ? { later: true as const } : {}), ...(n['apart'] === true ? { apart: true as const } : {}), ...(typeof n['keys'] === 'string' && HEX64.test(n['keys']) ? { keys: n['keys'] } : {}) };
   } catch {
     return 'corrupt';
   }
@@ -1041,6 +1057,7 @@ export async function goOnWithRestore(session: ProfileSession, ports: Pick<Recov
   else if (wait.kind === 'child') { const at = wait.remove ? 'kidsGone' : 'kidsKept'; next[at] = [...new Set([...(note[at] ?? []), wait.device])]; }
   else if (wait.kind === 'keys') next.keys = wait.root;
   else if (wait.kind === 'unseen') next.unseen = [...new Set([...(note.unseen ?? []), ...wait.children])];
+  else if (wait.kind === 'apart') next.apart = true;
   else next.later = true;
   await ports.db.putSetting(key, JSON.stringify(next));
   session.retry();
@@ -1125,7 +1142,7 @@ export async function recoverAgain(session: ProfileSession, ports: RecoveryPorts
   // The device it replaced: only a recovery has the identity remove one.
   const old = [...snap.ledger.devices].find(([, b]) => b.person === person && b.by === 'identity');
   if (old === undefined) return false;
-  await ports.db.putSetting(restoreRecoverKey(id), JSON.stringify({ from: old[0], label: 'This device', platform: 'web' }));
+  await ports.db.putSetting(restoreRecoverKey(id), JSON.stringify({ from: old[0], label: 'This device', platform: 'web', apart: true })); // Its keys are new already: that question is past.
   return resumeRecovery(session, ports);
 }
 
@@ -1186,6 +1203,9 @@ export async function recoverRestored(host: SessionHost, ports: RecoveryPorts, n
       // spec 02 §2 "Another device": core's recovery removes every live device of the person, which would cut a phone still in use. So each one beside the exporting device is asked about first,
       // here, on what the relays hold by now, one at a time: the person still has it (this restore is given up), or doesn't, and it goes with the recovery. The listed ones come first, then the last
       // ones added, up to `UNLISTED_NAMED`; of the rest the number is told, before the first signature.
+      // A file made while sync was on says nothing of it: the relays' newest record does, and it is asked before anything is signed.
+      const apart = note.apart ? null : apartFrom(snap.records.at(-1)!, person);
+      if (apart !== null) return refusedFor({ kind: 'apart', ...apart, others: false });
       const me = host.device.pubkey, inRecord = (at: Snapshot): readonly string[] => at.records.at(-1)!.devices[person] ?? [];
       const askNext = async (at: Snapshot, others: readonly OtherDevice[]): Promise<PendingOutcome | null> => {
         const next = others.find((d) => d.listed) ?? (agreed(at) < UNLISTED_NAMED ? others[0] : undefined);

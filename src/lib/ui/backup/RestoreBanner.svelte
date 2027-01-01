@@ -71,12 +71,13 @@
       {#if goOnFailed}<p role="alert">{t('restore.finishing.goOnFailed')}</p>{/if}
     {/if}
     {#if 'wait' in finishing}
+      {@const apart = finishing.wait.kind === 'apart'}
       {#if confirmingGoOn === JSON.stringify(finishing.wait)}
-        <p>{t(finishing.warning)}</p>
-        <button type="button" onclick={() => void goOn()}>{t('restore.finishing.goOnConfirm')}</button>
+        <p>{t(finishing.warning, finishing.params)}</p>
+        <button type="button" onclick={() => void goOn()}>{t(apart ? 'restore.apart.yes' : 'restore.finishing.goOnConfirm')}</button>
         <button type="button" onclick={() => (confirmingGoOn = null)}>{t('restore.finishing.stopKeep')}</button>
       {:else}
-        <button type="button" onclick={() => { if ('wait' in finishing) confirmingGoOn = JSON.stringify(finishing.wait); }}>{t('restore.finishing.goOn')}</button>
+        <button type="button" onclick={() => { if ('wait' in finishing) confirmingGoOn = JSON.stringify(finishing.wait); }}>{t(apart ? 'restore.finishing.stayGoOn' : 'restore.finishing.goOn')}</button>
       {/if}
       {#if goOnFailed}<p role="alert">{t('restore.finishing.goOnFailed')}</p>{/if}
     {/if}

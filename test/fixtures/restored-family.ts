@@ -4,7 +4,7 @@ import { toHex } from '../../src/lib/core/bytes';
 import { readFactHeader } from '../../src/lib/core/crypto/fact-cipher';
 import { openFact } from '../../src/lib/core/events/seal';
 import { epochIndexName, epochKeyName } from '../../src/lib/core/keys/keyring';
-import { goOnWithRestore, makeExport, RECOVERY_ID, restoreFromFile, resumeRecovery } from '../../src/lib/app/backup';
+import { goOnWithRestore, makeExport, RECOVERY_ID, restoreFromFile, type RestoreHooks, resumeRecovery } from '../../src/lib/app/backup';
 import { restoreRecoverKey } from '../../src/lib/app/device-db';
 import { DEVICE_REMOVAL_FLOW, peekDeviceRemoval, runRemoveDevice } from '../../src/lib/app/device-removal';
 import { answerUsedBefore, signIn } from '../../src/lib/app/first-run';
@@ -54,12 +54,12 @@ function device(f: Family, who: 'mum' | 'dad', seed: string) {
 }
 
 /** The new device, signed in and restored from the file; its recovery goes on with `finish`. The person says of every other device it asks about that it is gone. */
-export async function restoredPhone(f: Family, who: 'mum' | 'dad', file: Uint8Array, seed = 'restored') {
+export async function restoredPhone(f: Family, who: 'mum' | 'dad', file: Uint8Array, seed = 'restored', hooks: Partial<RestoreHooks> = {}) {
   const { w, phone } = device(f, who, seed), signed = await signIn(w.signInPorts, { onUri: () => undefined });
   if (!signed.ok) throw new Error(signed.reason);
   await answerUsedBefore(w.db, signed.profile.id, true);
   const out = await restoreFromFile((await w.db.profile(signed.profile.id))!, file, { db: w.db, locks: w.locks, clock: w.clock, rng: w.rng, keyStoreFor: w.keyStoreFor, openStore: w.familyPorts.openStore, deleteStore: w.familyPorts.deleteStore,
-    reconnectSigner: w.main.ports.reconnectSigner, onError: (e) => void f.errors.push(String(e)) }, { confirmAnchor: async () => true, deviceLabel: 'New phone', platform: 'web' });
+    reconnectSigner: w.main.ports.reconnectSigner, onError: (e) => void f.errors.push(String(e)) }, { confirmAnchor: async () => true, deviceLabel: 'New phone', platform: 'web', ...hooks });
   if (!out.ok) throw new Error(JSON.stringify(out));
   const p = phone(out.profile.id), gone: string[] = [], left = async (): Promise<boolean> => (await w.db.setting(restoreRecoverKey(p.id))) !== null;
   await p.open();

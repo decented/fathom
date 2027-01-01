@@ -44,7 +44,7 @@ import type { StaysRemovedList } from './confirm';
 import { signStaying, stayingRemoved } from './stays-removed';
 import { type ChildProfileProgress, profileOf, readChildProfileProgress, Stop, signAndSaveVersion, unlistedChildProfile, vaultFor, writeChildProfileProgress } from './child-profile';
 import { CHUNK_BYTES, publishOwn, replayState, takeFor, replayTo } from './exchange';
-import { addedAs, kidsNamed, namedKid, nobodysRoot, otherLiveDevices, readBeforeCut, readRecoverNote, rootLookedFor, UNLISTED_NAMED } from './backup';
+import { addedAs, type Apart, apartFrom, kidsNamed, namedKid, nobodysRoot, otherLiveDevices, readBeforeCut, readRecoverNote, rootLookedFor, UNLISTED_NAMED } from './backup';
 import { removalNamedDevices } from '../core/bindings/signer-only';
 import { cannotKeep } from './child-writing';
 import { type KidsNamed, readRestoreWait } from './restore-wait';
@@ -185,6 +185,8 @@ export interface RekeyOptions {
   acceptKeys?: string;
   /** The person's yes to going on without what these children's vaults hold, as the `unseen` question named them (spec 02 §2). Kept with the progress. */
   acceptUnseen?: readonly string[];
+  /** The person's yes to the `apart` question (spec 02 §2). Kept with the progress. */
+  acceptApart?: true;
 }
 
 export interface UnescrowedChild {
@@ -244,6 +246,8 @@ export type RekeyResult =
   /** Nothing is signed yet. Nothing in these children's vaults can be read here, and a device that goes wrote there, so it may have set up a device for one of them that can't be asked about (spec 02 §2 "A child's
    * device that can't be seen yet"). The person goes on with `acceptUnseen`; such a device is asked about once it shows. */
   | { ok: false; reason: 'unseen'; step: RekeyStep; children: string[]; names: string[] }
+  /** Nothing is signed yet. Sync is off and there is another adult: until it is on they and the person don't see each other's entries (spec 02 §2 "Two adults without sync"). The person goes on with `acceptApart`. */
+  | ({ ok: false; reason: 'apart'; step: RekeyStep } & Apart)
   /** The signer is not this profile's person (spec 15 §4: the same person). The new keys are gone; the person disconnects the new key in My Signet. */
   | { ok: false; reason: 'different-identity'; disconnect: Disconnect }
   | { ok: false; reason: 'pairing-failed'; error: PairingErrorName }
@@ -982,6 +986,13 @@ async function stepRecovering(c: Ctx): Promise<void> {
   // came after a yes: here it is better to refuse once too often. The way back is on the other device (15 §1).
   const removed = before !== null && removalNamedDevices(before.ledger).has(c.p.oldDevice);
   if (listed.length > 0 && removed) return refused(c, 'removed-here');
+  const noted = c.p.restoreFrom === undefined ? null : readRecoverNote(await c.ports.db.setting(restoreRecoverKey(c.id))), said = noted === 'corrupt' ? null : noted;
+  // spec 02 §2 "Two adults without sync": by now the newest record is known. First of all, since somebody may give the attempt up for it. What they said in a restore this re-key takes over stands.
+  const apart = open && !c.p.apart && !said?.apart ? apartFrom(before.records.at(-1)!, person) : null;
+  if (apart !== null) {
+    if (c.opts.acceptApart !== true) return halt({ ok: false, reason: 'apart', step: c.p.step, ...apart });
+    await move(c, { step: 'recovering', apart: true });
+  }
   const next = listed.find((d) => !agreed.includes(d) || lost(d) > toldHidden(d));
   if (next !== undefined) {
     // What would show that this device was removed can be on the relays alone: where none was read, only a yes to the question that says so counts.
@@ -991,7 +1002,6 @@ async function stepRecovering(c: Ctx): Promise<void> {
   }
   const unsure = others.map((d) => d.device).filter((d) => !listed.includes(d)), gone = [...new Set([...(c.p.added ?? []), ...unsure])], leaving = [...new Set([...own, ...agreed.filter(bound), ...gone.filter(bound)])];
   // spec 02 §2: with relays a child's device can be the child's own phone, so the person is asked about each. What they said in a restore this re-key takes over stands.
-  const noted = c.p.restoreFrom === undefined ? null : readRecoverNote(await c.ports.db.setting(restoreRecoverKey(c.id))), said = noted === 'corrupt' ? null : noted;
   if (said?.keys !== undefined && c.p.keys === undefined) await move(c, { step: 'recovering', keys: said.keys });
   // spec 02 §2 "A child's device that can't be seen yet": said once of each child, before the questions about those that can be seen.
   const toldOf = new Set([...(said?.unseen ?? []), ...(c.p.unseen ?? [])]), dark = open ? unreadChildren(before, leaving).filter((k) => !toldOf.has(k.pubkey)) : [];

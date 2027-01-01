@@ -5,7 +5,7 @@ import OwnDeviceAsk from './OwnDeviceAsk.svelte';
 // Spec 02 §2 "Another device": what a new sign-in says of another device of the person's, of relays it couldn't read, and of a phone that was removed itself. The real flow and screen, with the re-key stood in for.
 const rekey = vi.hoisted(() => ({ given: [] as Record<string, unknown>[], answers: [] as unknown[], cancellable: true }));
 vi.mock('$app/state', () => ({ page: { url: new URL('http://localhost/setup/forgotten?profile=p1') } }));
-vi.mock('../../app/rekey', () => ({ rekeyProfile: async (_p: unknown, _ports: unknown, { goneDevice, childAnswer, acceptUnread, acceptStay, acceptKeys, acceptUnseen }: Record<string, unknown>) => { rekey.given.push(JSON.parse(JSON.stringify({ goneDevice, childAnswer, acceptUnread, acceptStay, acceptKeys, acceptUnseen })) as Record<string, unknown>); return rekey.answers.shift(); }, finishRekeyAnyway: async () => { throw new Error('not in this test'); }, canCancelRekey: async () => rekey.cancellable }));
+vi.mock('../../app/rekey', () => ({ rekeyProfile: async (_p: unknown, _ports: unknown, { goneDevice, childAnswer, acceptUnread, acceptStay, acceptKeys, acceptUnseen, acceptApart }: Record<string, unknown>) => { rekey.given.push(JSON.parse(JSON.stringify({ goneDevice, childAnswer, acceptUnread, acceptStay, acceptKeys, acceptUnseen, acceptApart })) as Record<string, unknown>); return rekey.answers.shift(); }, finishRekeyAnyway: async () => { throw new Error('not in this test'); }, canCancelRekey: async () => rekey.cancellable }));
 vi.mock('../../app/rekey-state', () => ({ findRekey: async () => ({ id: 'new' }), rekeyOf: () => null, rekeyRoute: () => 'rekey' }));
 vi.mock('../shell/shell.svelte', () => ({ shell: { snap: { screen: 'picker', sessionState: null, rekeys: [] }, db: { profile: async () => null }, device: null, ordinary: (run: (s: AbortSignal) => unknown) => Promise.resolve(run(new AbortController().signal)),
   rekeyPorts: (extra: object) => extra, restorePorts: () => ({}), refreshSetups: async () => undefined } }));
@@ -50,4 +50,11 @@ it('says whose device can\'t be seen yet, offers to try again, to go on and to g
 it('hands on that the question named relays that weren\'t read', async () => {
   rekey.given.length = 0; const e = 'e'.repeat(64); rekey.answers.push({ ok: false, reason: 'waiting', step: 'recovering' });
   await rekeyFlow.goneDevice(e, 0, true); expect(rekey.given.map((g) => g['goneDevice'])).toEqual([{ device: e, unread: true }]);
+});
+it('says who no longer sees what while sync is off, offers to go on and to give up, and hands on the yes', async () => {
+  for (const managing of [true, false]) {
+    rekey.given.length = 0; rekey.answers.push({ ok: false, reason: 'apart', step: 'recovering', names: ['Dad'], managing }, { ok: false, reason: 'waiting', step: 'recovering' });
+    await rekeyFlow.begin(); const html = shown(); expect(html).toContain('you no longer see what Dad shared with you'); expect(html.includes('can’t save anything for the children')).toBe(managing); expect(html).toContain('It comes back once the managing guardian has turned sync on');
+    for (const press of ['Go on', 'Give this attempt up']) expect(html.split(`${press}</button>`)).toHaveLength(2); await rekeyFlow.goOnApart(); expect(rekey.given.map((g) => g['acceptApart'])).toEqual([undefined, true]);
+  }
 });

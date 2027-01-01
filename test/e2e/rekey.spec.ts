@@ -28,7 +28,7 @@ test('forgotten PIN: sign in again, everything comes across, the old profile is 
   await expect(page.getByText('One thing cannot move: drafts you started but did not save.')).toBeVisible();
   await page.getByRole('button', { name: 'Sign in with Signet' }).click();
 
-  await expect(page.getByText('You are signed in again. Everything is still here.')).toBeVisible({ timeout: 90_000 });
+  await expect(page.getByText('You are signed in again. What was kept here has been moved across.')).toBeVisible({ timeout: 90_000 });
   await expect(page.getByText('Drafts you had started but not saved could not be moved.')).toBeVisible();
   const profilesAfter = await page.evaluate(async () => (await indexedDB.databases()).map((d) => d.name).sort());
   // The old profile's database is deleted and a new one stands in its place.
@@ -297,7 +297,7 @@ test('a reload in the middle of the re-key: the picker offers "Continue", and it
   await expect(page.getByText('A sign-in is already under way for this profile. Carry on to finish it.')).toBeVisible();
   await page.getByRole('button', { name: 'Continue', exact: true }).click();
 
-  await expect(page.getByText('You are signed in again. Everything is still here.')).toBeVisible({ timeout: 90_000 });
+  await expect(page.getByText('You are signed in again. What was kept here has been moved across.')).toBeVisible({ timeout: 90_000 });
   await expect(page.getByText('Drafts you had started but not saved could not be moved.')).toBeVisible();
   await page.getByRole('button', { name: 'Back to Fathom' }).click();
   await nav(page, '/log');

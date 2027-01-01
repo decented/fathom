@@ -75,7 +75,7 @@ describe('the children\'s devices in a restore, over relays', () => {
 
 describe('without relays', () => {
   it('nothing is asked: the person is told whose profiles go with the old device, and goes on', async () => {
-    const f = asking({ mode: 1 }); await f.begin(); const w = await f.round(); if (w?.kind !== 'stay' || !w.kids) throw new Error(JSON.stringify(w));
+    const f = asking({ mode: 1 }); await f.begin({ apart: true }); /* asked before: two-adults-without-sync.test.ts */ const w = await f.round(); if (w?.kind !== 'stay' || !w.kids) throw new Error(JSON.stringify(w));
     expect(w.kids).toMatchObject({ lived: true, more: [] }); expect(w.kids.named.map((d) => d.child).sort()).toEqual(['Ada', 'Sam', 'Sam']); await f.answer(w);
     expect(await f.round()).toBeNull(); expect([...f.told[0]!.replaces!].sort()).toEqual(keys(f.phone, f.samPhone, f.tabletSam, f.tabletAda));
   });

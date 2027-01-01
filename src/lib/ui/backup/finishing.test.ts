@@ -21,6 +21,7 @@ describe('what the finishing banner says while a restore waits for the relays', 
     expect(view({ kind: 'missing', count: 0, unsure: true, others: true })).toMatchObject({ id: 'restore.finishing.unsure' });
     expect(view({ kind: 'unseen', children: ['ab'.repeat(32)], names: ['Sam', 'Ada'], others: false })).toMatchObject({ id: 'restore.finishing.unseen', params: { names: 'Sam, Ada' }, retry: true, warning: 'restore.finishing.unseenWarning' });
     expect(view({ kind: 'keys', root: 'ab'.repeat(32), others: false })).toMatchObject({ id: 'restore.finishing.keys', retry: true, others: false, warning: 'restore.finishing.keysWarning' });
+    for (const managing of [true, false]) expect(view({ kind: 'apart', names: ['Dad', 'Gran'], managing, others: false })).toMatchObject({ id: managing ? 'restore.apart.managing' : 'restore.apart.other', params: { names: 'Dad, Gran' }, retry: false, warning: 'restore.apart.back', giveUp: true });
     expect(view({ kind: 'later', others: false })).toMatchObject({ id: 'restore.finishing.later', warning: 'restore.finishing.laterWarning' });
   });
   it('says of that count that something deleted meanwhile can be among it: what it was is known to nobody once it is gone', () => {

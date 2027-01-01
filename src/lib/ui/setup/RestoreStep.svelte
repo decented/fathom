@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { AnchorChoice, BackupShown, RestoreOutcome, RestoreProgressInfo } from '../../app/backup';
+  import type { AnchorChoice, Apart, BackupShown, RestoreOutcome, RestoreProgressInfo } from '../../app/backup';
   import { dateIn } from '../../views';
   import { longDate } from '../log/format';
   import { deviceClock } from '../plan/browser';
@@ -83,6 +83,7 @@
   let progress = $state.raw<RestoreProgressInfo | null>(null);
   let shownBackup = $state.raw<{ shown: BackupShown; answer(yes: boolean): void } | null>(null);
   let anchor = $state.raw<{ choice: AnchorChoice; answer(yes: boolean): void } | null>(null);
+  let apart = $state.raw<{ of: Apart; answer(yes: boolean): void } | null>(null);
   let giveUp = $state<'asking' | null>(null);
   // A restore that stopped for good (spec 01 §4 "Resuming, in detail": another live device, a file that cannot be opened, a family that does not match; also a record that does not name the
   // person, no trusted record, and root locks that will not open) can be given up while the person has authored nothing. Offered when Remove is not (family data is in already).
@@ -134,6 +135,20 @@
     });
   }
 
+  /** Sync is off and there is another adult: who no longer sees what, before anything is stored (spec 02 §2). */
+  function confirmApart(of: Apart, signal: AbortSignal): Promise<boolean> {
+    return new Promise((resolve) => {
+      const settle = (yes: boolean): void => {
+        signal.removeEventListener('abort', onAbort);
+        apart = null;
+        resolve(yes);
+      };
+      const onAbort = (): void => settle(false);
+      signal.addEventListener('abort', onAbort, { once: true });
+      apart = { of, answer: settle };
+    });
+  }
+
   function confirmAnchor(choice: AnchorChoice, signal: AbortSignal): Promise<boolean> {
     return new Promise((resolve) => {
       const settle = (yes: boolean): void => {
@@ -174,6 +189,7 @@
         const { restoreFromFile } = await import('../../app/backup');
         const out: RestoreOutcome = await restoreFromFile({ id }, source, ports, {
           confirmBackup,
+          confirmApart,
           confirmAnchor,
           onProgress: (p) => (progress = p),
           signal: AbortSignal.any([ordinarySignal, controller.signal]),
@@ -283,6 +299,17 @@
           <div class="actions">
             <button type="button" class="primary" onclick={() => shownBackup?.answer(true)}>{t('setup.restore.dateYes')}</button>
             <button type="button" onclick={() => shownBackup?.answer(false)}>{t('setup.restore.dateNo')}</button>
+          </div>
+        </section>
+      {:else if apart}
+        {@const names = apart.of.names.join(', ')}
+        <section aria-labelledby="apart-title" class="notice">
+          <h2 id="apart-title">{t('restore.apart.title')}</h2>
+          <p>{t(apart.of.managing ? 'restore.apart.managing' : 'restore.apart.other', { names })}</p>
+          <p>{t('restore.apart.back', { names })}</p>
+          <div class="actions">
+            <button type="button" class="primary" onclick={() => apart?.answer(false)}>{t('setup.restore.dateNo')}</button>
+            <button type="button" onclick={() => apart?.answer(true)}>{t('restore.apart.yes')}</button>
           </div>
         </section>
       {:else if anchor}

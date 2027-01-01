@@ -31,6 +31,7 @@
   let confirmingUnread = $state(false);
   let confirmingKeys = $state<string | null>(null);
   let confirmingUnseen = $state(false);
+  let confirmingApart = $state(false);
 
   onMount(() => {
     return () => flow.destroy();
@@ -198,6 +199,11 @@
       {:else if phase.failure.reason === 'unseen'}
         <p role="status">{t('lock.rekey.unseen', { names: phase.failure.names.join(', ') })}</p>
         {#if confirmingUnseen}<p class="warn">{t('restore.finishing.unseenWarning')}</p>{/if}
+      {:else if phase.failure.reason === 'apart'}
+        {@const names = phase.failure.names.join(', ')}
+        <p role="status">{t('lock.rekey.stay')}</p>
+        <p>{t(phase.failure.managing ? 'restore.apart.managing' : 'restore.apart.other', { names })}</p>
+        <p class="warn">{t('restore.apart.back', { names })}</p>
       {:else if phase.failure.reason === 'many-damaged'}
         <p class="problem" role="alert">{t('lock.rekey.manyDamaged', { count: phase.failure.count })}</p>
       {:else if phase.failure.reason === 'too-many-damaged'}
@@ -246,6 +252,12 @@
               <button type="button" aria-disabled={flow.busy} onclick={() => { confirmingUnseen = false; void flow.goOnUnseen(children); }}>{t('restore.finishing.goOnConfirm')}</button>
             {:else}
               <button type="button" onclick={() => (confirmingUnseen = true)}>{t('restore.finishing.goOn')}</button>
+            {/if}
+          {:else if phase.failure.reason === 'apart'}
+            {#if confirmingApart}
+              <button type="button" aria-disabled={flow.busy} onclick={() => { confirmingApart = false; void flow.goOnApart(); }}>{t('restore.apart.yes')}</button>
+            {:else}
+              <button type="button" onclick={() => (confirmingApart = true)}>{t('restore.finishing.stayGoOn')}</button>
             {/if}
           {:else if phase.failure.reason === 'many-damaged'}
             {@const count = phase.failure.count}

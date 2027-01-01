@@ -70,6 +70,8 @@ export interface RekeyProgress {
   keys?: string;
   /** From `recovering`: the children in whose vault nothing can be read here, of whom the person was told that a device of theirs can't be seen yet (02 §2). */
   unseen?: string[];
+  /** From `recovering`: with sync off, the person agreed that they and the other adults don't see each other's entries until it is on (02 §2). */
+  apart?: true;
   /** From `recovering`: the newest record version the import brought. A later one, read from a relay, can name a root that is still on its way: that is no gap in the import (15 §4). */
   imported?: string;
 }
@@ -172,6 +174,10 @@ export function rekeyOf(row: Pick<ProfileRow, 'setup'>): RekeyProgress | null {
   if (r['unseen'] !== undefined) {
     if (!strings(r['unseen']) || !r['unseen'].every((x) => HEX64.test(x))) throw new CorruptSetup('re-key progress');
     out.unseen = r['unseen'];
+  }
+  if (r['apart'] !== undefined) {
+    if (r['apart'] !== true) throw new CorruptSetup('re-key progress');
+    out.apart = true;
   }
   if (r['hidden'] !== undefined) {
     if (!Number.isSafeInteger(r['hidden'])) throw new CorruptSetup('re-key progress');

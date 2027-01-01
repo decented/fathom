@@ -15,6 +15,8 @@ export type FinishingView =
   | { id: 'restore.finishing.waiting'; reason: MessageId; retry: boolean }
   /** The relays are read before the old device is cut (spec 02 §2): something is not read, or known to be missing. Try again, or go on without it after `warning` and a yes. */
   | { id: 'restore.finishing.relays' | 'restore.finishing.part' | 'restore.finishing.inbox' | 'restore.finishing.missing' | 'restore.finishing.unsure' | 'restore.finishing.later' | 'restore.finishing.keys' | 'restore.finishing.unseen'; params: Record<string, string | number>; retry: true; others: boolean; wait: RestoreWait; warning: MessageId }
+  /** Nothing is signed yet: sync is off, and the person and the family's other adults won't see each other's entries until it is on (spec 02 §2). They go on after `warning` and a yes, or give the restore up. */
+  | { id: 'restore.apart.managing' | 'restore.apart.other'; params: Record<string, string>; retry: false; others: false; wait: RestoreWait; warning: 'restore.apart.back'; giveUp: true }
   /** Nothing is signed yet: other devices stay removed (spec 02 §4), or some of what the old device wrote stays hidden. The person is told, and goes on. */
   | { id: 'restore.finishing.stay'; retry: false; staying: Extract<RestoreWait, { kind: 'stay' }> }
   /** The old device had set up a device for a child, who may still use it (spec 02 §2): it stays, or it is removed too. */
@@ -44,6 +46,7 @@ export function finishingView(w: Waiting | undefined): FinishingView {
     }
     if (wait.kind === 'child') return { id: wait.label === '' ? 'restore.finishing.childPhoneUnnamed' : 'restore.finishing.childPhone', retry: false, child: wait };
     if (wait.kind === 'stay') return { id: 'restore.finishing.stay', retry: false, staying: wait };
+    if (wait.kind === 'apart') return { id: wait.managing ? 'restore.apart.managing' : 'restore.apart.other', params: { names: wait.names.join(', ') }, retry: false, others: false, wait, warning: 'restore.apart.back', giveUp: true };
     const base = { retry: true as const, others: wait.others, wait };
     if (wait.kind === 'later') return { id: 'restore.finishing.later', params: {}, ...base, warning: 'restore.finishing.laterWarning' };
     if (wait.kind === 'keys') return { id: 'restore.finishing.keys', params: {}, ...base, warning: 'restore.finishing.keysWarning' };
