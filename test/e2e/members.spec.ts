@@ -2,7 +2,7 @@ import { type Locator, type Page } from '@playwright/test';
 import { expect, test } from './base';
 import { expectNoSeriousViolations } from './axe';
 import { makeFixture, tempDir } from './fixtures/exports';
-import { handOver, addChildWithProfile, firstRun, nav, signerRequests, startRestore } from './helpers';
+import { handOver, addChildWithProfile, firstRun, goOnApart, nav, signerRequests, startRestore } from './helpers';
 
 async function openFamily(page: Page): Promise<void> {
   await nav(page, '/settings');
@@ -120,6 +120,7 @@ test('a guardian edits a child; member, space and profile labels agree, and the 
 test('an ordinary guardian can see members but has no name or colour editing controls', async ({ page }) => {
   const file = await makeFixture(tempDir('member-permissions'), 'ordinary-guardian.fathom', { facts: 1, otherManager: { name: 'Casey' } });
   await startRestore(page, file.path);
+  await goOnApart(page);
   await expect(page.getByRole('heading', { name: 'Is this the right guardian?' })).toBeVisible({ timeout: 60_000 });
   await page.getByRole('button', { name: 'Yes, that is right' }).click();
   await expect(page.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });

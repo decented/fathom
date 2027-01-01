@@ -4,7 +4,7 @@ import { expect, test } from './base';
 import { expectNoSeriousViolations } from './axe';
 import { makeFixture, tempDir } from './fixtures/exports';
 import { deviceKeys } from './fixtures/two-device';
-import { confirmDownload, exportToFile, firstRun, nav, plantBlobsIn, png, profileDatabases, restoreFile, startRestore, writeEntry, pressRestoreIt, restoreOver } from './helpers';
+import { confirmDownload, exportToFile, firstRun, goOnApart, nav, plantBlobsIn, png, profileDatabases, restoreFile, startRestore, writeEntry, pressRestoreIt, restoreOver } from './helpers';
 
 // Plan Task 21 round 2: export from one browser, restore into another with no storage in common (spec 05 §9), and the anchor question when the file names another managing guardian
 // (spec 01 §3, 05 §9). The first test exports a real profile made in the browser; the second restores a file made in Node with the real core and the fake My Signet
@@ -199,6 +199,7 @@ test('restore a file whose managing guardian is someone else: the anchor questio
   const made = await makeFixture(dir, 'other-manager.fathom', { facts: 3, otherManager: { name: 'Casey' } });
 
   await startRestore(page, made.path);
+  await goOnApart(page);
   await expect(page.getByRole('heading', { name: 'Is this the right guardian?' })).toBeVisible({ timeout: 60_000 });
   await expect(page.locator('section.notice')).toContainText('managed by Casey');
   await expect(page.locator('section.notice')).toContainText(/npub1\w+…\w+/);
@@ -211,6 +212,7 @@ test('restore a file whose managing guardian is someone else: the anchor questio
   // Again, and "Yes": the restore goes ahead on the key the file names.
   await page.getByRole('button', { name: 'Restore', exact: true }).click();
   await pressRestoreIt(page); // how old the backup is (05 §9)
+  await goOnApart(page);
   await expect(page.getByRole('heading', { name: 'Is this the right guardian?' })).toBeVisible({ timeout: 60_000 });
   await page.getByRole('button', { name: 'Yes, that is right' }).click();
   await expect(page.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });

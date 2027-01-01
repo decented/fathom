@@ -177,6 +177,12 @@ export async function pressRestoreIt(page: Page): Promise<void> {
   await page.getByRole('button', { name: 'Restore it', exact: true }).click();
 }
 
+/** Without sync and with another adult in the file, a restore first says whose entries no longer show, and goes on after a yes (spec 02 §2). */
+export async function goOnApart(page: Page): Promise<void> {
+  await expect(page.getByRole('heading', { name: 'You won’t see each other’s entries' })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('button', { name: 'Go on all the same' }).click();
+}
+
 /**
  * Waits until the restore pressed with `pressRestoreIt` is over: its recovery was seen to be noted, the note has gone, and the page says nothing more about it.
  * It fails if no restore began in this document, so it can't be used after a reload.

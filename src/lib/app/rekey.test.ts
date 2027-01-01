@@ -2879,7 +2879,10 @@ describe('an add-a-child or child profile that is half done when the lock is for
     expect(unlistedChildProfile(t.snapshot()!, (await w.db.profile(sam.id))!)).toBe(false);
     expect(await t.withHost((h) => h.keyStore.get(childProfileKeyName(sam.id)))).not.toBeNull(); // its key was kept with it, as any child's
     expect(await t.withHost((h) => beginSetUpAgain(h, w.familyPorts, { profileId: sam.id, label: 'Tablet', platform: 'web' }))).toEqual({ ok: true });
-    expect(await t.withHost((h) => runRemoveChildProfile(h, w.familyPorts, sam.id, signal))).toEqual({ status: 'done' });
+    // The new roots that answer the old device's removal can be under way: then it waits for them and is tried again, as the app does.
+    const first = await t.withHost((h) => runRemoveChildProfile(h, w.familyPorts, sam.id, signal));
+    if (first.status !== 'done') { expect(first).toEqual({ status: 'waiting', cause: 'working' }); await t.settled(); expect(await t.withHost((h) => runRemoveChildProfile(h, w.familyPorts, sam.id, signal))).toEqual({ status: 'done' }); }
+    expect(t.snapshot()!.records.at(-1)!.vaults.map((v) => v.rootN)).toEqual([2, 2]);
     const now = (await w.db.profiles()).filter((x) => x.role === 'child');
     expect(now).toHaveLength(1); expect(now[0]!.id).not.toBe(sam.id); expect(now[0]!.person).toBe(person);
     expect(w.errors).toEqual([]);

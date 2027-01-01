@@ -2,7 +2,7 @@ import { type Page } from '@playwright/test';
 import { expect, test } from './base';
 import { expectFocusVisible, expectNoSeriousViolations, expectControlsClearOfBars, expectNoSeriousViolationsWholePage } from './axe';
 import { makeFixture, tempDir } from './fixtures/exports';
-import { confirmDownload, firstRun, nav, plantRotted, setPin, startRestore, writeEntry } from './helpers';
+import { confirmDownload, firstRun, goOnApart, nav, plantRotted, setPin, startRestore, writeEntry } from './helpers';
 
 // Plan Task 21, spec 16 §9: axe, in light and dark, on Today, Log, new entry, Plan, Timeline and every Settings page, with zero serious or critical violations.
 
@@ -91,6 +91,9 @@ for (const scheme of ['light', 'dark'] as const) {
 
       const made = await makeFixture(tempDir('axe-restore'), 'other-manager.fathom', { facts: 2, otherManager: { name: 'Casey' } });
       await startRestore(page, made.path);
+      await expect(page.getByRole('heading', { name: 'You won’t see each other’s entries' })).toBeVisible({ timeout: 60_000 });
+      await expectNoSeriousViolations(page, `Restore, two adults without sync (${scheme})`);
+      await goOnApart(page);
       await expect(page.getByRole('heading', { name: 'Is this the right guardian?' })).toBeVisible({ timeout: 60_000 });
       await expectNoSeriousViolations(page, `Restore, managing-guardian question (${scheme})`);
       await page.getByRole('button', { name: 'No, stop' }).click();
