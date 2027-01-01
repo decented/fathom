@@ -218,6 +218,21 @@ describe('save pipeline (spec 03 §2, 05 §3-5; M1c decision 3)', () => {
     if (r.ok) expect(r.snapshot.ledger.facts.get(r.event.id)!.l).toBe((BigInt(snap.ledger.openedHighWater) + 1n).toString());
   });
 
+  describe('two roots that are alike: the current epoch has the id of an older one (spec 04 §6 "Roots that are alike")', () => {
+    it('what every reader needs to place what was written goes under the key they have; all else under the current root\'s own', async () => {
+      const h = await harness(), { fx } = h.s, mum = fx.people.mum.pubkey, write = h.session.writeTier.bind(h.session), theirs = new Uint8Array(32).fill(7), at = write(mum, 'family')!;
+      h.session.writeTier = (...args) => { const t = write(...args); if (t) t.key.set(theirs); return t; }; h.session.epochKey = fx.keyFor;
+      const under = (event: VerifiedEvent): string[] => ([['older', at.key], ['current', theirs]] as const).filter(([, key]) => openFact(event, () => key.slice()).ok).map(([name]) => name);
+      const target = fx.devices.dadPhone.pubkey, event = JSON.parse(wireJson(fx.signAs('mum', { kind: 4469, created_at: NOW, tags: [['p', target], ['cut', '0'], ['app', 'fathom']], content: '' }))) as unknown, removal = { type: 'device', item: deviceItemId(target), op: 'edit', set: { removal: { by: 'identity', cut: '0', event } } } as const;
+      const batch = { type: 'batch', item: ITEM, op: 'create', set: { batch: event } } as const, me = h.session.device.pubkey, mine = { type: 'device', item: deviceItemId(me), op: 'create', set: { device: me, label: 'Phone', platform: 'web' } } as const;
+      const r = await sealMany([entry(h, 'words', { tierName: 'family' }), ...[removal, batch].map((content) => ({ vaultOwner: mum, tierName: 'family' as const, content })), { vaultOwner: mum, tierName: 'family', epochId: at.epochId, content: mine }], h.session);
+      if (!r.ok) throw new Error(JSON.stringify(r));
+      expect(r.sealed.map((x) => under(x.event))).toEqual([['current'], ['older'], ['older'], ['older']]);
+      // Without a key for the older one it goes where all else goes.
+      h.session.epochKey = () => null; const alone = await sealMany([{ vaultOwner: mum, tierName: 'family', content: batch }], h.session); expect(alone.ok && under(alone.sealed[0]!.event)).toEqual(['current']);
+    });
+  });
+
   describe('what an `l` that nothing accepted bears out does to a save (spec 05 §3 "Choosing `l` when saving")', () => {
     const TOP = '9'.repeat(78), stranger = newDeviceKey(insecureSeededRng('save-far-stranger'));
     const text = (n: string) => ({ type: 'entry' as const, item: n.repeat(16), op: 'create' as const, set: { date: '2026-01-01', mode: 'write', text: 'far' } });

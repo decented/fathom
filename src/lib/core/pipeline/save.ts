@@ -301,11 +301,15 @@ function clampAt(content: SaveRequest['content'], createdAt: number): SaveReques
 /** Where `req` is written: the tier's current epoch, or the epoch it names (`oldEpochAllowed`, `newRootAllowed`, `introduces`, `closesLost`, `repeatsLost`; spec 04 §6), also where the current one can't be written. Null without a key for it. */
 function tierFor(req: SaveRequest, s: SessionInternals): ReturnType<SessionInternals['writeTier']> {
   const tier = s.writeTier(req.vaultOwner, req.tierName, req.tierId);
-  if (req.epochId === undefined || req.epochId === tier?.epochId) return tier;
-  tier?.key.fill(0);
+  // Where roots are alike the current epoch can have the id of an older one (04 §6). What every reader of the tier needs to place what is written there, the facts about devices and the batches, goes under the key
+  // they have; without the batches they would find a gap in the device's chain for good.
+  const epochId = req.epochId ?? (tier && (req.content.type === 'device' || req.content.type === 'batch') ? tier.epochId : undefined);
+  if (epochId === undefined) return tier;
   const tierId = tier?.tierId ?? (req.tierId === undefined ? s.snapshot()?.ledger.record.vaults.find((v) => v.pubkey === req.vaultOwner)?.tiers[req.tierName] : undefined);
-  const key = tierId === undefined ? null : s.epochKey?.(tierId, req.epochId) ?? null;
-  return key && { tierId: tierId!, epochId: req.epochId, key };
+  const key = tierId === undefined ? null : s.epochKey?.(tierId, epochId) ?? null;
+  if (key === null && epochId === tier?.epochId) return tier;
+  tier?.key.fill(0);
+  return key && { tierId: tierId!, epochId, key };
 }
 /** A save that has no key to be written under says whose keys it waits for. */
 function noKey(req: SaveRequest, s: SessionInternals, snapshot: Snapshot): SaveFailure {

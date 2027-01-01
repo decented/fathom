@@ -86,7 +86,7 @@ describe('a vault names a root like its first one before a parent restores (04 Â
     await comesRight(lost);
   });
 
-  it.each(WHERE.filter(([, , whose]) => whose === 'sam'))('%s restores, in %s, one that was sent as well: what lies under either is read, what is written goes under the current one, and the restore finishes', async (who, _where, whose) => {
+  it.each(WHERE)('%s restores, in %s, one that was sent as well: what lies under either is read, what is written goes under the current one, and the restore finishes', async (who, _where, whose) => {
     let under = ''; const lost = await lostPhone(`root ${who} ${whose}`, who, whose, (at) => { names(second, SECOND)(at); under = at.raw(at.vault, ...words(at.vault, 40), '1000001', SECOND); }), both = whose === 'sam';
     expect([opensUnder(under, FIRST), opensUnder(under, SECOND), opensUnder(lost.wrote[both ? 3 : 0]!, FIRST)], 'the two are told apart by the key alone').toEqual([false, true, true]);
     expect(readFactHeader(f.relay.events.find((e) => e.id === under)!.content).epochId).toBe(epochId(1, FIRST));
