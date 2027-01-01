@@ -225,7 +225,9 @@ export function runCalendarAudience(host: SessionHost, ports: CalendarAudiencePo
       const parsed = parseFamilyRecord(signed);
       if (!parsed) throw new CorruptValue(CALENDAR_AUDIENCE_NAME);
       const beforeConfig = configState(snap, p.owner, p.vaultId);
-      const config = await configRequest(host, snap, parsed, p, ports);
+      // The roots are those of the version before, so their numbers are the ones that count there (01 §3 "A root's number"), not what this one alone says.
+      const counts = new Map(snap.records.at(-1)!.vaults.map((v) => [v.vaultId, v.rootN]));
+      const config = await configRequest(host, snap, { ...parsed, vaults: parsed.vaults.map((v) => ({ ...v, rootN: counts.get(v.vaultId) ?? v.rootN })) }, p, ports);
       await ports.checkpoint?.('before-save:calendar-audience');
       const result = await liveFathom(host, s).saveMany([familyFact(signed), config], { expectedRecord: p.base!, expectedItems: [{ vaultOwner: p.owner, item: p.vaultId, type: 'vault.config', factIds: beforeConfig?.factIds ?? null }] });
       if (!result.ok && result.reason === 'refused' && ['stale-family-record', 'stale-item'].includes(result.detail ?? '')) return { status: 'waiting', cause: 'working' };

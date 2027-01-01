@@ -216,9 +216,12 @@ export function parseFamilyRecord(ev: VerifiedEvent, cache?: VerifyCache): Famil
   };
 }
 
+/** Up to here a root's number counts as it was signed (spec 01 §3 "A root's number"): far above any that is reached by counting, and far enough below the highest there is. */
+const ROOT_NUMBER_LIMIT = 2 ** 40;
 /**
- * The same versions with the number that counts for each vault's root (spec 01 §3 "A root's number"): the one signed, up to 1,000 above the one that counted before it in the chain. Beyond that the same root
- * keeps its number and another gets the next. Only a vault's first root has number 1; another one signed with it has 2. It goes by the chain alone, so every device has the same numbers, and one worked out again stays as it is.
+ * The same versions with the number that counts for each vault's root (spec 01 §3 "A root's number"): the one signed, but where it lies above the limit and over 1,000 above the one that counted before it, the same
+ * root keeps its number and another gets the next. Any lower one stays as signed, since the notes in the vault's configuration were written beside it: lowered, it would let the note of an older root count as a newer one's.
+ * Only a vault's first root has number 1; another one signed with it has 2.
  */
 function countedNumbers(chain: readonly FamilyRecord[]): FamilyRecord[] {
   const before = new Map<string, VaultEntry>(), first = new Map<string, string>();
@@ -226,7 +229,7 @@ function countedNumbers(chain: readonly FamilyRecord[]): FamilyRecord[] {
     const vaults = record.vaults.map((v) => {
       const was = before.get(v.vaultId), n = was?.rootN ?? 0;
       if (v.rootN === 1 && (first.get(v.vaultId) ?? v.rootFp) !== v.rootFp) return { ...v, rootN: 2 };
-      return v.rootN <= n || rootNumberFits(v.rootN, n) ? v : { ...v, rootN: was?.rootFp === v.rootFp ? n : n + 1 };
+      return v.rootN <= ROOT_NUMBER_LIMIT || v.rootN <= n || rootNumberFits(v.rootN, n) ? v : { ...v, rootN: was?.rootFp === v.rootFp ? n : n + 1 };
     });
     for (const v of vaults) if (!first.has(v.vaultId)) first.set(v.vaultId, v.rootFp);
     for (const v of [...vaults].reverse()) before.set(v.vaultId, v); // of two entries for one vault the first is the one that is read

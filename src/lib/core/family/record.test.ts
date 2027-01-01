@@ -224,20 +224,23 @@ describe('the number of a vault\'s root (spec 01 §3 "A root\'s number")', () =>
     expect(resolveFamilyRecord([...all.slice(2), ...known], mum.pubkey, undefined, known).map((r) => (r.vaults[0] ? [r.vaults[0].rootFp, r.vaults[0].rootN] : null))).toEqual(found);
     return found;
   };
-  it('counts up to 1,000 above the version\'s before it', () => {
+  const LIMIT = 2 ** 40;
+  it('counts as signed up to the limit, however far above the version\'s before it, and beyond it up to 1,000 above that one', () => {
     expect(numbers([one, 1], [two, 1001], [other, 1003])).toEqual([[one, 1], [two, 1001], [other, 1003]]);
+    expect(numbers([one, 1], [one, 1002], [two, 1003], [other, 5000])).toEqual([[one, 1], [one, 1002], [two, 1003], [other, 5000]]);
+    expect(numbers([one, 1], [two, LIMIT], [other, LIMIT + 1], [one, LIMIT + 1001])).toEqual([[one, 1], [two, LIMIT], [other, LIMIT + 1], [one, LIMIT + 1001]]);
   });
   it('beyond that the same root keeps the number it had, in the versions that repeat it too, and the next root counts', () => {
-    expect(numbers([one, 1], [one, 1002], [one, 1002], [two, 2], [two, TOP])).toEqual([[one, 1], [one, 1], [one, 1], [two, 2], [two, 2]]);
+    expect(numbers([one, 1], [one, LIMIT + 1], [one, LIMIT + 1], [two, 2], [two, TOP])).toEqual([[one, 1], [one, 1], [one, 1], [two, 2], [two, 2]]);
   });
   it('beyond that another root is the vault\'s all the same, one above the one before', () => {
-    expect(numbers([one, 3], [two, TOP], [two, TOP], [other, 5])).toEqual([[one, 3], [two, 4], [two, 4], [other, 5]]);
+    expect(numbers([one, 3], [two, TOP], [two, LIMIT + 4], [other, 5])).toEqual([[one, 3], [two, 4], [two, 4], [other, 5]]);
   });
   it('only a vault\'s first root has number 1: another one signed with it has 2, and the first one again has its own', () => {
     expect(numbers([one, 1], [two, 1], [two, 1], [other, 3])).toEqual([[one, 1], [two, 2], [two, 2], [other, 3]]);
     expect(numbers([one, 1], [two, 2], [one, 1])).toEqual([[one, 1], [two, 2], [one, 1]]);
   });
-  it('a vault\'s first number counts up to 1,000, and one that comes back goes on from the one it had', () => {
+  it('a vault\'s first number is bounded too, and a vault that comes back goes on from the one it had', () => {
     expect(numbers([one, TOP], [one, 2])).toEqual([[one, 1], [one, 2]]);
     expect(numbers([one, 900], null, [one, 1900], [two, TOP])).toEqual([[one, 900], null, [one, 1900], [two, 1901]]);
   });
