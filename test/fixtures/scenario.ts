@@ -162,3 +162,11 @@ export function listDevices(s: Pick<ReturnType<typeof scenario>, 'fx'>, who: Per
   body.version += 1; body.devices[person] = [...(body.devices[person] ?? []), ...devices.map((d) => d.pubkey)];
   fx.recordEvents.push(fx.signAs('mum', { kind: 4464, created_at: last.created_at + 1, tags: [], content: JSON.stringify(body) }));
 }
+
+/** The family has one parent, Mum, from its first version on: no other parent's vault, device, link or fact. */
+export function oneParent(sc: Pick<ReturnType<typeof scenario>, 'fx' | 'events'>, ...devices: DeviceKey[]): void {
+  const dad = sc.fx.people.dad.pubkey, his = [sc.fx.devices.dadPhone, ...devices].map((d) => d.pubkey), versions = sc.fx.recordEvents.map((e) => JSON.parse(e.content) as { guardians: { pubkey: string }[]; vaults: { pubkey: string }[]; children: { links: { tags: string[][] }[] }[]; devices?: Record<string, string[]> });
+  sc.fx.recordEvents.splice(0, Infinity, ...versions.map((v) => sc.fx.signAs('mum', { kind: 4464, created_at: 1_700_000_000, tags: [], content: JSON.stringify({ ...v, guardians: v.guardians.filter((g) => g.pubkey !== dad), vaults: v.vaults.filter((x) => x.pubkey !== dad),
+    children: v.children.map((c) => ({ ...c, links: c.links.filter((l) => !l.tags.some((t) => t[0] === 'p' && t[1] === dad)) })), ...(v.devices ? { devices: Object.fromEntries(Object.entries(v.devices).filter(([who]) => who !== dad)) } : {}) }) })));
+  for (let i = sc.events.length - 1; i >= 0; i--) if (his.includes(sc.events[i]!.pubkey)) sc.events.splice(i, 1);
+}

@@ -21,4 +21,7 @@ describe('the question whether to list a new device', () => {
     expect(html({ ...asked, unsaved: true })).toContain("Your no couldn't be saved on this device, so the question is still open. Please answer again.");
     expect(html(asked)).not.toContain('be saved');
   });
+  it('says that what added the device was removed since, where it was, and only then', () => {
+    expect(html({ ...asked, adderRemoved: true })).toContain('This device was added by a device that has since been removed.'); expect(html(asked)).not.toContain('has since been removed');
+  });
 });

@@ -21,3 +21,8 @@ it('says for each that the child has to be told, and stops once the parent says 
   await familyHost.toldChild(child.device); expect(familyHost.toTell).toEqual([]); expect(shown()).not.toContain('Tell Sam'); expect(readTell(await w.db.setting(key))).toEqual([unknown]);
   await familyHost.toldChild(unknown); expect(await w.db.setting(key)).toBeNull(); await s.close();
 });
+
+it('asks about a child\'s device that showed only after a restore, and says that it is sent no new keys until then', () => {
+  familyHost.unseen = [{ device: 'd'.repeat(64), label: 'Tablet', name: 'Sam' }]; const text = shown(); familyHost.unseen = [];
+  expect(text).toMatch(/Tablet[^]*Sam/); expect(text).toContain('Fathom sends it no new keys from here'); expect(text.match(/<button/g)).toHaveLength(2); expect(shown()).not.toContain('Tablet');
+});

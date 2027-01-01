@@ -39,7 +39,7 @@ export type RecoverResult = { ok: true; removed: string[]; willCut?: WillCut[] }
 export interface WillCut {
   device: string;
   count: number;
-  why: 'unlinked-child' | 'chain-hole' | 'removed-before';
+  why: 'unlinked-child' | 'no-key' | 'chain-hole' | 'removed-before';
 }
 
 /**
@@ -92,6 +92,8 @@ export interface RecoveryPort {
   epochNow(vaultOwner: string, tierName: TierName): string | null;
   /** Whether this device can write under that epoch of the tier. */
   epochHeld(vaultOwner: string, tierName: TierName, epoch: string): boolean;
+  /** Where the tier's current epoch can't be written: the newest one of the newest named root that is here (spec 02 §2 "A child's root nobody has"). Null where it can, or where none is here. Lock held. */
+  olderEpoch(vaultOwner: string, tierName: TierName): Promise<string | null>;
   deletedRows(author: string): Promise<DeletedRow[]>;
   latestRelaySec(): Promise<number | null>;
   /** Whether a restore is still under way (its resume marker is in `meta`; spec 05 §9). Lock held. */
@@ -379,13 +381,18 @@ export async function runRecovery(port: RecoveryPort, signer: IdentitySigner, op
       willCut.push({ device: d, count: countAfter(snap, rows, deleted, d, c, undefined, true), why: 'unlinked-child' });
       left.add(d);
     }
-    // spec 02 §2: closing a child's device writes into the child's own tier; without its key the seal would fail on every call, so say so up front.
+    // spec 02 §2 "A child's root nobody has": closing a child's device writes into the child's own tier, under an older epoch where the current one isn't here. With no key of it at all the seal would fail on
+    // every call: the device is left out like one without a link.
+    const written = async (child: string): Promise<boolean> => port.writeTierHeld(child, 'own') || (await port.olderEpoch(child, 'own')) !== null;
     for (const d of listed) {
       const c = childOf(snap, d);
-      if (c !== null && !left.has(d) && !port.writeTierHeld(c, 'own')) return 'child-tier-missing';
+      if (c === null || left.has(d) || (await written(c))) continue;
+      const { rows, deleted } = held.get(d)!;
+      willCut.push({ device: d, count: countAfter(snap, rows, deleted, d, c, undefined, true), why: 'no-key' });
+      left.add(d);
     }
     const stay = stayingRemoved(snap, opts.stay ?? []);
-    if (stay.some((d) => !port.writeTierHeld(d.person, 'own'))) return 'child-tier-missing';
+    for (const d of stay) if (!(await written(d.person))) return 'child-tier-missing'; // never left out: it would count again
     const now = port.nowSeconds();
     const relay = await port.latestRelaySec();
     const out: OldDevice[] = [];
@@ -509,14 +516,18 @@ async function bindSelf(
   const P = port.person;
   const ids = recoveryQueueIds;
   const { old, stay = [], signed, coverId, opts } = ctx;
-  // The request set's identity: the old devices (sorted), their queue ids with the events signed for them, and the cover id.
-  const key = JSON.stringify({ old: old.map((o) => o.device), ids: old.flatMap((o) => [ids.remove(o.device), ...o.closes]).map((id) => `${id}=${signed.get(id)!.id}`), cover: coverId, ...(stay.length > 0 ? { stay } : {}) });
+  // The request set's identity: the old devices (sorted), their queue ids with the events signed for them, the cover id, and the older epochs of children's tiers that it goes under.
+  let key = '';
 
   // This device's facts, sealed once and kept until the covering batch is signed (its template covers these ids).
   const sealed = await port.locked(async (): Promise<SealedFact[] | Outcome> => {
     const snap = port.snapshot();
     const record = snap?.records[snap.records.length - 1];
     if (!snap || !record) return fail('no-family');
+    // Worked out anew at every try: the root can have come since (spec 02 §2 "A child's root nobody has").
+    const kids = new Map<string, string>();
+    for (const child of new Set([...old, ...stay].map((o) => o.person).filter((x) => x !== P))) { const epoch = await port.olderEpoch(child, 'own'); if (epoch !== null) kids.set(child, epoch); }
+    key = JSON.stringify({ old: old.map((o) => o.device), ids: old.flatMap((o) => [ids.remove(o.device), ...o.closes]).map((id) => `${id}=${signed.get(id)!.id}`), cover: coverId, ...(stay.length > 0 ? { stay } : {}), ...(kids.size > 0 ? { kids: [...kids] } : {}) });
     let pending = await port.pending();
     if (pending && pending.key !== key) {
       // M1c final review M5: sealed for another request set (a self-binding before this recovery, another device listed
@@ -532,7 +543,8 @@ async function bindSelf(
       const tierName: TierName = familyViewOf(record).children.has(P) ? 'own' : 'family';
       // spec 02 §2, 04 §6: under the key an earlier device of the person was introduced under, so that whoever could read that one reads this one.
       // Where the current root isn't here, all of it goes under the older epoch the person agreed to, the closing batches too (04 §6).
-      const older = port.epochNow(P, tierName) === null ? opts.under : undefined, named = older === undefined ? {} : { epochId: older };
+      const older = port.epochNow(P, tierName) === null ? opts.under : undefined;
+      const inTierOf = (person: string): { epochId?: string } => { const epoch = person === P ? older : kids.get(person); return epoch === undefined ? {} : { epochId: epoch }; };
       const under = introductionEpoch(snap, await port.allRows(), P, (epoch) => port.epochHeld(P, tierName, epoch)) ?? older ?? null;
       // spec 02 §2: the self-bound fact names a record version (`versionToName`). A device that had bound itself before has that fact already: it counts again once what stood in its way is removed.
       const reqs: SaveRequest[] = old.length > 0 && boundItself(snap, me) ? [] : [
@@ -547,22 +559,22 @@ async function bindSelf(
         for (const id of o.closes) {
           const b = signed.get(id)!;
           // spec 06 §4 batch row: a closing batch sits in its chain's person's widest tier (a child's: `own`), carried here by this guardian's device.
-          reqs.push({ vaultOwner: o.person, tierName: o.person === P ? tierName : 'own', ...(o.person === P ? named : {}), content: { type: 'batch', item: b.id.slice(0, 32), op: 'create', set: { batch: embed(b) } } });
+          reqs.push({ vaultOwner: o.person, tierName: o.person === P ? tierName : 'own', ...inTierOf(o.person), content: { type: 'batch', item: b.id.slice(0, 32), op: 'create', set: { batch: embed(b) } } });
         }
         const rm = signed.get(ids.remove(o.device))!;
         // spec 06 §4 device row: the removal is an edit of the old device's item, with the signed 4469 verbatim; a child's device item is in the child's vault, under its widest tier (spec 02 §4).
         reqs.push({
           vaultOwner: o.person,
           tierName: o.person === P ? tierName : 'own',
-          ...(o.person === P ? named : {}),
+          ...inTierOf(o.person),
           content: { type: 'device', item: deviceItemId(o.device), op: 'edit', set: { removal: { by: 'identity', cut: tagOf(rm, 'cut')!, event: embed(rm) } } },
         });
         // spec 02 §4, 04 §6: and once more under each epoch the old device was bound under, for a phone that has missed the current one.
-        const now = port.epochNow(o.person, o.person === P ? tierName : 'own') ?? (o.person === P ? older : undefined);
+        const now = port.epochNow(o.person, o.person === P ? tierName : 'own') ?? inTierOf(o.person).epochId;
         reqs.push(...readableCopies(o.person, o.person === P ? tierName : 'own', verifySignedEvent(rm)!, o.device, tagOf(rm, 'cut')!, bindingEpochs(snap, await port.allRows(), o.device, o.person).filter((epoch) => epoch !== now)));
       }
       // spec 02 §4: what only a replaced device had removed, and this person can't sign for, this device removes: the same batch covers it, so it never counts in between.
-      for (const d of stay) reqs.push({ vaultOwner: d.person, tierName: 'own', content: { type: 'device', item: deviceItemId(d.device), op: 'edit', set: { removal: { by: 'device', cut: d.cut } } } });
+      for (const d of stay) reqs.push({ vaultOwner: d.person, tierName: 'own', ...inTierOf(d.person), content: { type: 'device', item: deviceItemId(d.device), op: 'edit', set: { removal: { by: 'device', cut: d.cut } } } });
       const r = await port.seal(reqs);
       if (!r.ok) return fail(`seal:${r.reason}${r.detail ? `:${r.detail}` : ''}`);
       kept = r.sealed;
@@ -659,7 +671,7 @@ export async function runCloseChildDevice(port: RecoveryPort, signer: IdentitySi
     if (signer.pubkey !== port.person) return 'signer-not-allowed';
     if (!linkedGuardians(record, b.person).has(signer.pubkey)) return 'not-linked';
     if (b.by === 'device') return 'already-removed';
-    if (b.by === null && !port.writeTierHeld(b.person, 'own')) return 'child-tier-missing';
+    if (b.by === null && !port.writeTierHeld(b.person, 'own') && (await port.olderEpoch(b.person, 'own')) === null) return 'child-tier-missing';
     // The save below clears the recovery's pending set in its commit; never one that is waiting for its own cover.
     if (b.by === null && (await port.pending()) !== null) return 'recovery-in-progress';
     // Already removed by the identity (an earlier call stored it and stopped before it forgot its queue items): nothing more to store.
@@ -725,9 +737,11 @@ export async function runCloseChildDevice(port: RecoveryPort, signer: IdentitySi
     // What arrived while the signer was asked: the next call closes over it. Judged against the batches this call is about to store, whatever the queue holds by now.
     if (opts.dropLater !== true && leavesOut(port, await closingOf(snap, child), items, cut)) return failC('more-to-close');
     // spec 06 §4 batch row: the closing batches sit in the child's `own` tier, carried by this guardian's device; spec 06 §4 device row: the removal is an edit of the child's device item.
-    const reqs: SaveRequest[] = signed.map((b) => ({ vaultOwner: child, tierName: 'own', content: { type: 'batch', item: b.id.slice(0, 32), op: 'create', set: { batch: embed(b) } } }));
-    reqs.push({ vaultOwner: child, tierName: 'own', content: { type: 'device', item: deviceItemId(device), op: 'edit', set: { removal: { by: 'identity', cut, event: embed(rm) } } } });
-    const under = port.epochNow(child, 'own');
+    // Where the tier's current epoch isn't here, both go under the newest one that is (spec 02 §2 "A child's root nobody has").
+    const older = await port.olderEpoch(child, 'own'), named = older === null ? {} : { epochId: older };
+    const reqs: SaveRequest[] = signed.map((b) => ({ vaultOwner: child, tierName: 'own', ...named, content: { type: 'batch', item: b.id.slice(0, 32), op: 'create', set: { batch: embed(b) } } }));
+    reqs.push({ vaultOwner: child, tierName: 'own', ...named, content: { type: 'device', item: deviceItemId(device), op: 'edit', set: { removal: { by: 'identity', cut, event: embed(rm) } } } });
+    const under = port.epochNow(child, 'own') ?? older;
     reqs.push(...readableCopies(child, 'own', verifySignedEvent(rm)!, device, cut, bindingEpochs(snap, await port.allRows(), device, child).filter((epoch) => epoch !== under)));
     const saved = await port.save([], reqs);
     if (!saved.ok) {

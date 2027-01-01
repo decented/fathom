@@ -337,6 +337,9 @@ export interface Fathom {
   /** The devices that an unfinished removal on this device says stay removed (spec 02 §4), in place of those named before: no root, key or record version is sent to one, whatever the ledger says of it. It hides
    * nothing and takes nothing back. Not kept here: the app names them again when it opens, for as long as that removal is under way. */
   holdBack(devices: readonly string[]): void;
+  /** Beside those: every device of a child's that one of `makers` set up and that isn't among `known` is sent nothing either, from the moment it shows (spec 02 §2 "A child's device that can't be seen yet"). Not
+   * kept here: the app names them again when it opens. */
+  holdUnseen(seen: { readonly makers: readonly string[]; readonly known: readonly string[] } | null): void;
   /** Whether such a removal is there for `device` (false while the signature is missing). */
   removalReadable(device: string, person: string): Promise<boolean>;
   /**
@@ -781,6 +784,14 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
   let removals: readonly KeptRemoval[] = [], storedRemovals = removals;
   /** `holdBack`: one set for every ledger of this session, so that it counts at once, before anything else is looked at. */
   const heldBack = new Set<string>();
+  let heldNamed: readonly string[] = [], heldUnseen: { readonly makers: readonly string[]; readonly known: readonly string[] } | null = null;
+  function markHeld(snap: Snapshot | null): void {
+    heldBack.clear();
+    for (const device of heldNamed) heldBack.add(device);
+    if (heldUnseen === null || snap === null) return;
+    const { makers, known } = heldUnseen, children = new Set(snap.ledger.record.children.map((c) => c.pubkey));
+    for (const [device, b] of snap.ledger.devices) if (children.has(b.person) && !known.includes(device) && makers.includes(snap.ledger.facts.get(b.bindingFactId)?.author ?? '')) heldBack.add(device);
+  }
   /** Which removal each of this device's stored notices holds. */
   const noticesMade = new Map<string, string | null>();
   /** Adds what `found` brings, within its room; true if the list changed. Callers hold the write lock (or are still opening). */
@@ -801,6 +812,8 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
     held?.fill(0);
     return holds;
   };
+  /** The same for writing: one that is here only to be read with isn't (spec 04 §6). */
+  const rootToWrite = async (vaultId: string, rootFp: string): Promise<boolean> => (current?.records.at(-1)?.vaults.find((v) => v.vaultId === vaultId)?.rootFp === rootFp || !(await rootsOnlyRead(keyStore, vaultId)).has(rootFp)) && heldRoot(vaultId, rootFp);
   // spec 06 §6 successor note: the vault's current root when the accepted folded config names a newer one than the record; null when the record's root is current.
   const parsedConfigOf = (vaultId: string) => {
     const entry = current?.records[current.records.length - 1]?.vaults.find((v) => v.vaultId === vaultId);
@@ -1558,6 +1571,7 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
       if (liveGuardBeforeRetirement) guard.assertCurrent();
       if (guard?.caches) { for (const entry of guard.caches.verify) verify.add(entry); for (const [id, value] of guard.caches.open) openCache.set(id, value); }
       // Verdicts are about verified ids and are re-checked against the keys on use, so the guard shares the session's memo (nothing to merge back).
+      markHeld(built.snap); // before anything looks at it
       current = built.snap;
       if (ring && ring !== built.ring) ring.close();
       ring = built.ring;
@@ -1811,7 +1825,7 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
 
   function recoveryContext(): import('./pipeline/recovery-port').RecoveryPortDeps {
     return { device: deps.device.pubkey, person: deps.person, rng: deps.rng, clock, locks, writeLock,
-      store, queueKv, queueOpen, snapshot: () => current, ring: () => ring, internals, save: saveManyHeld };
+      store, queueKv, queueOpen, snapshot: () => current, ring: () => ring, internals, holdsRoot: rootToWrite, save: saveManyHeld };
   }
 
   /**
@@ -2399,8 +2413,7 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
 
     async holdsRoot(vaultId, rootFp, toWrite) {
       if (closed || wiped || typeof vaultId !== 'string' || typeof rootFp !== 'string') return false;
-      if (toWrite && current?.records.at(-1)?.vaults.find((v) => v.vaultId === vaultId)?.rootFp !== rootFp && (await rootsOnlyRead(keyStore, vaultId)).has(rootFp)) return false;
-      return heldRoot(vaultId, rootFp);
+      return toWrite ? rootToWrite(vaultId, rootFp) : heldRoot(vaultId, rootFp);
     },
     writesUnderRoot(vaultId) {
       const entry = current?.records.at(-1)?.vaults.find((v) => v.vaultId === vaultId);
@@ -2701,8 +2714,11 @@ export async function openFathom(deps: FathomDeps): Promise<Fathom> {
         keep: async (events) => { await takeRemovals(events.map((event) => signedRemoval(event, deviceKey.pubkey, verify)!)); } }, wanted, again, o.together);
     },
     holdBack(devices) {
-      heldBack.clear();
-      for (const device of devices) heldBack.add(device);
+      heldNamed = [...devices]; markHeld(current);
+    },
+    holdUnseen(seen) {
+      const before = [...heldBack].join(); heldUnseen = seen; markHeld(current);
+      if (current !== null && [...heldBack].join() !== before) notify(); // what waited for the person's answer is sent now
     },
     async removalReadable(device, person) {
       const { removalReadable } = await import('./pipeline/readable-removal');

@@ -23,6 +23,7 @@ import { waitsForBatch } from '../core/pipeline/batching';
 import type { SaveManyResult } from '../core/pipeline/save';
 import { fromHex, toHex, utf8 } from '../core/bytes';
 import { cutPosition } from '../core/facts/fields';
+import { rootsNamed } from '../core/pipeline/named-roots';
 import { cutBySelf, type StandingRemoval } from '../core/pipeline/standing-cut';
 import { notHeldYet, ownRemovals, removalFacts, removedOnlyBy, speaksFor, staysRemoved, unsignedRemoval } from './removal-signature';
 import { listedDevice, removalNamedDevices, removedHere } from '../core/bindings/signer-only';
@@ -434,11 +435,8 @@ export async function groundOf(f: Pick<Fathom, 'holdsRoot'>, snap: Snapshot, ent
   if (here && !rootUndecided(snap, entry)) return null;
   // A vault's first root was made with it and isn't one that anybody named.
   if (!here && ((first.has(current) ? stoodBehind(current) : entry.rootN <= 1) || await restore?.wroteUnder(current))) return 'wait';
-  const known = new Map<string, number>();
-  for (const r of snap.records) for (const v of r.vaults) if (v.vaultId === entry.vaultId && v.pubkey === entry.pubkey) known.set(v.rootFp, v.rootN);
-  for (const [fp, { n }] of first) known.set(fp, n);
   const tierId = entry.tiers['keepers'] ?? entry.tiers['private'];
-  for (const [fp] of [...known].sort((a, b) => b[1] - a[1])) if (tierId !== undefined && await f.holdsRoot(entry.vaultId, fp, true)) return { epochId: newestEpochOf(snap, entry, tierId, fp), fp };
+  for (const fp of rootsNamed(snap, entry)) if (tierId !== undefined && await f.holdsRoot(entry.vaultId, fp, true)) return { epochId: newestEpochOf(snap, entry, tierId, fp), fp };
   return 'wait';
 }
 

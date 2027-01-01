@@ -61,6 +61,12 @@ function unread(snap: Snapshot, asked: ListableDevice): boolean {
   return family !== undefined && [...snap.ledger.unopened(family)].some((author) => author !== asked.device);
 }
 
+/** Whether what added the device was removed since by its person's identity (spec 02 §2): then nobody that counts stands behind it, and the question says so. One that bound itself has nobody else. */
+function adderRemoved({ ledger }: Snapshot, { device }: ListableDevice): boolean {
+  const bound = ledger.devices.get(device), by = bound && ledger.facts?.get(bound.bindingFactId)?.author, adder = by === undefined || by === device ? undefined : ledger.devices.get(by);
+  return adder !== undefined && ledger.identityCuts(by!, adder.person).length > 0;
+}
+
 /** The offers that still stand (`offerStands`; declined or not: `toAsk` decides). */
 function liveOffers(snap: Snapshot, record: FamilyRecord, offers: DeviceOffers | undefined): ListableDevice[] {
   if (!offers) return [];
@@ -254,7 +260,7 @@ async function listAll(host: SessionHost, ports: ListDevicePorts, signal: AbortS
     const kept = slot.get();
     if (kept === null || kept.version !== record.version + 1) {
       const adult = next.person !== host.profile.person && record.guardians.some((g) => g.pubkey === next.person);
-      const yes = await answerWhile(f, stands, signal, (s) => ports.confirm({ kind: 'list-device', name: next.name, person: next.person, device: next.device, ...(adult ? { adult: true as const } : {}), ...(unread(snap, next) ? { unread: true as const } : {}), ...(unsaved === next.device ? { unsaved: true as const } : {}) }, s));
+      const yes = await answerWhile(f, stands, signal, (s) => ports.confirm({ kind: 'list-device', name: next.name, person: next.person, device: next.device, ...(adult ? { adult: true as const } : {}), ...(unread(snap, next) ? { unread: true as const } : {}), ...(adderRemoved(snap, next) ? { adderRemoved: true as const } : {}), ...(unsaved === next.device ? { unsaved: true as const } : {}) }, s));
       if (yes === null || !yes && !signal.aborted && !stands()) { await drop(); continue; }
       if (!yes) {
         // A dialog dismissed because the session closed answers "no" too: that is not the person declining (the confirmation contract, confirm.ts).

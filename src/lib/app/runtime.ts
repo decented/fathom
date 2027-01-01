@@ -21,7 +21,7 @@ import {
   type Store,
 } from '../core';
 import { DeviceSetupProfileHeld, readOrdinaryProfile } from './device-setup-profile-gate';
-import { restoreRecoverKey, type DeviceDb } from './device-db';
+import { restoreRecoverKey, restoreSeenKey, type DeviceDb } from './device-db';
 import { rekeyUnderWay } from './rekey-state';
 import { createDrafts, type Drafts } from './drafts';
 import { mediaConsentVersion } from './media-consent-record';
@@ -921,6 +921,8 @@ async function openProfileOwned(profile: ProfileRow, ports: RuntimePorts, opts: 
       const progress = await readSealedJson(ks, DEVICE_REMOVAL_NAME).catch((e: unknown) => { report(e); return {}; });
       if (progress !== null) opened.holdBack((await (await import('./device-removal')).staying(ks, opened.snapshot(), key.pubkey, profile.person)).map((d) => d.device));
     } catch (e) { report(e); }
+    // Nor is a child's device that one replaced by a restore here had set up and that nobody has been asked about (02 §2).
+    try { const seen = await db.setting(restoreSeenKey(profile.id)); if (seen !== null) opened.holdUnseen((await import('./child-devices')).readSeenKids(seen)); } catch (e) { report(e); }
     return opened;
   };
 

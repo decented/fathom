@@ -11,7 +11,7 @@ import { familyWorld } from '../../../test/fakes/family-world';
 import { fakeRelay } from '../../../test/fixtures/catch-up-relay';
 import { keyMessage, OTHER_KEY } from '../../../test/fixtures/family-on-relay';
 import { canOpen } from '../../../test/fixtures/restored-family';
-import { listDevices, scenario } from '../../../test/fixtures/scenario';
+import { listDevices, oneParent, scenario } from '../../../test/fixtures/scenario';
 import { newDeviceKey } from '../core/events/fact-event';
 import { sealedMeta } from '../../../test/sealed-meta';
 import { buildRootLock, type DeviceKey, fromHex, inProcessLocks, memoryKeyStore, memoryStore, META, newId, newRoot, openRootLock, storeRoot, readFactTags, rootFingerprint, rootKeyName, type VerifiedEvent, wireJson } from '../core';
@@ -808,13 +808,7 @@ describe('B2. the newest root of the person\'s own vault is one that nobody has 
 });
 
 describe('B3. a parent with one phone, backed up once their own vault names a root whose keys reached no relay (02 §2, 04 §6)', { timeout: 300_000 }, () => {
-  /** The family has one parent, from its first version on: no other parent's vault, device, link or fact. */
-  const alone = (sc: ReturnType<typeof scenario>): void => {
-    const dad = sc.fx.people.dad.pubkey, versions = sc.fx.recordEvents.map((e) => JSON.parse(e.content) as { guardians: { pubkey: string }[]; vaults: { pubkey: string }[]; children: { links: { tags: string[][] }[] }[]; devices?: Record<string, string[]> });
-    sc.fx.recordEvents.splice(0, Infinity, ...versions.map((v) => sc.fx.signAs('mum', { kind: 4464, created_at: 1_700_000_000, tags: [], content: JSON.stringify({ ...v, guardians: v.guardians.filter((g) => g.pubkey !== dad), vaults: v.vaults.filter((x) => x.pubkey !== dad),
-      children: v.children.map((c) => ({ ...c, links: c.links.filter((l) => !l.tags.some((t) => t[0] === 'p' && t[1] === dad)) })), ...(v.devices ? { devices: Object.fromEntries(Object.entries(v.devices).filter(([who]) => who !== dad)) } : {}) }) })));
-    for (let i = sc.events.length - 1; i >= 0; i--) if (sc.events[i]!.pubkey === sc.fx.devices.dadPhone.pubkey) sc.events.splice(i, 1);
-  };
+  const alone = (sc: ReturnType<typeof scenario>): void => oneParent(sc);
   /**
    * The phone names its vault's next root, is backed up at once, and is lost. `made`: it made that root itself, as after a device of the person's is removed, and goes on writing under it; the relay takes its
    * messages and loses them all. Else the root is one it never had itself, as where a second device of theirs named it and was lost.
@@ -895,8 +889,7 @@ describe('B3. a parent with one phone, backed up once their own vault names a ro
     expect(await session.fathom().save({ vaultOwner: sam, tierName: 'own', content: { type: 'todo', item: entryItem(901), op: 'create', set: { title: 'since', owner: sam, deadline: { kind: 'none' } } } })).toMatchObject({ ok: true });
     expect([f.errors, f.w.errors]).toEqual([[], []]);
   });
-  // The recovery closes the child's phone in the child's own tier, whose key is under that root, and stops as `child-tier-missing` at every try.
-  it.todo('and where the person says that such a child\'s phone goes with the lost one: the restore finishes');
+  // Where such a child's phone goes with the lost one: child-root-nobody-has.test.ts.
 
   it('the signer doesn\'t answer when the managing parent\'s next root is to go into the record: the restore still finishes, and no second root is made', async () => {
     const { f, lost } = await start('mum', false, false); let silent = 1, stopped = 0;

@@ -1233,6 +1233,7 @@ describe('recover (spec 02 §2 case 2, 05 §9, 16 §2)', () => {
       locked: (fn) => fn(),
       allRows: async () => { const all = await n.store.readAll(); return [...all.events, ...all.parked]; },
       epochNow: () => null,
+      olderEpoch: async () => null,
       factRows: async (author) => {
         const all = await n.store.readAll();
         return [...all.events, ...all.parked].filter((r) => r.author === author).flatMap((r) => {
@@ -1254,14 +1255,15 @@ describe('recover (spec 02 §2 case 2, 05 §9, 16 §2)', () => {
     return { port, enqueued, forgotten };
   }
 
-  it('a child\'s own tier whose key is not held ends the call with a final reason, nothing asked or queued (M2 re-check R2)', async () => {
+  it('a child\'s device is left out where no key of the child\'s own tier is held, and the person\'s own old device is still removed (02 §2)', async () => {
     const o = await original();
     const n = await restored(o, 'recover-child-no-tier');
     const { mumPhone, tabletSam } = o.s.fx.devices;
     const signer = fakeSigner({ key: o.s.fx.people.mum.key });
     const f = fakePort(n, signer, o.s.fx.people.mum.pubkey, { writeTierHeld: false });
-    expect(await runRecovery(f.port, signer, { replaces: [mumPhone.pubkey, tabletSam.pubkey] })).toEqual({ ok: false, reason: 'child-tier-missing', final: true });
-    expect(f.enqueued).toEqual([]);
+    // It gets as far as the save, which this port refuses.
+    expect(await runRecovery(f.port, signer, { replaces: [mumPhone.pubkey, tabletSam.pubkey] })).toEqual({ ok: false, reason: 'seal:refused:fake' });
+    expect(f.enqueued).toContain(recoveryQueueIds.remove(mumPhone.pubkey)); expect(f.enqueued.filter((id) => id.includes(tabletSam.pubkey))).toEqual([]);
   });
 
   it('a signer that answers with something other than what was asked: cut-mismatch is final, and the items are forgotten so a request builds them anew (M2 re-check R1)', async () => {

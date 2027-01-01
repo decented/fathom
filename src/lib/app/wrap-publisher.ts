@@ -368,7 +368,8 @@ export function createWrapPublisher(ports: WrapPublisherPorts): WrapPublisher {
     }
     // A re-bind, a removal or a new device changes who gets envelopes, even when the number of bindings stays the same.
     const bound = boundDevicesKey(snapshot);
-    const staging = JSON.stringify([basis, bound]);
+    // So does one that isn't held back any longer, or is from now on (`LedgerInput.heldBack`): nothing else changes when the person answers about it.
+    const staging = JSON.stringify([basis, bound, ...[...snapshot.ledger.heldBack ?? []].sort()]);
     if (staging !== stageWaitingBasis) {
       // R1-P: an epoch proof's `invalid-local-state` given under the old staging basis says nothing about the new one (a device bound or removed since, with the
       // same wrap basis, so the dead marks above stay): those wraps are proved again, at most once per staging basis. No other mark is forgotten.

@@ -18,11 +18,11 @@ import {
   readRemoveChildProgress,
   runRemoveChildProfile,
 } from '../../app/child-removal';
-import { type PendingCut, pendingCuts, readTell, removeChildDevice } from '../../app/child-devices';
+import { type PendingCut, pendingCuts, readSeenKids, readTell, removeChildDevice, type UnseenKid, unseenKids } from '../../app/child-devices';
 import { askedAgain, beginRemoveDevice, type BeginRemoveDeviceResult, cancelRemoveDevice, DEVICE_REMOVAL_FLOW, type DeviceRemovalProgress, peekDeviceRemoval, type RemovalWait, removeUnread, runRemoveDevice, waitsUnnamed } from '../../app/device-removal';
 import type { Confirm, Confirmation } from '../../app/confirm';
 import { watchAfterRecovery } from '../../app/after-recovery';
-import { restoreRecoverKey, restoreTellKey } from '../../app/device-db';
+import { restoreRecoverKey, restoreSeenKey, restoreTellKey } from '../../app/device-db';
 import { devices } from '../../views';
 import { clearFlow, readFamilyMaking, settingUpDevices } from '../../app/family-making';
 import { type EditMemberInput, type MemberEditProgress, type BeginEditMemberResult, beginEditMember, readMemberEdit, runEditMember, cancelMemberEdit, MEMBER_EDIT_FLOW, type AddChildInput, type AddChildStatus, addChildStatus, beginAddChild, type BeginAddChildResult, cancelAddChild, settleAddNote, type CancelAddChildResult, type FamilyPorts, runAddChild } from '../../app/family';
@@ -85,6 +85,7 @@ interface Found {
   unkept: string[];
   cuts: PendingCut[];
   toTell: ToTell[];
+  unseen: UnseenKid[];
   /** Children's own devices whose removal the person said yes to and that isn't finished (child-writing.ts). */
   childDevices: string[];
 }
@@ -132,6 +133,8 @@ class FamilyHost {
   cuts = $state.raw<readonly PendingCut[]>([]);
   /** Children's phones a restore removed on the person's word, until they say that they'll tell the child: the phone itself doesn't learn of it (spec 02 §2). */
   toTell = $state.raw<readonly ToTell[]>([]);
+  /** The children's devices that showed only after a restore here: asked about, and sent nothing until then (spec 02 §2). */
+  unseen = $state.raw<readonly UnseenKid[]>([]);
   /** Old child devices the person has asked to remove in this session (so a status is shown only for what was asked, not for every pending cut). */
   cutting = $state.raw<ReadonlySet<string>>(new Set());
   /** Children whose old device was removed in this session: the screens offer to set their profile up again on this device. */
@@ -428,6 +431,7 @@ class FamilyHost {
       const at = session.snapshot(), person = at?.ledger.devices.get(device)?.person, child = at?.records.at(-1)?.children.find((c) => c.pubkey === person);
       return at && child ? [{ device, name: child.name, label: devices(at, child.pubkey).find((d) => d.device === device)?.label ?? '' }] : [];
     });
+    const unseen = session.profile.role === 'guardian' ? unseenKids(session.snapshot(), session.profile.person, readSeenKids(await db.setting(restoreSeenKey(session.profile.id))), here) : [];
     return session.withHost(async (host) => {
       // spec 15 §3 "Family flows under way": the plain setting names the flows (a removal's progress outlives the profile's row, so the rows alone would lose it).
       const removing = new Set<string>(), localRemovals = new Set<string>(), again: Found['again'] = [];
@@ -451,7 +455,7 @@ class FamilyHost {
         else key.fill(0);
       }
       const under = await peekDeviceRemoval(host.keyStore), keysWait = waitsUnnamed(under, snap);
-      return { audience: await readCalendarAudience(host.keyStore), editing: await readMemberEdit(host.keyStore), storage: await peekStorageMode(host.keyStore), device: keysWait ? null : under, keysWait, adding: await addChildStatus(host.keyStore), removing: [...removing], localRemovals, again, making, unkept: session.profile.role === 'guardian' ? kept : [], cuts, toTell,
+      return { audience: await readCalendarAudience(host.keyStore), editing: await readMemberEdit(host.keyStore), storage: await peekStorageMode(host.keyStore), device: keysWait ? null : under, keysWait, adding: await addChildStatus(host.keyStore), removing: [...removing], localRemovals, again, making, unkept: session.profile.role === 'guardian' ? kept : [], cuts, toTell, unseen,
         childDevices: await (await import('../../app/child-writing')).childDevicesBeingRemoved(host.keyStore, snap) };
     });
   }
@@ -480,6 +484,7 @@ class FamilyHost {
     if (found.making !== this.making) this.making = found.making;
     if (JSON.stringify(found.unkept) !== JSON.stringify(this.unkept)) this.unkept = found.unkept;
     if (JSON.stringify(found.toTell) !== JSON.stringify(this.toTell)) this.toTell = found.toTell;
+    if (JSON.stringify(found.unseen) !== JSON.stringify(this.unseen)) this.unseen = found.unseen;
     if (JSON.stringify(found.cuts) !== JSON.stringify(this.cuts)) {
       const gone = this.cuts.filter((c) => !found.cuts.some((n) => n.device === c.device)).map((c) => c.child);
       if (gone.length > 0) this.cutDone = [...this.cutDone, ...gone.filter((c) => !this.cutDone.includes(c))];
@@ -925,6 +930,15 @@ class FamilyHost {
     if (session === null || db === null) return;
     const key = restoreTellKey(session.profile.id), left = readTell(await db.setting(key)).filter((d) => d !== device);
     await db.putSetting(key, left.length > 0 ? JSON.stringify(left) : null);
+    await this.refresh();
+  }
+
+  /** The answer about a child's device that showed only after a restore (`unseen`): the child still uses it, or it is removed, which asks once more like any removal. */
+  async answerUnseen(device: string, remove: boolean): Promise<void> {
+    const session = this.session(), db = shell.db;
+    if (session === null || db === null) return;
+    if (remove) return void await this.removeOldDevice(device);
+    await (await import('../../app/backup')).keepUnseenKid(session, { db }, device);
     await this.refresh();
   }
 

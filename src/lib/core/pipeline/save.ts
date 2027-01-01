@@ -27,9 +27,9 @@ export interface SaveRequest {
   /** Explicit opaque tier id, for example one of several audience tiers. Must belong to this owner and class;
    * an invalid selection never falls back to a name. Omit to retain literal name-only selection. */
   tierId?: string;
-  /** The four exceptions to writing under the current epoch (spec 04 §6): a `device` edit that carries the identity's removal and nothing else, saved under an epoch that binds the device; a `vault.config` that
+  /** The five exceptions to writing under the current epoch (spec 04 §6): a `device` edit that carries the identity's removal and nothing else, saved under an epoch that binds the device; a `vault.config` that
    * names a new current root while the present one isn't here; what a device introduces itself with, its own `device` fact and its first batch; and, while the present root isn't here, the closing batch of a device
-   * whose removal by the identity is in the same save. Refused for anything else. */
+   * whose removal by the identity is in the same save, and this device's own removal of a device that only one such had removed. Refused for anything else. */
   epochId?: string;
   content: Omit<FactContent, 'v' | 'l'>;
   /** Media ciphertext this fact refers to, each with its SHA-256 (hex); stored with the fact (spec 05 §5). */
@@ -283,7 +283,7 @@ function clampAt(content: SaveRequest['content'], createdAt: number): SaveReques
   return { ...content, set: next };
 }
 
-/** Where `req` is written: the tier's current epoch, or the epoch it names (`oldEpochAllowed`, `newRootAllowed`, `introduces`, `closesLost`; spec 04 §6), also where the current one can't be written. Null without a key for it. */
+/** Where `req` is written: the tier's current epoch, or the epoch it names (`oldEpochAllowed`, `newRootAllowed`, `introduces`, `closesLost`, `repeatsLost`; spec 04 §6), also where the current one can't be written. Null without a key for it. */
 function tierFor(req: SaveRequest, s: SessionInternals): ReturnType<SessionInternals['writeTier']> {
   const tier = s.writeTier(req.vaultOwner, req.tierName, req.tierId);
   if (req.epochId === undefined || req.epochId === tier?.epochId) return tier;
@@ -321,6 +321,16 @@ function closesLost({ content: { op, type, set }, vaultOwner, tierName, tierId }
   return now === null;
 }
 
+/** This device's own removal of a device goes under an older root's epoch only where the current root isn't here, and only where it repeats one by a device whose removal by the identity is in the same save (spec 04 §6). */
+function repeatsLost({ content: { op, type, set, item }, vaultOwner, tierName, tierId }: SaveRequest, reqs: readonly SaveRequest[], s: SessionInternals): boolean {
+  const ledger = s.snapshot()?.ledger, removes = (c: { type: string; op: string; item: string; set?: Readonly<Record<string, unknown>> } | null): boolean => c?.type === 'device' && c.op === 'edit' && c.item === item && (c.set?.['removal'] as { by?: unknown } | undefined)?.by === 'device';
+  if (!ledger || Object.keys(set ?? {}).join() !== 'removal' || !removes({ type, op, item, set })) return false;
+  const going = new Set(reqs.filter((r) => oldEpochAllowed(r.content)).map((r) => r.content.item));
+  if (![...ledger.devices.keys()].some((d) => going.has(deviceItemId(d)) && ledger.heldFacts(d).some((f) => removes(f.content)))) return false;
+  const now = s.writeTier(vaultOwner, tierName, tierId); now?.key.fill(0);
+  return now === null;
+}
+
 /**
  * Seal and sign `reqs` in memory with consecutive counters from `counter` and increasing `l` (spec 03 §2, 05 §3). Every fact this device writes comes through here, so here a private change gets its mark
  * (06 §3): the item's latest `create` in `snapshot`, or the one an earlier request of this very save made. What a take-back keeps of a share it ends brings its own.
@@ -337,7 +347,7 @@ function sealFrom(
   const created = new Map<string, string>();
   let { floor, base } = at;
   for (const [i, req] of reqs.entries()) {
-    if (req.epochId !== undefined && !oldEpochAllowed(req.content) && !newRootAllowed(req, s) && !introduces(req.content, s.device.pubkey) && !closesLost(req, reqs, s)) return { ok: false, reason: 'refused', detail: 'named-epoch' };
+    if (req.epochId !== undefined && !oldEpochAllowed(req.content) && !newRootAllowed(req, s) && !introduces(req.content, s.device.pubkey) && !closesLost(req, reqs, s) && !repeatsLost(req, reqs, s)) return { ok: false, reason: 'refused', detail: 'named-epoch' };
     const createdAt = Math.max(0, at.createdAt - Math.floor((reqs.length - 1 - i) / FACTS_A_SECOND));
     const { type, item, op } = req.content, key = itemKey(req.vaultOwner, item, type);
     const tier = tierFor(req, s);

@@ -5,7 +5,7 @@ import { newDeviceKey, readFactTags } from '../core/events/fact-event';
 import { buildLedger } from '../core/model/ledger';
 import { buildModel } from '../core/model/model';
 import { insecureSeededRng } from '../core/ports';
-import { childrenLeft, cutAway, pendingCuts, readTell, toTell, unbatchedCount } from './child-devices';
+import { childrenLeft, cutAway, pendingCuts, readSeenKids, readTell, seenToo, staysInUse, toTell, unbatchedCount, unreadChildren, unseenKids } from './child-devices';
 import { setUpAgainLoss } from './child-removal';
 import { chosenChildDevice } from './tier-rotation';
 import { devices } from '../views/people';
@@ -219,5 +219,23 @@ describe('childrenLeft', () => {
     const f = family(true, (s) => { batched(s); s.removeByIdentity('dadPhone', 'samPhone', 'mum', '0'); }), gone = [f.samPhone.pubkey, f.tabletSam.pubkey]; expect(toTell(f.at, gone)).toEqual([f.samPhone.pubkey]);
     const g = family(false, (s) => { batched(s); s.removeByIdentity('dadPhone', 'samPhone', 'mum', '0'); }); expect(toTell(g.at, gone)).toEqual([]);
     expect([readTell(null), readTell('{'), readTell('["a",1]')]).toEqual([[], [], ['a']]);
+  });
+  it('one that was to go and is left all the same is asked about afterwards, once its maker is removed; one that stays isn\'t, nor one without a link, which the banner of old devices has', () => {
+    const f = family(true, (s) => { batched(s); s.removeByIdentity('dadPhone', 'mumPhone', 'mum', s.closeBy('mumPhone', 'mumPhone').cut); }), all = f.sorted(f.samPhone, f.tabletSam, f.tabletAda), makers = [f.phone];
+    const stay = staysInUse(f.at, f.mum, { all, goes: [f.tabletSam.pubkey] }); expect(stay.sort()).toEqual(f.sorted(f.samPhone, f.tabletAda));
+    expect(unseenKids(f.at, f.mum, { makers, known: stay }, new Set())).toEqual([{ device: f.tabletSam.pubkey, name: 'Sam', label: expect.any(String) as string }]);
+    expect(unseenKids(f.at, f.mum, { makers, known: stay }, new Set([f.tabletSam.pubkey]))).toEqual([]); expect(unseenKids(f.at, f.mum, null, new Set())).toEqual([]); // a profile here; no restore here
+    const before = family(true, batched); expect(unseenKids(before.at, before.mum, { makers, known: [] }, new Set())).toEqual([]); // its maker is in use
+    const last = f.at.records.at(-1)!; f.at.records.splice(-1, 1, { ...last, children: last.children.map((c) => (c.name === 'Sam' ? { ...c, links: [] } : c)) });
+    expect(staysInUse(f.at, f.mum, { all, goes: [f.tabletSam.pubkey] }).sort()).toEqual(all); expect(unseenKids(f.at, f.mum, { makers, known: [] }, new Set()).map((d) => d.device)).toEqual([f.tabletAda.pubkey]);
+  });
+  it('names a child of whose vault nothing opens where the lost phone wrote, and no other', () => {
+    const s = scenario(); s.standardFamily(); const { mumPhone, dadPhone, tabletSam } = s.fx.devices, tier = s.fx.vaults.sam.tiers.own!, bound = s.events.find((e) => readFactTags(e)?.tierId === tier)!;
+    expect(unreadChildren(snapshotOf(s, bound), [mumPhone.pubkey])).toEqual([{ pubkey: s.fx.people.sam.pubkey, name: 'Sam' }]); expect(unreadChildren(snapshotOf(s, bound), [dadPhone.pubkey])).toEqual([]);
+    expect(unreadChildren(snapshotOf(s), [mumPhone.pubkey, tabletSam.pubkey])).toEqual([]);
+  });
+  it('reads what a restore kept, adds to it, and takes one it can\'t understand as none', () => {
+    const [a, b, c] = ['a', 'b', 'c'].map((x) => x.repeat(64)) as [string, string, string]; expect(readSeenKids(JSON.stringify(seenToo({ makers: [a], known: [b] }, { makers: [a, c], known: [b] })))).toEqual({ makers: [a, c], known: [b] });
+    expect([readSeenKids(null), readSeenKids('{'), readSeenKids('null'), readSeenKids('{"makers":[1,"x"]}')]).toEqual([null, null, null, { makers: [], known: [] }]);
   });
 });

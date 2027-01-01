@@ -62,7 +62,7 @@ export type Confirmation =
    * re-key) and the managing guardian's profile offers to list it. `person` is the member, `device` the new device key. `adult`: another adult's device, which only
    * they can vouch for, so the question says to ask them in person first. `unsaved`: asked again, because a no couldn't be kept on this device.
    */
-  | { kind: 'list-device'; name: string; person: string; device: string; unread?: true; adult?: true; unsaved?: true }
+  | { kind: 'list-device'; name: string; person: string; device: string; unread?: true; adult?: true; /** What added it was removed since by its person's identity. */ adderRemoved?: true; unsaved?: true }
   /**
    * Removing a child's own device (spec 02 §4). `count`: how many of the child's items the removal hides for good. For a device the guardian chose (`chosen`) that is only what closing batches can't cover, and mostly
    * none. For an old device that a guardian's recovery left (02 §2, §4 rule 7) the guardian has no guardian link from the child and can sign for nothing, so it is all that no batch covers.

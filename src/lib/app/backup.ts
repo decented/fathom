@@ -47,9 +47,9 @@ import { leavingConnection } from './leaving-connection';
 import { abortable, CorruptSetup, type Disconnect, readSetup, shortNpub } from './first-run';
 import { ask, signAndSaveVersion, Stop } from './child-profile';
 import { addChildStatus } from './family';
-import { childDevicesBoundBy, childrenLeft, type ChildrenLeft, readTell, toTell } from './child-devices';
+import { childDevicesBoundBy, childrenLeft, type ChildrenLeft, readSeenKids, readTell, seenToo, staysInUse, toTell, unreadChildren } from './child-devices';
 import { signStaying, stayingRemoved } from './stays-removed';
-import { type DeviceDb, lastExportKey, RESTORE_RECOVER_ID, restoreRecoverKey, restoreTellKey, setupSeq } from './device-db';
+import { type DeviceDb, lastExportKey, RESTORE_RECOVER_ID, restoreRecoverKey, restoreSeenKey, restoreTellKey, setupSeq } from './device-db';
 import { CATCH_UP_PROGRESS_NAME, readDeviceKey, readSignerConnection, REKEY_LIST_NAME, usingClientKey, writerLockName } from './key-names';
 import { listingContent, sealedSlot } from './list-device';
 import { type ProfileRow, recordRole, removeProfile, restoredRole, syncLabels, updateSetup } from './profiles';
@@ -857,6 +857,8 @@ export interface RecoverNote {
   /** The children's devices that a replaced device had set up: those the child still uses, and those that go with it, as the person said or was told (spec 02 §2). */
   kidsKept?: string[];
   kidsGone?: string[];
+  /** The children of whose vault nothing can be read, as the person was told: a device may have been set up for one of them that can't be seen yet. */
+  unseen?: string[];
 }
 
 /** The recovery's to-do note as saved (`restoreRecoverKey`): null when there is none, `'corrupt'` when there is one that is not what `finish` wrote (never read as "no recovery to do"). */
@@ -868,9 +870,9 @@ export function readRecoverNote(raw: string | null): RecoverNote | 'corrupt' | n
     const without = Array.isArray(n['without']) ? n['without'].filter((x): x is string => typeof x === 'string') : [];
     const missing = typeof n['missing'] === 'number' && Number.isSafeInteger(n['missing']) && n['missing'] > 0 ? n['missing'] : 0;
     const keys = (x: unknown): string[] => (Array.isArray(x) ? x.filter((d): d is string => typeof d === 'string' && HEX64.test(d)) : []);
-    const gone = keys(n['gone']), kidsKept = keys(n['kidsKept']), kidsGone = keys(n['kidsGone']);
+    const gone = keys(n['gone']), kidsKept = keys(n['kidsKept']), kidsGone = keys(n['kidsGone']), unseen = keys(n['unseen']);
     const stay = readStanding(n['stay']), hidden = typeof n['hidden'] === 'number' && Number.isSafeInteger(n['hidden']) && n['hidden'] > 0 ? n['hidden'] : 0;
-    return { from: n['from'], label: n['label'], platform: n['platform'], ...(gone.length > 0 ? { gone } : {}), ...(kidsKept.length > 0 ? { kidsKept } : {}), ...(kidsGone.length > 0 ? { kidsGone } : {}), ...(stay.length > 0 ? { stay } : {}), ...(hidden > 0 ? { hidden } : {}), ...(without.length > 0 ? { without } : {}), ...(missing > 0 ? { missing } : {}),
+    return { from: n['from'], label: n['label'], platform: n['platform'], ...(gone.length > 0 ? { gone } : {}), ...(kidsKept.length > 0 ? { kidsKept } : {}), ...(kidsGone.length > 0 ? { kidsGone } : {}), ...(unseen.length > 0 ? { unseen } : {}), ...(stay.length > 0 ? { stay } : {}), ...(hidden > 0 ? { hidden } : {}), ...(without.length > 0 ? { without } : {}), ...(missing > 0 ? { missing } : {}),
       ...(n['unsure'] === true ? { unsure: true as const } : {}), ...(n['later'] === true ? { later: true as const } : {}), ...(typeof n['keys'] === 'string' && HEX64.test(n['keys']) ? { keys: n['keys'] } : {}) };
   } catch {
     return 'corrupt';
@@ -950,14 +952,15 @@ async function rootNeeded(host: Pick<SessionHost, 'fathom' | 'profile' | 'device
 
 /**
  * The current root of the person's own vault where it isn't here and nobody who counts stands behind it, with the epoch the recovery is stored under instead: the newest of the newest root here (spec 04 §6 "A
- * root nobody stands behind"). The devices this restore replaces don't count. A device in use that wrote under the root does, also where that can't be opened here: then it has the root, and it is waited for.
+ * root nobody stands behind"). The devices this restore replaces don't count. A device of the person's in use that wrote under the root does, also where that can't be opened here: then it has the root, and it is waited for.
  */
 async function nobodysRoot(host: SessionHost, snap: Snapshot, note: RecoverNote): Promise<{ root: string; under: string } | null> {
   const f = host.fathom(), { person } = host.profile, { ledger } = snap, entry = snap.records.at(-1)?.vaults.find((v) => v.pubkey === person), tier = entry?.tiers['family'];
   if (!entry || tier === undefined) return null;
-  const root = currentRootOf(snap, entry), replaced = lostDevices(note), tiers = new Set(Object.values(entry.tiers)), listed = new Set(Object.values(ledger.record.devices).flat());
+  const root = currentRootOf(snap, entry), replaced = lostDevices(note), tiers = new Set(Object.values(entry.tiers)), listed = new Set(ledger.record.devices[person] ?? []);
   if (await f.holdsRoot(entry.vaultId, root, true)) return null;
-  const inUse = (d: string): boolean => !replaced.includes(d) && (ledger.devices.has(d) || listed.has(d)) && !removedHere(ledger, d);
+  // Only the person's own devices can have a root of theirs. A child's never does, whatever it wrote here.
+  const inUse = (d: string): boolean => !replaced.includes(d) && (ledger.devices.get(d)?.person ?? (listed.has(d) ? person : null)) === person && !removedHere(ledger, d);
   const wroteUnder = async (fp: string): Promise<boolean> => {
     const { events, parked } = await host.store.readAll();
     return [...events, ...parked].some((row) => {
@@ -1033,6 +1036,7 @@ export async function goOnWithRestore(session: ProfileSession, ports: Pick<Recov
   else if (wait.kind === 'stay') { next.stay = wait.stay; next.hidden = wait.hidden; if (wait.more) next.gone = [...new Set([...(note.gone ?? []), ...wait.more])]; if (wait.kids) next.kidsGone = [...new Set([...(note.kidsGone ?? []), ...wait.kids.named.map((d) => d.device), ...wait.kids.more])]; }
   else if (wait.kind === 'child') { const at = wait.remove ? 'kidsGone' : 'kidsKept'; next[at] = [...new Set([...(note[at] ?? []), wait.device])]; }
   else if (wait.kind === 'keys') next.keys = wait.root;
+  else if (wait.kind === 'unseen') next.unseen = [...new Set([...(note.unseen ?? []), ...wait.children])];
   else next.later = true;
   await ports.db.putSetting(key, JSON.stringify(next));
   session.retry();
@@ -1041,6 +1045,15 @@ export async function goOnWithRestore(session: ProfileSession, ports: Pick<Recov
 
 /** The pending id of the recovery in the scheduler (it shows in `scheduler.waiting` while it waits for the signer). */
 export const RECOVERY_ID = RESTORE_RECOVER_ID;
+
+/** The person's answer about a child's device that showed after the restore (`unseenKids`): the child still uses it, so it gets keys from here like any other. Where it goes instead, it is removed (`removeChildDevice`). */
+export async function keepUnseenKid(session: ProfileSession, ports: Pick<RecoveryPorts, 'db'>, device: string): Promise<void> {
+  const key = restoreSeenKey(session.profile.id), seen = readSeenKids(await ports.db.setting(key));
+  if (seen === null || session.closed) return;
+  const now = seenToo(seen, { makers: [], known: [device] });
+  await ports.db.putSetting(key, JSON.stringify(now));
+  await session.withHost(async (host) => host.fathom().holdUnseen(now));
+}
 
 /**
  * If this profile was restored from a file and its recovery has not finished (the device setting `restoreRecoverKey` is set), registers the recovery as pending work of the
@@ -1186,6 +1199,9 @@ export async function recoverRestored(host: SessionHost, ports: RecoveryPorts, n
       // spec 02 §4: what the replaced devices had removed stays removed. The person is told first, then it is signed and kept before the recovery asks for anything, so none of it counts in between.
       // spec 02 §2 "A guardian's recovery also removes the child devices the replaced device set up": with relays the person is asked about each child's device, which can be the child's own phone; what goes
       // without a question is told at the stop below. Once what still arrives may be cut, core says which of the unconfirmed ones would count all the same.
+      // Where nothing of a child's vault can be read here, a device that the old one set up there can't be asked about: the person is told so once, and is asked when it shows.
+      const dark = unreadChildren(snap, lostDevices(note)).filter((c) => !(note.unseen ?? []).includes(c.pubkey));
+      if (dark.length > 0) return refusedFor({ kind: 'unseen', children: dark.map((c) => c.pubkey), names: dark.map((c) => c.name), others: false });
       const kids = await childrenOf(ports.db, snap, person, note, rest), asksKid = (at: Snapshot, device: string): PendingOutcome => { const { name: label, child: name } = namedKid(at, device); return refusedFor({ kind: 'child', device, label, name, others: false }); };
       if (kids.ask[0] !== undefined) return asksKid(snap, kids.ask[0]);
       const tell = note.later === true && !kids.lived ? [] : kids.tell, goes = kids.goes.filter((d) => tell.includes(d) || !kids.tell.includes(d));
@@ -1201,6 +1217,10 @@ export async function recoverRestored(host: SessionHost, ports: RecoveryPorts, n
       replaces.push(...childDevicesBoundBy(again, replaces, new Set()).filter((d) => goes.includes(d)));
       // Worked out anew each time: a device in use can have shown since that it has that root, and the root can have come.
       const none = note.keys === undefined ? null : await nobodysRoot(host, again, note), under = none?.root === note.keys ? none?.under : undefined;
+      // Kept before the save that removes the old devices: every other device of a child's that one of them turns out to have set up is asked about, and gets nothing from here until then (`unseenKids`).
+      const seenKey = restoreSeenKey(host.profile.id), had = readSeenKids(await ports.db.setting(seenKey)), seen = seenToo(had, { makers: own, known: staysInUse(again, person, await childrenOf(ports.db, again, person, note, rest)) });
+      if (JSON.stringify(seen) !== JSON.stringify(had)) await ports.db.putSetting(seenKey, JSON.stringify(seen));
+      f.holdUnseen(seen);
       let r = await abortable(f.recover(host.signer, { label: note.label, platform: note.platform, replaces, asked: lostDevices(note), leaves, ...(now.stay.length > 0 ? { stay: now.stay.map((d) => d.device) } : {}), ...(note.later === true ? { dropLater: true } : {}), ...(under === undefined ? {} : { under }) }), signal);
       // Nothing to remove and nothing listed: this is the person's first device (02 §2 case 1), which binds itself.
       if (!r.ok && r.reason === 'nothing-to-recover') {

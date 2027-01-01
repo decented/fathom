@@ -22,12 +22,12 @@ function asking(o: { mode?: 1 | 2; confirmed?: boolean; laptop?: boolean; many?:
   for (const k of many) s.bindChild('mumPhone', k);
   const { mumPhone, samPhone, tabletSam, tabletAda } = s.fx.devices, mum = s.fx.people.mum.pubkey, sam = s.fx.people.sam.pubkey;
   const look = (): Snapshot => { const ledger = buildLedger(s.input()), last = s.fx.records.at(-1)!, record = { ...last, storage: { ...last.storage, mode: o.mode ?? 2 }, devices: { ...last.devices, ...(o.laptop ? { [mum]: [mumPhone.pubkey, laptop.pubkey], [sam]: [...last.devices[sam]!, onLaptop.pubkey] } : {}) } } as typeof last; return { records: [...s.fx.records.slice(0, -1), record], ledger, model: buildModel(ledger), highWater: '0' }; };
-  let snap = look(); const db = memoryDeviceDb(), told: RecoverOptions[] = [], says: RecoverResult[] = [], noteKey = restoreRecoverKey(ID);
-  const fathom = { snapshot: () => snap, recover: async (_: unknown, opts: RecoverOptions): Promise<RecoverResult> => { told.push(opts); return says.shift() ?? { ok: false, reason: 'waiting-for-signer' }; } };
+  let snap = look(); const db = memoryDeviceDb(), told: RecoverOptions[] = [], says: RecoverResult[] = [], held: unknown[] = [], noteKey = restoreRecoverKey(ID);
+  const fathom = { snapshot: () => snap, holdUnseen: (seen: unknown) => void held.push(seen), recover: async (_: unknown, opts: RecoverOptions): Promise<RecoverResult> => { told.push(opts); return says.shift() ?? { ok: false, reason: 'waiting-for-signer' }; } };
   const host = { profile: { id: ID, person: mum }, device: { pubkey: NEW }, fathom: () => fathom, signer: { pubkey: mum }, keyStore: null, store: null } as never, session = { closed: false, profile: { id: ID, role: 'guardian' }, retry: () => undefined } as never;
   const note = async () => { const n = readRecoverNote(await db.setting(noteKey)); if (n === null || n === 'corrupt') throw new Error('no note'); return n; };
   return {
-    s, laptop, onLaptop, late, many, samPhone, tabletSam, tabletAda, phone: mumPhone, told, says, note, again: () => { snap = look(); },
+    s, laptop, onLaptop, late, many, samPhone, tabletSam, tabletAda, phone: mumPhone, told, held, says, note, again: () => { snap = look(); },
     begin: (more: object = {}) => db.putSetting(noteKey, JSON.stringify({ from: mumPhone.pubkey, label: 'New phone', platform: 'web', ...more })),
     /** One round: what it asks, or null when it has gone on to core. */
     round: async (): Promise<RestoreWait | null> => { const r = await recoverRestored(host, { db, clock: { nowSeconds: () => 1 } }, await note(), new AbortController().signal); return r.status === 'refused' ? readRestoreWait(r.detail) : null; },
@@ -43,6 +43,8 @@ describe('the children\'s devices in a restore, over relays', () => {
     for (let n = 0; n < 3; n++) { const w = (await f.round())!; seen.push(kid(w)); expect(w).toMatchObject({ name: f.tabletAda.pubkey === kid(w) ? 'Ada' : 'Sam' }); expect(await f.round()).toEqual(w); expect(f.told).toEqual([]); await f.answer(w, kid(w) !== f.samPhone.pubkey); }
     expect(seen.sort()).toEqual(keys(f.samPhone, f.tabletSam, f.tabletAda)); expect(await f.round()).toBeNull();
     expect({ ...f.told[0], replaces: [...f.told[0]!.replaces!].sort() }).toMatchObject({ replaces: keys(f.phone, f.tabletSam, f.tabletAda), asked: [f.phone.pubkey], leaves: [f.samPhone.pubkey] });
+    // Any other that shows later is sent nothing: only the one that stays is known.
+    expect(f.held).toEqual([{ makers: [f.phone.pubkey], known: [f.samPhone.pubkey] }]);
     expect(await f.note()).toMatchObject({ kidsKept: [f.samPhone.pubkey], kidsGone: expect.arrayContaining([f.tabletSam.pubkey, f.tabletAda.pubkey]) as unknown });
   });
   it('after another device of the person\'s, whose children are asked about too and not announced as going', async () => {

@@ -111,6 +111,7 @@
       {#if request.unsaved}<p class="warn" role="alert">{t('family.confirm.listUnsaved')}</p>{/if}
       <p>{t(solo ? 'solo.family.confirm.listBody' : 'family.confirm.listBody', { name: request.name, npub: npubShort(request.device) })}</p>
       {#if request.unread}<p class="warn">{t('family.confirm.listUnread', { name: request.name })}</p>{/if}
+      {#if request.adderRemoved}<p class="warn">{t('family.confirm.listAdderRemoved')}</p>{/if}
       {#if request.adult}<p>{t('family.confirm.listAsk', { name: request.name })}</p>{/if}
     </div>
   {:else if request.kind === 'cut-child-device' && request.anyway}

@@ -130,7 +130,7 @@ export function rekeyOf(row: Pick<ProfileRow, 'setup'>): RekeyProgress | null {
   }
   if (r['willCut'] !== undefined) {
     const w = r['willCut'];
-    const good = (x: unknown): x is WillCut => isObject(x) && typeof x['device'] === 'string' && HEX64.test(x['device']) && Number.isSafeInteger(x['count']) && (x['why'] === 'unlinked-child' || x['why'] === 'chain-hole' || x['why'] === 'removed-before');
+    const good = (x: unknown): x is WillCut => isObject(x) && typeof x['device'] === 'string' && HEX64.test(x['device']) && Number.isSafeInteger(x['count']) && (x['why'] === 'unlinked-child' || x['why'] === 'no-key' || x['why'] === 'chain-hole' || x['why'] === 'removed-before');
     if (!Array.isArray(w) || !w.every(good)) throw new CorruptSetup('re-key progress');
     out.willCut = w.map((x) => ({ device: x.device, count: x.count, why: x.why }));
   }

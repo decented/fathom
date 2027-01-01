@@ -40,7 +40,7 @@ function device(f: Family, who: 'mum' | 'dad', seed: string) {
       async open() {
         p.session = await w.open(w.main.runtime, (await w.db.profile(id))!); p.session.subscribeSyncStatus(() => undefined);
         p.key = (await readDeviceKey(p.keys))!;
-        await resumeRecovery(p.session, { db: w.db, clock: w.clock, onError: (e) => void f.errors.push(String(e)) });
+        await resumeRecovery(p.session, { db: w.db, clock: w.clock, rng: w.rng, onError: (e) => void f.errors.push(String(e)) });
         await takeUpRemoval(f, p);
       },
       close: () => w.main.runtime.closeProfile(),

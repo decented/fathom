@@ -19,6 +19,7 @@ describe('what the finishing banner says while a restore waits for the relays', 
   it('counts what is known to be missing, and says so without a count when there is none', () => {
     expect(view({ kind: 'missing', count: 3, unsure: false, others: true })).toMatchObject({ id: 'restore.finishing.missing', params: { count: 3 }, warning: 'restore.finishing.missingWarning' });
     expect(view({ kind: 'missing', count: 0, unsure: true, others: true })).toMatchObject({ id: 'restore.finishing.unsure' });
+    expect(view({ kind: 'unseen', children: ['ab'.repeat(32)], names: ['Sam', 'Ada'], others: false })).toMatchObject({ id: 'restore.finishing.unseen', params: { names: 'Sam, Ada' }, retry: true, warning: 'restore.finishing.unseenWarning' });
     expect(view({ kind: 'keys', root: 'ab'.repeat(32), others: false })).toMatchObject({ id: 'restore.finishing.keys', retry: true, others: false, warning: 'restore.finishing.keysWarning' });
     expect(view({ kind: 'later', others: false })).toMatchObject({ id: 'restore.finishing.later', warning: 'restore.finishing.laterWarning' });
   });

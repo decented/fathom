@@ -14,7 +14,7 @@ export type FinishingView =
   /** Waiting on something outside Fathom (Signet, the network), named by `reason`; it carries on by itself unless `retry`. */
   | { id: 'restore.finishing.waiting'; reason: MessageId; retry: boolean }
   /** The relays are read before the old device is cut (spec 02 §2): something is not read, or known to be missing. Try again, or go on without it after `warning` and a yes. */
-  | { id: 'restore.finishing.relays' | 'restore.finishing.part' | 'restore.finishing.inbox' | 'restore.finishing.missing' | 'restore.finishing.unsure' | 'restore.finishing.later' | 'restore.finishing.keys'; params: Record<string, string | number>; retry: true; others: boolean; wait: RestoreWait; warning: MessageId }
+  | { id: 'restore.finishing.relays' | 'restore.finishing.part' | 'restore.finishing.inbox' | 'restore.finishing.missing' | 'restore.finishing.unsure' | 'restore.finishing.later' | 'restore.finishing.keys' | 'restore.finishing.unseen'; params: Record<string, string | number>; retry: true; others: boolean; wait: RestoreWait; warning: MessageId }
   /** Nothing is signed yet: other devices stay removed (spec 02 §4), or some of what the old device wrote stays hidden. The person is told, and goes on. */
   | { id: 'restore.finishing.stay'; retry: false; staying: Extract<RestoreWait, { kind: 'stay' }> }
   /** The old device had set up a device for a child, who may still use it (spec 02 §2): it stays, or it is removed too. */
@@ -47,6 +47,7 @@ export function finishingView(w: Waiting | undefined): FinishingView {
     const base = { retry: true as const, others: wait.others, wait };
     if (wait.kind === 'later') return { id: 'restore.finishing.later', params: {}, ...base, warning: 'restore.finishing.laterWarning' };
     if (wait.kind === 'keys') return { id: 'restore.finishing.keys', params: {}, ...base, warning: 'restore.finishing.keysWarning' };
+    if (wait.kind === 'unseen') return { id: 'restore.finishing.unseen', params: { names: wait.names.join(', ') }, ...base, warning: 'restore.finishing.unseenWarning' };
     if (wait.kind === 'missing') return { id: wait.count > 0 ? 'restore.finishing.missing' : 'restore.finishing.unsure', params: { count: wait.count }, ...base, warning: 'restore.finishing.missingWarning' };
     const inbox = wait.relays.every((x) => x === 'inbox');
     return { id: inbox ? 'restore.finishing.inbox' : wait.part ? 'restore.finishing.part' : 'restore.finishing.relays', params: { relays: wait.relays.join(', ') }, ...base, warning: wait.managing ? 'restore.finishing.relaysWarningManaging' : 'restore.finishing.relaysWarning' };

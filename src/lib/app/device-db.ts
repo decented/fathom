@@ -55,6 +55,8 @@ export const RESTORE_RECOVER_ID = 'restore-recover';
 export const restoreRecoverKey = (profileId: string): string => `restore-recover:${profileId}`;
 /** The children's devices a finished restore removed on the person's word, until they have seen that nothing tells the device itself (spec 02 §2): a JSON list of device keys. */
 export const restoreTellKey = (profileId: string): string => `restore-tell:${profileId}`;
+/** What a restore on this device knew of the children's devices that the replaced ones had set up (spec 02 §2 "A child's device that can't be seen yet"), child-devices.ts `SeenKids`. */
+export const restoreSeenKey = (profileId: string): string => `restore-seen:${profileId}`;
 /**
  * A guardian's allowance for one child profile to change their own lock (spec 15 §3, 05 §4): '1' when allowed, no setting when not. `removeProfile` deletes it with the
  * child's profile, so a profile id that is gone leaves nothing behind.
@@ -99,7 +101,7 @@ export const familyMakingKey = (guardianProfileId: string): string => `family-ma
  * new id by the re-key's family step (rekey.ts), not copied. All of them are deleted for the old id. `child-lock-self` belongs to a child profile, whose id a guardian's re-key does
  * not change; `held-judged` and `replay` are the exchange's bookkeeping, per source and target.
  */
-export const carriedSettingKeys: ReadonlyArray<(profileId: string) => string> = [...exportSettingKeys, ...notificationSettingKeys, holesDoneKey, communitiesKey, calendarLayersKey, timestampsKey, restoreTellKey];
+export const carriedSettingKeys: ReadonlyArray<(profileId: string) => string> = [...exportSettingKeys, ...notificationSettingKeys, holesDoneKey, communitiesKey, calendarLayersKey, timestampsKey, restoreTellKey, restoreSeenKey];
 export const profileSettingKeys: ReadonlyArray<(profileId: string) => string> = [...carriedSettingKeys, restoreRecoverKey, familyMakingKey, communityCacheKey];
 /** The per-profile settings `removeProfile` deletes with the profile (spec 05 §4: profile ids are never reused, so they would only linger); both adapters loop over this list. */
 export const removedWithProfileKeys: ReadonlyArray<(profileId: string) => string> = [heldJudgedKey, replayKey, childLockSelfKey, ...profileSettingKeys];

@@ -1,9 +1,10 @@
 import { removalFacts, removedOnlyBy, staysRemoved, unsignedRemoval } from './removal-signature';
 import { cutBySelf, hiddenPastCut } from '../core/pipeline/standing-cut';
-import { deviceItemId, type FamilyRecord, heldPastChain, type Snapshot } from '../core';
+import { deviceItemId, type FamilyRecord, HEX64, heldPastChain, type Snapshot } from '../core';
 import type { Confirm, ReadingNow, WatchReading } from './confirm';
 import { publishOwn } from './exchange';
 import { ask, liveFathom, Stop } from './child-profile';
+import { devices } from '../views/people';
 import type { DeviceDb } from './device-db';
 import { batchOwnRemoval, readBeforeRemoval, readingAnswered, type RemovalPorts } from './device-removal';
 import { heldDevices } from './family-making';
@@ -78,6 +79,46 @@ export function readTell(raw: string | null): string[] {
   } catch {
     return [];
   }
+}
+
+/**
+ * What a restore on this device knew of the children's devices (spec 02 §2 "A child's device that can't be seen yet"), kept with the profile (`restoreSeenKey`): the devices it replaced, and those of the
+ * children's set up by those that stay in use, or that the person has answered for since. Any other that shows later as set up by one of them is asked about, and is sent nothing until then.
+ */
+export interface SeenKids { makers: string[]; known: string[] }
+/** Null without one that can be read. */
+export function readSeenKids(raw: string | null): SeenKids | null {
+  try {
+    const x = raw === null ? null : JSON.parse(raw) as { makers?: unknown; known?: unknown } | null, keys = (l: unknown): string[] => (Array.isArray(l) ? l.filter((d): d is string => typeof d === 'string' && HEX64.test(d)) : []);
+    return x === null ? null : { makers: keys(x.makers), known: keys(x.known) };
+  } catch {
+    return null;
+  }
+}
+/** The same with more in it. */
+export const seenToo = (had: SeenKids | null, more: SeenKids): SeenKids => ({ makers: [...new Set([...had?.makers ?? [], ...more.makers])], known: [...new Set([...had?.known ?? [], ...more.known])] });
+/** Those a restore leaves in use. One that is to go isn't among them: should it be left all the same, for want of a key, it is asked about once it shows. One without a link stays until the person confirms (`pendingCuts`). */
+export const staysInUse = (snap: Snapshot, guardian: string, { all, goes }: Pick<ChildrenLeft, 'all' | 'goes'>): string[] => all.filter((d) => !goes.includes(d) || !linked(snap.records.at(-1)!, snap.ledger.devices.get(d)!.person, guardian));
+/** A child's device that nobody could be asked about in the restore. */
+export interface UnseenKid { device: string; label: string; name: string }
+/** Those that show by now, of children with a link to this guardian; one without a link is among `pendingCuts`. */
+export function unseenKids(snap: Snapshot | null, guardian: string, seen: SeenKids | null, keep: ReadonlySet<string>): UnseenKid[] {
+  const record = snap?.records.at(-1);
+  if (!snap || !record || seen === null) return [];
+  const makers = seen.makers.filter((d) => snap.ledger.devices.get(d)?.by === 'identity');
+  return childDevicesBoundBy(snap, makers, keep).flatMap((device) => {
+    const child = record.children.find((c) => c.pubkey === snap.ledger.devices.get(device)!.person)!;
+    return seen.known.includes(device) || !linked(record, child.pubkey, guardian) ? [] : [{ device, name: child.name, label: devices(snap, child.pubkey).find((d) => d.device === device)?.label ?? '' }];
+  });
+}
+
+/** The children in whose vault one of `lost` wrote and nothing at all can be read here: whether it set up a device there can't be told (spec 02 §2). */
+export function unreadChildren(snap: Snapshot, lost: readonly string[]): { pubkey: string; name: string }[] {
+  const record = snap.records.at(-1)!;
+  return record.children.filter((c) => {
+    const tier = record.vaults.find((v) => v.pubkey === c.pubkey)?.tiers['own'];
+    return tier !== undefined && lost.some((d) => snap.ledger.unopened(tier).has(d)) && ![...snap.ledger.facts.values()].some((f) => f.tierId === tier);
+  }).map(({ pubkey, name }) => ({ pubkey, name }));
 }
 
 /** How many of a device's facts no batch of its valid chain covers yet (spec 03 §3): the count a person is told before a removal cuts them (`heldPastChain`, an unreadable row included). */

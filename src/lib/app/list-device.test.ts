@@ -49,6 +49,14 @@ describe('devices offered by a hello (spec 02 §2: the managing guardian confirm
     };
     expect([await asks([]), await asks([added]), await asks([added, hex(9)])]).toEqual([undefined, undefined, true]);
   });
+  it('the question says when what added the device was removed by its person\'s identity, whoever\'s device it is, and not where that one is in use', async () => {
+    const adder = hex(9), asks = async (removed: boolean) => {
+      const confirm = vi.fn(async () => false), h = host(), snap = h.fathom().snapshot()!; Object.assign(snap.ledger, { facts: new Map([['fact', { author: adder }]]), identityCuts: (d: string) => (removed && d === adder ? ['0'] : []), devices: new Map([[added, { person: member, by: null, bindingFactId: 'fact' }], [adder, { person: member, by: removed ? 'identity' : null, bindingFactId: 'own' }]]) });
+      const fathom = { ...h.fathom(), snapshot: () => snap }; await runListDevices({ ...h, fathom: () => fathom } as never, { confirm, clock: { nowSeconds: () => 1 } } as never, new AbortController().signal, new Set(), undefined);
+      return (confirm.mock.calls as unknown as [{ adderRemoved?: true }][])[0]![0].adderRemoved;
+    };
+    expect([await asks(true), await asks(false)]).toEqual([true, undefined]);
+  });
   it('a bound device the record doesn\'t list waits for whoever manages the family, by name; a listed, removed or unbound one doesn\'t', () => {
     const at = (device: string, by: { person: string; cut: string | null } | null) => waitsForListing({ records: [record], ledger: { devices: new Map(by ? [[device, by]] : []) } } as never, member, device);
     expect([at(added, { person: member, cut: null }), at(hex(9), { person: member, cut: null }), at(added, { person: member, cut: '0' }), at(added, null)]).toEqual([expect.objectContaining({ name: 'Mum' }), null, null, null]);

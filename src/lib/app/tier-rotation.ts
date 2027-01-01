@@ -2,11 +2,13 @@ import { type Fathom, HEX64, itemKey, parseEpochId, type SaveRequest, type Snaps
 import { listedDevice, removedHere, removedUnbound } from '../core/bindings/signer-only';
 import { isPlainObject } from '../core/facts/content';
 import { lostRoot } from '../core/keys/lost-root';
+import { currentRootOf, newestEpochOf } from '../core/pipeline/named-roots';
 import { copiedNotes, countedFields, versionsOf } from '../core/keys/root-notes';
 import { currentRootFp, currentWriteEpoch, highestEpochNumber, isAudienceTier, parseVaultConfig, registeredAudience } from '../core/keys/ring-metadata';
 import type { VaultEntry } from '../core/family/record';
 import { type PendingCut, unbatchedCount } from './child-devices';
 
+export { currentRootOf, newestEpochOf };
 const isObject = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
 /** The number of an entry in a tier's list of epochs, where it is one of that root's; else 0. */
 function numberOf(e: unknown, fp: string): number {
@@ -30,24 +32,8 @@ function answeredOn(list: readonly unknown[], fp: string): string[] {
   return namedOn(list.filter((e) => !isObject(e) || e['root_fp'] !== fp || numberOf(e, fp) >= from && numberOf(e, fp) <= top));
 }
 
-/** The vault's accepted configuration, with only the root notes that count (04 §6). */
-function countedConfig(snap: Snapshot, entry: VaultEntry): unknown {
-  const state = snap.model.items.get(itemKey(entry.pubkey, entry.vaultId, 'vault.config'))?.result.state;
-  return state && !state.tombstoned ? countedFields(snap, entry, state.fields) : undefined;
-}
-/** The vault's current root, by the one rule the key ring uses (`currentRootFp`, 06 §6): the record's, or the single successor note that counts (04 §6), marked `current` with a
- * higher `n` than the record's `root_n`; two different roots tied at the highest `n` are no usable successor, so the record's root stays. */
-export function currentRootOf(snap: Snapshot, entry: VaultEntry): string {
-  const raw = countedConfig(snap, entry);
-  return currentRootFp(entry, parseVaultConfig(raw, entry.vaultId, new Set(Object.values(entry.tiers)), { HEX64, isPlainObject, parseEpochId }));
-}
-
 /** The tier's current epoch as the accepted config names it, by the key ring's rule (`currentWriteEpoch`, 06 §6): the highest-`n` epoch of the current root that counts. */
 export const currentEpochOf = (snap: Snapshot, entry: VaultEntry, tierId: string): string => newestEpochOf(snap, entry, tierId, currentRootOf(snap, entry));
-/** The newest epoch of a tier under one of the vault's roots, as the accepted config names it. */
-export function newestEpochOf(snap: Snapshot, entry: VaultEntry, tierId: string, rootFp: string): string {
-  return currentWriteEpoch(tierId, rootFp, parseVaultConfig(countedConfig(snap, entry), entry.vaultId, new Set(Object.values(entry.tiers)), { HEX64, isPlainObject, parseEpochId }), [], parseEpochId);
-}
 
 type Note = Record<string, unknown>;
 /** Every root the versions note, each as the last one that names it has it. */

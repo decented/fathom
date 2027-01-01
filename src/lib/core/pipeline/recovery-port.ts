@@ -8,6 +8,7 @@ import { type EventRow, META, type Store } from '../store/store';
 import { latestRelaySec } from './batching';
 import type { Snapshot } from './rebuild';
 import type { PendingSet, RecoveryPort } from './recover';
+import { newestHeldEpoch } from './named-roots';
 import { sealMany, type SaveManyResult, type SaveRequest, type SealedFact, type SessionInternals } from './save';
 import { RESTORE_MARKER } from './recovery-meta';
 
@@ -16,6 +17,8 @@ export interface RecoveryPortDeps {
   device: string; person: string; rng: Rng; clock: Clock; locks: Locks; writeLock: string;
   store: Store; queueKv: KV; queueOpen(): boolean;
   snapshot(): Snapshot | null; ring(): KeyRing | null; internals: SessionInternals;
+  /** Whether this root of the vault is here to be written under (`Fathom.holdsRoot`). */
+  holdsRoot(vaultId: string, rootFp: string): Promise<boolean>;
   save(reqs: readonly SaveRequest[], sealed?: readonly SealedFact[], meta?: Record<string, string | null>): Promise<SaveManyResult>;
 }
 
@@ -45,7 +48,7 @@ export function createRecoveryPort(args: RecoveryPortDeps, signer: IdentitySigne
 
   // Its items sit under this signer's pubkey (M1c final review L1), apart from the session queue's and any other signer's.
   const queue = createSignQueue({ kv: queueKv, signer, clock, locks, device: args.device, writable: queueOpen });
-  return {
+  const port: RecoveryPort = {
     device: args.device,
     person: args.person,
     rng: args.rng,
@@ -76,6 +79,11 @@ export function createRecoveryPort(args: RecoveryPortDeps, signer: IdentitySigne
       return key !== null;
     },
     epochNow: (owner, tierName) => { const tier = internals.writeTier(owner, tierName); tier?.key.fill(0); return tier?.epochId ?? null; },
+    olderEpoch: async (owner, tierName) => {
+      const snap = args.snapshot();
+      if (snap === null || port.epochNow(owner, tierName) !== null) return null;
+      return newestHeldEpoch(snap, owner, tierName, args.holdsRoot, (epoch) => port.epochHeld(owner, tierName, epoch));
+    },
     deletedRows: (author) => store.deletedRows(author),
     latestRelaySec: () => latestRelaySec(store),
     restoreIncomplete: async () => (await store.meta(RESTORE_MARKER)) !== null,
@@ -97,4 +105,5 @@ export function createRecoveryPort(args: RecoveryPortDeps, signer: IdentitySigne
     seal: (reqs) => sealMany(reqs, internals),
     save: (sealed, reqs) => args.save(reqs, sealed, { [META.recovery]: null }),
   };
+  return port;
 }
