@@ -1319,8 +1319,8 @@ async function listNewDevice(host: SessionHost, ports: RecoveryPorts, note: Reco
     await host.keyStore.delete(REKEY_LIST_NAME);
     return null;
   }
-  // That version is written in this person's own vault: where its newest root is one they went on without, the next one comes first.
-  const first = note.keys === undefined || ports.rng === undefined ? null : await nextRootFirst(host, { clock: ports.clock, rng: ports.rng, ...(ports.onError ? { onError: ports.onError } : {}) }, signal);
+  // That version is written in this person's own vault: where nothing can be written there, the next root comes first.
+  const first = ports.rng === undefined ? null : await nextRootFirst(host, { clock: ports.clock, rng: ports.rng, ...(ports.onError ? { onError: ports.onError } : {}) }, signal);
   if (first !== null) return first;
   const slot = await sealedSlot(host.keyStore, REKEY_LIST_NAME);
   const keep = host.fathom().snapshot()?.ledger.devices.get(note.from)?.person === person ? [note.from] : [];

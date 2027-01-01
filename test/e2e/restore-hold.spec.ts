@@ -1,6 +1,6 @@
 import { expect, test } from './base';
 import { makeFixture, tempDir } from './fixtures/exports';
-import { nav, startRestore } from './helpers';
+import { goOnApart, nav, startRestore } from './helpers';
 
 // A press that the app holds because the restore is still finishing is carried out when the restore is done, and its alert never outlives the hold (the alert says "It goes
 // ahead by itself as soon as that is done"). The signer is put to sleep the moment Today is on screen (the restore itself needs it, the recovery after Today does too), so the
@@ -22,6 +22,7 @@ test('Add child pressed while the restore is finishing goes ahead by itself once
       }, 2);
     }));
   });
+  await goOnApart(page);
   await armed;
   await nav(page, '/settings');
   await expect(page.getByRole('status').filter({ hasText: /Finishing your restore/ })).toBeVisible({ timeout: 60_000 });

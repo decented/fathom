@@ -1145,7 +1145,7 @@ async function stepRecovering(c: Ctx): Promise<void> {
     if (r.willCut !== undefined && r.willCut.length > 0 && c.p.willCut === undefined) await move(c, { step: 'recovering', willCut: r.willCut });
     // This device can save in the vaults now, so those removals are stored where every phone can read them.
     await unsigned(true);
-    await listNewDevice(c, replacedKeys(c, snap), agreedOwn);
+    await listNewDevice(c, replacedKeys(c, snap));
     // The recovery a restore had left to do is done by this one: its note is not needed any more.
     if (c.p.restoreFrom !== undefined) await c.ports.db.putSetting(restoreRecoverKey(c.id), null);
     return;
@@ -1173,7 +1173,7 @@ async function stepRecovering(c: Ctx): Promise<void> {
  * recovery; the recovery itself is the confirmation. Any other member's new device is listed by the managing guardian's profile (list-device.ts). The signed template is
  * kept sealed in the new KeyStore before the signer is asked, so a stop in between signs the same event.
  */
-async function listNewDevice(c: Ctx, keep: readonly string[], rootFirst: boolean): Promise<void> {
+async function listNewDevice(c: Ctx, keep: readonly string[]): Promise<void> {
   const person = c.row.person;
   const record = F(c).snapshot()?.records.at(-1);
   if (!record) return refused(c, 'no-family-record');
@@ -1183,8 +1183,8 @@ async function listNewDevice(c: Ctx, keep: readonly string[], rootFirst: boolean
     return;
   }
   const host = hostOf(c);
-  // That version is written in this person's own vault: where its newest root is one they went on without, the next one comes first, as in a restore (spec 02 §2).
-  const first = rootFirst ? await ask(c, nextRootFirst(host, { clock: c.ports.clock, rng: c.ports.rng, ...(c.ports.onError ? { onError: c.ports.onError } : {}) }, c.signal)) : null;
+  // That version is written in this person's own vault: where nothing can be written there, the next root comes first, as in a restore (spec 02 §2).
+  const first = await ask(c, nextRootFirst(host, { clock: c.ports.clock, rng: c.ports.rng, ...(c.ports.onError ? { onError: c.ports.onError } : {}) }, c.signal));
   if (first !== null) return first.status === 'refused' ? refused(c, first.detail ?? 'refused') : waiting(c);
   const slot = await sealedSlot(c.kc, REKEY_LIST_NAME);
   try {

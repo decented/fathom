@@ -542,8 +542,8 @@ async function bindSelf(
       // spec 06 §4 batch, device rows: the person's widest tier.
       const tierName: TierName = familyViewOf(record).children.has(P) ? 'own' : 'family';
       // spec 02 §2, 04 §6: under the key an earlier device of the person was introduced under, so that whoever could read that one reads this one.
-      // Where the current root isn't here, all of it goes under the older epoch the person agreed to, the closing batches too (04 §6).
-      const older = port.epochNow(P, tierName) === null ? opts.under : undefined;
+      // Where the current root isn't here, all of it goes under the older epoch the person agreed to, the closing batches too (04 §6); where it can't be told yet which one is current, under the newest here.
+      const older = port.epochNow(P, tierName) !== null ? undefined : opts.under ?? (port.ownRootHeld() ? await port.olderEpoch(P, tierName) ?? undefined : undefined);
       const inTierOf = (person: string): { epochId?: string } => { const epoch = person === P ? older : kids.get(person); return epoch === undefined ? {} : { epochId: epoch }; };
       const under = introductionEpoch(snap, await port.allRows(), P, (epoch) => port.epochHeld(P, tierName, epoch)) ?? older ?? null;
       // spec 02 §2: the self-bound fact names a record version (`versionToName`). A device that had bound itself before has that fact already: it counts again once what stood in its way is removed.

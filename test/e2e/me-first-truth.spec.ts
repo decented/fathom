@@ -1,7 +1,7 @@
 import type { Page } from '@playwright/test';
 import { expect, test } from './base';
 import { makeFixture, tempDir } from './fixtures/exports';
-import { addChildWithProfile, firstRun, nav, restoreFile, restoreOver, writeEntry } from './helpers';
+import { addChildWithProfile, firstRun, goOnApart, nav, restoreOver, startRestore, writeEntry } from './helpers';
 
 const sensitive = /anxious|ask coach quietly|birthday present/i;
 const childWords = /only you|private|secret|just for you/i;
@@ -38,7 +38,9 @@ async function familyDay(page: Page): Promise<void> {
   const file = await makeFixture(tempDir('personal-day'), 'two-guardians.fathom', {
     facts: 0, guardians: { manager: 'Alex', other: 'Jordan' },
   });
-  await restoreFile(page, file.path);
+  await startRestore(page, file.path);
+  await goOnApart(page);
+  await expect(page.getByRole('heading', { level: 1, name: /^Today/ })).toBeVisible({ timeout: 120_000 });
   await restoreOver(page);
   await addChildWithProfile(page, { name: 'Sam', birth: '2016-04' });
 }

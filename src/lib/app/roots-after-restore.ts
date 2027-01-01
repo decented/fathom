@@ -163,7 +163,7 @@ export async function makeOwedRoots(session: ProfileSession, ports: { clock: Clo
 }
 
 /**
- * The next root of the person's own vault, made while a restore finishes (spec 02 §2): where its current root is one the person agreed to go on without, nothing can be written there, and the managing parent's
+ * The next root of the person's own vault, made while a restore finishes (spec 02 §2): where its current root is one the person agreed to go on without, or it can't be told yet which one that is, nothing can be written there, and the managing parent's
  * record version that lists this device is written there. So this one root doesn't wait for that listing, as the others do. Null once the vault can be written, or for a vault that is owed none.
  */
 export async function nextRootFirst(host: SessionHost, ports: { clock: Clock; rng: Rng; onError?: (error: unknown) => void }, signal: AbortSignal): Promise<PendingOutcome | null> {
