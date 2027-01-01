@@ -86,6 +86,8 @@ export interface DeviceRemovalProgress {
   stay: StandingRemoval[];
   /** New roots nobody asked for (04 §6 "A removal without new roots"): each is named only once the servers have taken its locks. */
   sentFirst?: true;
+  /** The removal that was under way when this one, of the device whose roots it waits for, was begun (`rootsToFollowOf`). It is put back as it was unless the person says yes to this one, which then finishes both. */
+  beside?: DeviceRemovalProgress;
 }
 
 const isObject = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
@@ -101,12 +103,20 @@ function readStep(x: unknown): RerootStep {
 
 export async function readDeviceRemoval(ks: KeyStore): Promise<DeviceRemovalProgress | null> {
   const raw = await readSealedJson(ks, DEVICE_REMOVAL_NAME);
-  if (raw === null) return null;
+  return raw === null ? null : readProgress(raw);
+}
+function readProgress(raw: Record<string, unknown>): DeviceRemovalProgress {
   if (raw['v'] !== 1 || typeof raw['device'] !== 'string' || !HEX64.test(raw['device']) || typeof raw['confirmed'] !== 'boolean' || !Array.isArray(raw['vaults'])) throw new CorruptValue(DEVICE_REMOVAL_NAME);
   const stay = raw['stay'] === undefined ? [] : stayOf(raw);
   if (stay === null) throw new CorruptValue(DEVICE_REMOVAL_NAME);
-  return { v: 1, device: raw['device'], confirmed: raw['confirmed'], vaults: raw['vaults'].map(readStep), record: readRecordSlot(raw['record']), ...(typeof raw['cut'] === 'string' ? { cut: raw['cut'] } : {}), ...(raw['signOnly'] === true ? { signOnly: true as const } : {}), ...(raw['unsure'] === true ? { unsure: true as const } : {}), stay, ...(raw['sentFirst'] === true ? { sentFirst: true as const } : {}) };
+  return { v: 1, device: raw['device'], confirmed: raw['confirmed'], vaults: raw['vaults'].map(readStep), record: readRecordSlot(raw['record']), ...(typeof raw['cut'] === 'string' ? { cut: raw['cut'] } : {}), ...(raw['signOnly'] === true ? { signOnly: true as const } : {}), ...(raw['unsure'] === true ? { unsure: true as const } : {}), stay, ...(raw['sentFirst'] === true ? { sentFirst: true as const } : {}), ...(raw['beside'] === undefined ? {} : { beside: readProgress(whole(raw['beside'])) }) };
 }
+function whole(x: unknown): Record<string, unknown> {
+  if (!isObject(x)) throw new CorruptValue(DEVICE_REMOVAL_NAME);
+  return x;
+}
+/** Progress that can't be read as it is: of a removal not said yes to yet, the one that was under way before it. */
+const firstOf = (raw: Record<string, unknown> | null): Record<string, unknown> | null => (raw?.['confirmed'] === false && isObject(raw['beside']) ? raw['beside'] : raw);
 /** The devices the progress says stay removed, or null where that can't be read: then it isn't known that there are none. */
 function stayOf(raw: Record<string, unknown> | null): StandingRemoval[] | null {
   const list = raw?.['stay'];
@@ -130,11 +140,21 @@ export function waitsUnnamed(p: DeviceRemovalProgress | null, snap: Snapshot | n
   const known = (v: RerootStep): boolean => v.hello || (snap?.records.at(-1)?.vaults.find((e) => e.vaultId === v.vaultId)?.rootN ?? 0) >= v.n;
   return p !== null && p.sentFirst === true && p.vaults.some((v) => !v.configured) && p.vaults.every((v) => !v.configured || known(v));
 }
+/**
+ * The current roots the removal under way here has still to follow and that `device` has made. Where one of them isn't here the removal waits for it, and `device` can be removed meanwhile (04 §6): it may be lost as
+ * well, and then that root never comes. One at a time, only once the first has the person's yes and its cut, and with every root it has named known, as its record version is done then.
+ */
+export function rootsToFollowOf(p: DeviceRemovalProgress | null, snap: Snapshot | null, device: string): { vaultId: string; fp: string }[] {
+  if (p === null || !snap || !p.confirmed || p.signOnly || p.beside || p.cut === undefined || p.device === device || p.stay.some((d) => d.device === device)) return [];
+  const entry = (v: RerootStep): VaultEntry | undefined => snap.records.at(-1)?.vaults.find((e) => e.vaultId === v.vaultId && e.pubkey === v.owner);
+  if (p.vaults.some((v) => v.configured && !v.hello && (entry(v)?.rootN ?? 0) < v.n)) return [];
+  return p.vaults.flatMap((v) => { const e = v.configured ? undefined : entry(v), fp = e && currentRootOf(snap, e); return fp !== undefined && rootNamed(snap, v.owner, v.vaultId, fp)?.author === device ? [{ vaultId: v.vaultId, fp }] : []; });
+}
 const writeProgress = (ks: KeyStore, p: DeviceRemovalProgress): Promise<void> => writeSealedJson(ks, DEVICE_REMOVAL_NAME, { ...p });
 /** What stays removed by the removal under way here (02 §4): none without one, and where its progress can't be read, all that the ledger shows (`stayingAgain`). */
 export async function staying(ks: KeyStore, snap: Snapshot | null, me: string, person: string): Promise<StandingRemoval[]> {
-  try { return (await readDeviceRemoval(ks))?.stay ?? []; } catch { /* below */ }
-  return stayOf(await readSealedJson(ks, DEVICE_REMOVAL_NAME).catch(() => null)) ?? (snap ? stayingAgain(snap, me, person) : []);
+  try { const p = await readDeviceRemoval(ks); return [...p?.stay ?? [], ...p?.beside?.stay ?? []]; } catch { /* below */ }
+  return stayOf(firstOf(await readSealedJson(ks, DEVICE_REMOVAL_NAME).catch(() => null))) ?? (snap ? stayingAgain(snap, me, person) : []);
 }
 /** Nothing is sent to a device that stays removed as long as the removal's progress says so, and no longer (02 §4). */
 async function holdStaying(host: Pick<SessionHost, 'keyStore' | 'fathom' | 'device' | 'profile'>): Promise<void> {
@@ -222,13 +242,13 @@ export async function beginRemoveDevice(host: Pick<SessionHost, 'profile' | 'fat
   if (finished && !unsignedForGood(snap, person, device)) return { ok: false, reason: 'already-removed' };
   if (!liveRemover(snap, person, host.device.pubkey)) return { ok: false, reason: 'not-bound' };
   if (finished) {
-    return begin(host.keyStore, () => f.snapshot(), { v: 1, device, confirmed: false, vaults: [], record: null, stay: [], cut: target.cut!, signOnly: true });
+    return begin(host.keyStore, () => f.snapshot(), { v: 1, device, confirmed: false, vaults: [], record: null, stay: [], cut: target.cut!, signOnly: true }, f);
   }
   const own = rec.vaults.find((v) => v.pubkey === person);
   if (!own || (await readRootsIndex(host.keyStore, own.vaultId)).length === 0) return { ok: false, reason: 'no-root' };
   const plan = await vaultsToReroot(host.keyStore, rec, person);
   if (plan.missing.length > 0) return { ok: false, reason: 'missing-keys', names: plan.missing };
-  return begin(host.keyStore, () => f.snapshot(), { v: 1, device, confirmed: false, vaults: [], record: null, stay: [] });
+  return begin(host.keyStore, () => f.snapshot(), { v: 1, device, confirmed: false, vaults: [], record: null, stay: [] }, f);
 }
 /** Drops roots nothing has ever named, from this device's keys and from the vault's roots, where one goes right before it is named: a stop or a refusal in between leaves it there. */
 async function forget(ks: KeyStore, snap: Snapshot | null, steps: readonly RerootStep[]): Promise<void> {
@@ -240,19 +260,34 @@ async function forget(ks: KeyStore, snap: Snapshot | null, steps: readonly Reroo
     await ks.delete(rootKeyName(vaultId, fp));
   }
 }
-/** One at a time, but for what only waits (`waitsUnnamed`): that is stopped first, so that no run of it writes its progress over this one's. */
-async function begin(ks: KeyStore, at: () => Snapshot | null, p: DeviceRemovalProgress): Promise<BeginRemoveDeviceResult> {
+/** One at a time, but for what only waits (`waitsUnnamed`), and for the device whose root the one under way waits for (`rootsToFollowOf`): that run is stopped first, so that it doesn't write its progress over this one's. */
+async function begin(ks: KeyStore, at: () => Snapshot | null, p: DeviceRemovalProgress, here: Pick<Fathom, 'holdsRoot'>): Promise<BeginRemoveDeviceResult> {
   const under = await peekDeviceRemoval(ks);
   if (under === null) { await writeProgress(ks, p); return { ok: true }; }
-  if (!waitsUnnamed(under, at())) return { ok: false, reason: 'running' };
+  const joins = async (x: DeviceRemovalProgress): Promise<boolean> => {
+    if (!p.signOnly) for (const r of rootsToFollowOf(x, at(), p.device)) if (!await here.holdsRoot(r.vaultId, r.fp, true)) return true;
+    return false;
+  };
+  if (!waitsUnnamed(under, at()) && !await joins(under)) return { ok: false, reason: 'running' };
   const resume = await haltFlow(ks, DEVICE_REMOVAL_FLOW);
   try {
     const now = await peekDeviceRemoval(ks);
-    if (now !== null && !waitsUnnamed(now, at())) return { ok: false, reason: 'running' };
+    if (now !== null && !waitsUnnamed(now, at())) {
+      if (!await joins(now)) return { ok: false, reason: 'running' };
+      await writeProgress(ks, { ...p, beside: now });
+      return { ok: true };
+    }
     await writeProgress(ks, p);
     if (now !== null) await forget(ks, at(), now.vaults);
     return { ok: true };
   } finally { resume(); }
+}
+
+/** A removal the person hasn't said yes to goes; the one that was under way before it is there again, as it was. True where there is one. */
+async function dropUnconfirmed(ks: KeyStore, p: DeviceRemovalProgress | null): Promise<boolean> {
+  if (!p?.beside) { await ks.delete(DEVICE_REMOVAL_NAME); return false; }
+  await writeProgress(ks, p.beside);
+  return true;
 }
 
 /** Cancel before the person has confirmed; after that the removal is under way and is finished. */
@@ -262,7 +297,7 @@ export async function cancelRemoveDevice(host: Pick<SessionHost, 'keyStore' | 'f
   try {
     const p = await peekDeviceRemoval(host.keyStore);
     if (p !== null && p.confirmed) return false;
-    await host.keyStore.delete(DEVICE_REMOVAL_NAME);
+    await dropUnconfirmed(host.keyStore, p);
     return true;
   } finally {
     resume();
@@ -299,7 +334,7 @@ async function readOrMend(host: SessionHost, signal: AbortSignal): Promise<Devic
   try { return await readDeviceRemoval(ks); } catch (e) { if (!(e instanceof CorruptValue)) throw e; }
   const snap = liveFathom(host, signal).snapshot(), rec = snap?.records.at(-1);
   if (!snap || !rec) throw new Stop({ status: 'refused', detail: 'no-family-record' });
-  const raw = await readSealedJson(ks, DEVICE_REMOVAL_NAME).catch(() => null), named = typeof raw?.['device'] === 'string' && HEX64.test(raw['device']) ? raw['device'] : null;
+  const raw = firstOf(await readSealedJson(ks, DEVICE_REMOVAL_NAME).catch(() => null)), named = typeof raw?.['device'] === 'string' && HEX64.test(raw['device']) ? raw['device'] : null;
   let last: { device: string; cut: string; l: bigint } | null = null;
   // Without the person's yes there is nothing to go on with.
   if (raw?.['confirmed'] !== false) for (const b of snap.ledger.devices.values()) {
@@ -601,7 +636,7 @@ export function runRemoveDevice(host: SessionHost, ports: Pick<ChildPorts, 'cloc
     // The authorization is re-checked on every run: only this person's own other device, from a bound, live device of theirs. A remover that was itself removed or
     // contested meanwhile (a thief removing it back, 02 §4) stops: whatever it has done stands, and the person finishes from another of their devices.
     if (!target || target.person !== person || p.device === host.device.pubkey) {
-      await ks.delete(DEVICE_REMOVAL_NAME);
+      if (await dropUnconfirmed(ks, p)) return { status: 'waiting', cause: 'working' };
       return { status: 'refused', detail: 'not-own-device' };
     }
     if (!liveRemover(snap, person, host.device.pubkey)) {
@@ -613,7 +648,7 @@ export function runRemoveDevice(host: SessionHost, ports: Pick<ChildPorts, 'cloc
       const plan = p.signOnly ? { steps: [], missing: [] } : await vaultsToReroot(ks, rec, person);
       // The confirmation says every vault's keys change, so a vault this device could not re-root stops the removal before it is asked (never a silent skip).
       if (plan.missing.length > 0) {
-        await ks.delete(DEVICE_REMOVAL_NAME);
+        if (await dropUnconfirmed(ks, p)) return { status: 'waiting', cause: 'working' };
         return { status: 'refused', detail: 'missing-keys' };
       }
       // One that took effect before cuts nothing more, so there is nothing to read first.
@@ -627,13 +662,21 @@ export function runRemoveDevice(host: SessionHost, ports: Pick<ChildPorts, 'cloc
       const stay = removedOnlyBy(snap, p.device, host.device.pubkey, person);
       const ok = await ask(ports.confirm({ kind: 'remove-device', name: typeof label === 'string' ? label : '', device: p.device, npub: row ? signetName(rows, row, own) : null, ...(p.signOnly ? { signOnly: true as const } : {}), ...reading, ...staysRemoved(snap, p.device, host.device.pubkey, person) }, s), s);
       if (!ok) {
-        if (s.aborted || await readingAnswered(host, ports, p.device, false, 'unread' in reading)) return { status: 'waiting', cause: 'working' };
-        await ks.delete(DEVICE_REMOVAL_NAME);
+        // While another removal rests for this one, "Wait" gives this one up as a no does: what the device wrote under the root that is missing may never be read, and the other would rest for good.
+        if (s.aborted || await readingAnswered(host, ports, p.device, false, !p.beside && 'unread' in reading)) return { status: 'waiting', cause: 'working' };
+        if (await dropUnconfirmed(ks, p)) return { status: 'waiting', cause: 'working' };
         return { status: 'refused', detail: 'declined' };
       }
       await readingAnswered(host, ports, p.device, true, false);
       refusedMeanwhile.delete(p.device);
-      await put({ ...p, confirmed: true, vaults: plan.steps, stay });
+      // The one that was under way is finished by this one: its device stays removed where it was cut, with all that were to stay removed by it, and the roots made from here on leave every one of them out.
+      const { beside, ...only } = p, kept = new Map<string, StandingRemoval>();
+      for (const d of [...(beside ? [{ device: beside.device, person, cut: beside.cut! }, ...beside.stay] : []), ...stay]) {
+        const had = kept.get(d.device);
+        if (d.device !== p.device && (!had || cutN(d.cut) < cutN(had.cut))) kept.set(d.device, d);
+      }
+      await put({ ...only, confirmed: true, vaults: plan.steps, stay: [...kept.values()], ...(beside?.unsure ? { unsure: true as const } : {}) });
+      if (beside) await forget(ks, snap, beside.vaults.filter((v) => !v.configured));
       await holdStaying(host);
       await ports.checkpoint?.('remove-device:confirmed');
       // 02 §4: the cut is the device's last valid batch now, not when the dialog opened (a batch that came meanwhile would be cut, and the earliest cut wins).

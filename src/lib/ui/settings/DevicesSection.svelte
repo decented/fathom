@@ -3,7 +3,7 @@
   import { cutAway, unbatchedCount, unsignedChildRemovals } from '../../app/child-devices';
   import { chosenChildDevice } from '../../app/tier-rotation';
   import { LIST_DEVICE_FLOW, waitsForListing } from '../../app/list-device';
-  import { DEVICE_REMOVAL_FLOW, removableDevices, unsignedForGood } from '../../app/device-removal';
+  import { DEVICE_REMOVAL_FLOW, removableDevices, rootsToFollowOf, unsignedForGood } from '../../app/device-removal';
   import { rootsOwed, stillReading } from '../../app/roots-after-restore';
   import { getLocale } from '../../paraglide/runtime.js';
   import { devices, members, signetName } from '../../views';
@@ -241,7 +241,7 @@
               {#if person.pubkey === profile.person && profile.role !== 'child' && !d.isThis && removable.includes(d.device)}
                 {#if removeProblem?.device === d.device}<p class="problem row-note" role="alert">{removeProblem.text}</p>{/if}
                 <div class="row-actions">
-                  <button type="button" class="danger" disabled={removing !== null} onclick={() => void remove(d.device)}>{t('devices.remove.action')}</button>
+                  <button type="button" class="danger" disabled={removing !== null && !(familyHost.removalWaits[removing]?.kind === 'keys' && rootsToFollowOf(familyHost.deviceRemoval, live.value, d.device).length > 0)} onclick={() => void remove(d.device)}>{t('devices.remove.action')}</button>
                 </div>
               {/if}
               {#if finishable(d.device) && !(familyHost.cutting.has(d.device) && cutView(d.device)?.kind === 'waiting')}
