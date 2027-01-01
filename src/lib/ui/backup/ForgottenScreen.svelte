@@ -29,7 +29,7 @@
   let newPin = $state('');
   let confirmingAnyway = $state(false);
   let confirmingUnread = $state(false);
-  let confirmingKeys = $state<string | null>(null);
+  let confirmingKeys = $state.raw<readonly object[] | null>(null);
   let confirmingUnseen = $state(false);
   let confirmingApart = $state(false);
 
@@ -194,11 +194,14 @@
         <p role="status">{t(relays.every((r) => r === 'inbox') ? 'lock.rekey.relaysInbox' : part ? 'lock.rekey.relaysPart' : 'lock.rekey.relays', { relays: relays.join(', ') })}</p>
         {#if confirmingUnread}<p class="warn">{t('lock.rekey.relaysWarning')}</p>{/if}
       {:else if phase.failure.reason === 'keys'}
-        <p role="status">{t('lock.rekey.keys')}</p>
-        {#if confirmingKeys === phase.failure.root}<p class="warn">{t('lock.rekey.keysWarning')}</p>{/if}
+        {@const { roots } = phase.failure}
+        {@const names = roots.flatMap((r) => r.child ?? []).join(', ')}
+        {#if roots.some((r) => r.child === undefined)}<p role="status">{t('lock.rekey.keys')}</p>{/if}
+        {#if names !== ''}<p role="status">{t('lock.rekey.childKeys', { names })}</p>{/if}
+        {#if confirmingKeys === roots}<p class="warn">{t('lock.rekey.keysWarning')}</p>{/if}
       {:else if phase.failure.reason === 'unseen'}
         <p role="status">{t('lock.rekey.unseen', { names: phase.failure.names.join(', ') })}</p>
-        {#if confirmingUnseen}<p class="warn">{t('restore.finishing.unseenWarning')}</p>{/if}
+        {#if confirmingUnseen}<p class="warn">{t('lock.rekey.unseenWarning')}</p>{/if}
       {:else if phase.failure.reason === 'apart'}
         {@const names = phase.failure.names.join(', ')}
         <p role="status">{t('lock.rekey.stay')}</p>
@@ -238,12 +241,12 @@
               <button type="button" onclick={() => (confirmingUnread = true)}>{t('restore.finishing.goOn')}</button>
             {/if}
           {:else if phase.failure.reason === 'keys'}
-            {@const { root } = phase.failure}
+            {@const { roots } = phase.failure}
             <button type="button" class="primary" aria-disabled={flow.busy} onclick={() => { confirmingKeys = null; void flow.begin(); }}>{t('common.retry')}</button>
-            {#if confirmingKeys === root}
-              <button type="button" aria-disabled={flow.busy} onclick={() => { confirmingKeys = null; void flow.goOnWithoutKeys(root); }}>{t('restore.finishing.goOnConfirm')}</button>
+            {#if confirmingKeys === roots}
+              <button type="button" aria-disabled={flow.busy} onclick={() => { confirmingKeys = null; void flow.goOnWithoutKeys(roots); }}>{t('restore.finishing.goOnConfirm')}</button>
             {:else}
-              <button type="button" onclick={() => (confirmingKeys = root)}>{t('restore.finishing.goOn')}</button>
+              <button type="button" onclick={() => (confirmingKeys = roots)}>{t('restore.finishing.goOn')}</button>
             {/if}
           {:else if phase.failure.reason === 'unseen'}
             {@const { children } = phase.failure}

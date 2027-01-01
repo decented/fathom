@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { render } from 'svelte/server';
 import { afterEach, expect, it, vi } from 'vitest';
 import OwnDeviceAsk from './OwnDeviceAsk.svelte';
@@ -37,10 +38,20 @@ it('and where the attempt can\'t be given up any more, leaving it comes first', 
 it('asks before it says that the device is gone', () => {
   const html = render(OwnDeviceAsk, { props: { label: '', gone: () => { throw new Error('not yet'); } } }).body; expect(html).toContain('lists another device of yours, and signing in again'); expect(html).not.toContain('Yes, remove it');
 });
-it('says that the newest keys aren\'t there, offers to try again, to go on and to give up, and hands on the yes for that root', async () => {
-  rekey.given.length = 0; const root = 'c'.repeat(64); rekey.answers.push({ ok: false, reason: 'keys', step: 'recovering', root }, { ok: false, reason: 'waiting', step: 'recovering' });
-  await rekeyFlow.begin(); const html = shown(); expect(html).toContain('The newest keys of your own diary aren’t here'); for (const press of ['Try again', 'Go on without it', 'Give this attempt up']) expect(html.split(`${press}</button>`)).toHaveLength(2);
-  await rekeyFlow.goOnWithoutKeys(root); expect(rekey.given.map((g) => (g as { acceptKeys?: string }).acceptKeys)).toEqual([undefined, root]);
+it('says whose keys aren\'t there, offers to try again, to go on and to give up, and hands on the yes for those roots', async () => {
+  const own = { owner: 'a'.repeat(64), root: 'c'.repeat(64) }, sams = { owner: 'd'.repeat(64), root: 'e'.repeat(64), child: 'Sam' }, OWN = 'The newest keys of your own diary aren’t here', SAMS = 'Some keys to what was written for Sam aren’t here';
+  for (const [roots, says] of [[[own], [true, false]], [[sams], [false, true]], [[own, sams], [true, true]]] as const) {
+    rekey.given.length = 0; rekey.answers.push({ ok: false, reason: 'keys', step: 'recovering', roots }, { ok: false, reason: 'waiting', step: 'recovering' });
+    await rekeyFlow.begin(); const html = shown(); expect([OWN, SAMS].map((x) => html.includes(x))).toEqual(says); for (const press of ['Try again', 'Go on without it', 'Give this attempt up']) expect(html.split(`${press}</button>`)).toHaveLength(2);
+    await rekeyFlow.goOnWithoutKeys(roots); expect(rekey.given.map((g) => (g as { acceptKeys?: unknown }).acceptKeys)).toEqual([undefined, roots]);
+  }
+});
+it('says before each yes to going on without keys that the locked profile is deleted, and what can\'t be opened after that', () => {
+  const words = JSON.parse(readFileSync('messages/en-GB.json', 'utf8')) as Record<string, string>, screen = readFileSync('src/lib/ui/backup/ForgottenScreen.svelte', 'utf8');
+  for (const id of ['lock.rekey.keysWarning', 'lock.rekey.unseenWarning']) {
+    expect(screen).toContain(`<p class="warn">{t('${id}')}</p>`); for (const says of ['this locked profile is deleted', 'If the only copy of a key is in it, what was written with that key can’t be opened again, even if you remember your PIN later', 'another device where Fathom still opens, open it there first']) expect(words[id]).toContain(says);
+  }
+  expect(words['devices.unseenChild']).toContain('after your restore or new sign-in was done');
 });
 it('says whose device can\'t be seen yet, offers to try again, to go on and to give up, and hands on the yes for those children', async () => {
   rekey.given.length = 0; const child = 'd'.repeat(64); rekey.answers.push({ ok: false, reason: 'unseen', step: 'recovering', children: [child], names: ['Sam', 'Ada'] }, { ok: false, reason: 'waiting', step: 'recovering' });

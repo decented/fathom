@@ -162,9 +162,9 @@ class RekeyFlow {
     return this.go(this.finishing, false, this.answered, { acceptUnread: relays });
   }
 
-  /** The yes to going on without the newest root of the person's own vault, which the `keys` question named (spec 02 §2). */
-  goOnWithoutKeys(root: string): Promise<void> {
-    return this.go(this.finishing, false, this.answered, { acceptKeys: root });
+  /** The yes to going on without the roots that the `keys` question named, of the person's own vault or a child's (spec 02 §2). */
+  goOnWithoutKeys(roots: NonNullable<RekeyOptions['acceptKeys']>): Promise<void> {
+    return this.go(this.finishing, false, this.answered, { acceptKeys: roots });
   }
 
   /** The yes to going on where a child's device can't be seen yet, as the `unseen` question named the children (spec 02 §2). */

@@ -16,6 +16,12 @@ export interface SkippedChild {
   why: SkippedWhy;
 }
 
+/** A root of one person's vault, by its fingerprint. */
+export interface VaultRoot {
+  owner: string;
+  root: string;
+}
+
 /** What the new profile's `setup.rekey` holds: ids and flags only, nothing sealed (05 §4: the registry keeps names, ids and progress). */
 export interface RekeyProgress {
   step: RekeyStep;
@@ -66,8 +72,8 @@ export interface RekeyProgress {
   toldHidden?: { device: string; count: number }[];
   /** From `recovering`: the relays the person agreed to go on without (02 §2 "The relays are read before the cut"). */
   without?: string[];
-  /** From `recovering`: the root of their own vault that nobody has shown to have, which the person agreed to go on without (04 §6). */
-  keys?: string;
+  /** From `recovering`: the roots that aren't here and the person agreed to go on without, each with whose vault it is: their own, or a child's (02 §2 "A root nobody has"). */
+  keys?: VaultRoot[];
   /** From `recovering`: the children in whose vault nothing can be read here, of whom the person was told that a device of theirs can't be seen yet (02 §2). */
   unseen?: string[];
   /** From `recovering`: with sync off, the person agreed that they and the other adults don't see each other's entries until it is on (02 §2). */
@@ -168,8 +174,9 @@ export function rekeyOf(row: Pick<ProfileRow, 'setup'>): RekeyProgress | null {
     out.imported = r['imported'];
   }
   if (r['keys'] !== undefined) {
-    if (typeof r['keys'] !== 'string' || !HEX64.test(r['keys'])) throw new CorruptSetup('re-key progress');
-    out.keys = r['keys'];
+    const k = r['keys'];
+    if (!Array.isArray(k) || !k.every((x) => isObject(x) && typeof x['owner'] === 'string' && HEX64.test(x['owner']) && typeof x['root'] === 'string' && HEX64.test(x['root']))) throw new CorruptSetup('re-key progress');
+    out.keys = k.map((x: VaultRoot) => ({ owner: x.owner, root: x.root }));
   }
   if (r['unseen'] !== undefined) {
     if (!strings(r['unseen']) || !r['unseen'].every((x) => HEX64.test(x))) throw new CorruptSetup('re-key progress');

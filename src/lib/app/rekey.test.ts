@@ -2410,7 +2410,7 @@ describe('an unfinished add-a-child that already reached the record (spec 01 §5
     expect([...w.innerOf(r.profile.id).names].filter((n) => n.startsWith(`root:${vault.vaultId}`))).toHaveLength(1);
   });
 
-  it('stops with `missing-root` and keeps the old profile when a root the record says the person holds is not in the new KeyStore', async () => {
+  it('stops with `missing-root` and keeps the old profile when a root the record says the person holds is not in the new KeyStore; its message is in the copy, so the next try finishes', async () => {
     const w = familyWorld();
     const { g0, held } = await forgotten(w);
     let dropped = false;
@@ -2424,10 +2424,12 @@ describe('an unfinished add-a-child that already reached the record (spec 01 §5
         }
       },
     });
-    expect(await rekeyProfile(g0, p, opts(p.uris))).toEqual({ ok: false, reason: 'refused', step: 'importing', detail: 'missing-root' });
+    expect(await rekeyProfile(g0, p, opts(p.uris))).toEqual({ ok: false, reason: 'refused', step: 'recovering', detail: 'missing-root' });
     expect(await w.db.profile(g0.id)).not.toBeNull();
     expect(w.deletedStores).not.toContain(g0.device);
     expect(await inventory(w.store(g0))).toEqual(held);
+    expect(w.count(w.guardianSigner, 'sign_event', 4469)).toBe(0);
+    ok(await rekeyProfile(g0, p, opts(p.uris)));
   });
 
   it('stops when a barrier row of either key space did not arrive', async () => {
