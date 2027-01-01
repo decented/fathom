@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { render } from 'svelte/server';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { scenario } from '../../../../test/fixtures/scenario';
 import { epochId, type FactContent, itemKey, readFactTags, type SaveRequest, type Snapshot, tierKey } from '../../core';
 import { buildLedger } from '../../core/model/ledger';
@@ -9,6 +9,10 @@ import { insecureSeededRng } from '../../core/ports';
 import { editCalendarRequest, eventSet, moveCalendarRequests, overrideCalendarRequest, type CalendarValues } from '../calendar/requests';
 
 // The line and the view for a calendar event's other wording (spec 09 §3, 06 §3 "Left out"), from the history of an event that moved to another audience.
+
+// A date says its year unless it is this one's.
+beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-10-01T12:00:00Z') }); });
+afterEach(() => { vi.useRealTimers(); });
 
 const at = vi.hoisted(() => ({ person: '', other: '', snap: null as unknown as () => unknown }));
 vi.mock('../shell/shell.svelte', () => ({ shell: { get snap() { return { profile: { person: at.person, role: 'guardian' }, people: [{ pubkey: at.person, name: 'Rowan', colour: 'blue' }, { pubkey: at.other, name: 'Alex', colour: 'green' }], session: null, viewing: null }; }, editsHeld: false } }));

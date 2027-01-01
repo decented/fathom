@@ -179,7 +179,7 @@ export async function pressRestoreIt(page: Page): Promise<void> {
 
 /** Without sync and with another adult in the file, a restore first says whose entries no longer show, and goes on after a yes (spec 02 §2). */
 export async function goOnApart(page: Page): Promise<void> {
-  await expect(page.getByRole('heading', { name: 'You won’t see each other’s entries' })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByRole('heading', { name: 'You won’t see what each other writes' })).toBeVisible({ timeout: 60_000 });
   await page.getByRole('button', { name: 'Go on all the same' }).click();
 }
 

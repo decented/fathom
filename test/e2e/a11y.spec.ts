@@ -91,7 +91,7 @@ for (const scheme of ['light', 'dark'] as const) {
 
       const made = await makeFixture(tempDir('axe-restore'), 'other-manager.fathom', { facts: 2, otherManager: { name: 'Casey' } });
       await startRestore(page, made.path);
-      await expect(page.getByRole('heading', { name: 'You won’t see each other’s entries' })).toBeVisible({ timeout: 60_000 });
+      await expect(page.getByRole('heading', { name: 'You won’t see what each other writes' })).toBeVisible({ timeout: 60_000 });
       await expectNoSeriousViolations(page, `Restore, two adults without sync (${scheme})`);
       await goOnApart(page);
       await expect(page.getByRole('heading', { name: 'Is this the right guardian?' })).toBeVisible({ timeout: 60_000 });
