@@ -194,10 +194,10 @@
         <p role="status">{t(relays.every((r) => r === 'inbox') ? 'lock.rekey.relaysInbox' : part ? 'lock.rekey.relaysPart' : 'lock.rekey.relays', { relays: relays.join(', ') })}</p>
         {#if confirmingUnread}<p class="warn">{t('lock.rekey.relaysWarning')}</p>{/if}
       {:else if phase.failure.reason === 'keys'}
-        {@const { roots } = phase.failure}
-        {@const names = roots.flatMap((r) => r.child ?? []).join(', ')}
-        {#if roots.some((r) => r.child === undefined)}<p role="status">{t('lock.rekey.keys')}</p>{/if}
-        {#if names !== ''}<p role="status">{t('lock.rekey.childKeys', { names })}</p>{/if}
+        {@const { roots, noSync } = phase.failure}
+        {@const names = [...new Set(roots.flatMap((r) => r.child ?? []))].join(', ')}
+        {#if roots.some((r) => r.child === undefined)}<p role="status">{t(noSync ? 'lock.rekey.keysNoSync' : 'lock.rekey.keys')}</p>{/if}
+        {#if names !== ''}<p role="status">{t(noSync ? 'lock.rekey.childKeysNoSync' : 'lock.rekey.childKeys', { names })}</p>{/if}
         {#if confirmingKeys === roots}<p class="warn">{t('lock.rekey.keysWarning')}</p>{/if}
       {:else if phase.failure.reason === 'unseen'}
         <p role="status">{t('lock.rekey.unseen', { names: phase.failure.names.join(', ') })}</p>

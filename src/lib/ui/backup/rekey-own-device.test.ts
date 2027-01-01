@@ -46,6 +46,10 @@ it('says whose keys aren\'t there, offers to try again, to go on and to give up,
     await rekeyFlow.goOnWithoutKeys(roots); expect(rekey.given.map((g) => (g as { acceptKeys?: unknown }).acceptKeys)).toEqual([undefined, roots]);
   }
 });
+it('says nothing of relays at that question where sync is off', async () => {
+  const roots = [{ owner: 'a'.repeat(64), root: 'c'.repeat(64) }, { owner: 'd'.repeat(64), root: 'e'.repeat(64), child: 'Sam' }, { owner: 'd'.repeat(64), root: 'f'.repeat(64), child: 'Sam' }]; rekey.answers.push({ ok: false, reason: 'keys', step: 'recovering', roots, noSync: true });
+  await rekeyFlow.begin(); const html = shown(); for (const says of ['The newest keys of your own diary aren’t here', 'what was written for Sam aren’t here']) expect(html).toContain(says); expect(html).not.toMatch(/relay|still arrive/);
+});
 it('says before each yes to going on without keys that the locked profile is deleted, and what can\'t be opened after that', () => {
   const words = JSON.parse(readFileSync('messages/en-GB.json', 'utf8')) as Record<string, string>, screen = readFileSync('src/lib/ui/backup/ForgottenScreen.svelte', 'utf8');
   for (const id of ['lock.rekey.keysWarning', 'lock.rekey.unseenWarning']) {

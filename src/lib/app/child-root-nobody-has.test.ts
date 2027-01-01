@@ -74,10 +74,10 @@ describe('a parent\'s only phone is lost, and a child\'s vault names a root that
     await p.close(); store.commit = commit; f.errors.splice(0); await p.open(); expect(await finish(p, [device('samPhone')])).toBeNull(); await comesRight(lost, p, [device('samPhone'), spare.pubkey]);
   });
 
-  it('a new sign-in after a forgotten PIN finishes as well', async () => {
-    const lost = await lostPhone('anew', { spare: true }); await lost.old.open(); const { run, phone } = await signingInAgain(f, lost.old); let r: RekeyResult = await run();
-    for (let n = 0; n < 8 && !r.ok; n++) { const next = answer(r); if (next === null) break; r = await run(next); }
-    expect(r.ok ? null : r).toBeNull(); if (!r.ok) return; const p = phone(r.profile.id); await p.open(); await comesRight(lost, p, [device('samPhone'), spare.pubkey]);
+  it('a new sign-in after a forgotten PIN asks about that root, which only the vault\'s configuration names, before anything is signed, and after the yes finishes as well', async () => {
+    const lost = await lostPhone('anew', { spare: true }); await lost.old.open(); const { run, phone, w } = await signingInAgain(f, lost.old); let r: RekeyResult = await run(), keys = 0;
+    for (let n = 0; n < 8 && !r.ok; n++) { if (r.reason === 'keys') { keys++; expect(r.roots).toEqual([{ owner: f.sam.pubkey, root: NOBODYS, child: 'Sam' }]); expect(w.guardianSigner.requests.filter((q) => q.method === 'sign_event')).toEqual([]); } const next = r.reason === 'keys' ? { acceptKeys: r.roots } : answer(r); if (next === null) break; r = await run(next); }
+    expect(r.ok ? null : r).toBeNull(); expect(keys).toBe(1); if (!r.ok) return; const p = phone(r.profile.id); await p.open(); await comesRight(lost, p, [device('samPhone'), spare.pubkey]);
   });
 
 

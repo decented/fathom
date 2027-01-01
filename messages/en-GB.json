@@ -2373,6 +2373,8 @@
   "lock.rekey.relaysInbox": "Fathom hasn’t finished opening the messages sent to you in Signet, which may hold changes to your family. Nothing is lost by waiting, and none of your devices has been changed yet.",
   "lock.rekey.relaysWarning": "If you go on without it and a device is removed, what was written on that device after this profile was last open here can be hidden for your whole family, for good.",
   "lock.rekey.keys": "The newest keys of your own diary aren’t here, nor on any relay Fathom could read, and no device in use has shown that it has them. If they may still arrive, try again later. None of your devices has been changed yet.",
+  "lock.rekey.keysNoSync": "The newest keys of your own diary aren’t here, and no device in use has shown that it has them. None of your devices has been changed yet.",
+  "lock.rekey.childKeysNoSync": "Some keys to what was written for {names} aren’t here. None of your devices has been changed yet.",
   "lock.rekey.childKeys": "Some keys to what was written for {names} aren’t here, nor on any relay Fathom could read. If they may still arrive, try again later. None of your devices has been changed yet.",
   "lock.rekey.keysWarning": "Go on without them? What was written with them, if anything, stays hidden here. At the end this locked profile is deleted. If the only copy of a key is in it, what was written with that key can’t be opened again, even if you remember your PIN later. If you have another device where Fathom still opens, open it there first.",
   "lock.rekey.unseen": "Fathom has no key here for anything written for {names}. This profile, or another device of yours that goes with it, may have set up a device for one of them that Fathom can’t see yet. None of your devices has been changed yet.",

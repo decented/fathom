@@ -81,7 +81,7 @@ describe('a new sign-in where the family record names a root for a child\'s vaul
     const wrote = [await save(old, me, 1), await todo(old, kid, 2)]; await f.pass(5); expect(await until(() => [1, 2].every((n) => shows(other, n)))).toBe(true);
     f.nextRecord(((last: { vaults: { pubkey: string }[] }) => ({ ...(off ? { storage: { mode: 1 } } : {}), vaults: last.vaults.map((v) => (v.pubkey === kid ? { ...v, root_fp: NOBODYS, root_n: 2 } : v)) })) as never);
     expect(await until(() => [old, other].every((p) => vaultOf(p, kid).rootFp === NOBODYS))).toBe(true); if (who === 'dad') other.session.wantListDevices({ clock: f.w.clock, confirm: async () => true } as never);
-    return { me, kid, old, other, wrote, asks: { ok: false, reason: 'keys', step: 'recovering', roots: [{ owner: kid, root: NOBODYS, child: 'Sam' }] } };
+    return { me, kid, old, other, wrote, asks: { ok: false, reason: 'keys', step: 'recovering', roots: [{ owner: kid, root: NOBODYS, child: 'Sam' }], ...(off ? { noSync: true } : {}) } };
   }
   const signed = (w: { guardianSigner: { requests: { method: string }[] } }): unknown[] => w.guardianSigner.requests.filter((q) => q.method === 'sign_event');
   /** Yes to everything until the question about keys, or to the end. */
@@ -107,6 +107,12 @@ describe('a new sign-in where the family record names a root for a child\'s vaul
     expect(parents.map((x) => [1, 2, 20, 21].map((n) => shows(x as Phone, n)))).toEqual(parents.map(() => [true, true, true, true])); for (const id of wrote) expect(p.session.snapshot()!.ledger.status.get(id)?.kind).toBe('accepted');
     if (sync !== 'off') { await until(() => (takes(other, sams) === 'removed') === (sync === 'goes')); expect(takes(other, sams)).toBe(sync === 'goes' ? 'removed' : 'live'); }
     if (sync !== 'unread') expect(f.errors).toEqual([]);
+  });
+
+  it('asks nothing about a child\'s root that the other parent\'s phone, which is in use, has named: it has it, and it can still come', async () => {
+    f = await familyOnRelay('the other parent\'s', { oneOfMums: true, oneOfDads: true }); const old = await f.phone('mum'), dad = await f.phone('dad'), kid = f.sam.pubkey; await f.pass(5);
+    expect(await dad.session.fathom().save(successorConfig(dad.session.snapshot()!, vaultOf(dad, kid), NOBODYS, 2, '2026-01-01T00:00:00.000Z').req)).toMatchObject({ ok: true }); expect(await until(() => rootOf(old, kid) === NOBODYS)).toBe(true);
+    const { run } = await signingInAgain(f, old), asked: string[] = [], r = await through(run, asked, false); expect(r.ok ? null : r).toBeNull(); expect(asked).not.toContain('keys');
   });
 
   it('asks once for the parent\'s own keys and the child\'s together, where nobody has either', async () => {

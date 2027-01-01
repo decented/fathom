@@ -27,6 +27,8 @@ import {
   openFathom,
   openRootLock,
   parseWire,
+  readFactHeader,
+  readFactTags,
   readSealedMeta,
   restore,
   type Rng,
@@ -47,8 +49,10 @@ import { signStaying, stayingRemoved } from './stays-removed';
 import { type ChildProfileProgress, profileOf, readChildProfileProgress, Stop, signAndSaveVersion, unlistedChildProfile, vaultFor, writeChildProfileProgress } from './child-profile';
 import { CHUNK_BYTES, publishOwn, replayState, takeFor, replayTo } from './exchange';
 import { addedAs, type Apart, apartFrom, kidsNamed, namedKid, nobodysRoot, otherLiveDevices, readBeforeCut, readRecoverNote, UNLISTED_NAMED } from './backup';
-import { removalNamedDevices } from '../core/bindings/signer-only';
+import { removalNamedDevices, removedHere } from '../core/bindings/signer-only';
 import { cannotKeep } from './child-writing';
+import { groundOf } from './device-removal';
+import { currentRootOf } from './tier-rotation';
 import { type KidsNamed, readRestoreWait } from './restore-wait';
 import { readRelays, type ReadingPorts, type RelaysRead } from './rekey-reading';
 import { carriedSettingKeys, communitiesKey, type DeviceDb, profileSettingKeys, replayKey, restoreRecoverKey, restoreSeenKey } from './device-db';
@@ -243,8 +247,8 @@ export type RekeyResult =
    * may be hidden by what comes next. The person tries again, or goes on with `acceptUnread` (spec 02 §2). */
   | { ok: false; reason: 'relays'; step: RekeyStep; relays: string[]; part?: true }
   /** Nothing is signed yet. These roots aren't here, and the relays and the messages to the person have been read, or they said yes to going on without them. One of their own vault: the newest, which no device in use has
-   * shown to have (04 §6 "A root nobody stands behind"). One of a child's, with the name: the family record names it. The person tries again, or goes on without them with `acceptKeys` (spec 02 §2). */
-  | { ok: false; reason: 'keys'; step: RekeyStep; roots: (VaultRoot & { child?: string })[] }
+   * shown to have (04 §6 "A root nobody stands behind"). One of a child's, with the name: the family record names it, or only the vault's configuration and nobody has shown to have it. `noSync`: sync is off, so no relay was asked. The person tries again, or goes on without them with `acceptKeys` (spec 02 §2). */
+  | { ok: false; reason: 'keys'; step: RekeyStep; roots: (VaultRoot & { child?: string })[]; noSync?: true }
   /** Nothing is signed yet. Nothing in these children's vaults can be read here, and a device that goes wrote there, so it may have set up a device for one of them that can't be asked about (spec 02 §2 "A child's
    * device that can't be seen yet"). The person goes on with `acceptUnseen`; such a device is asked about once it shows. */
   | { ok: false; reason: 'unseen'; step: RekeyStep; children: string[]; names: string[] }
@@ -727,14 +731,16 @@ async function importGap(c: Ctx, contents: ExportContents<BlobEntries> | null): 
   return (await rootGaps(c, snap)).length > 0 ? 'missing-root' : null;
 }
 
+type RootGap = VaultRoot & { vaultId: string; child?: string };
+
 /**
  * The roots that aren't here and that the record says the person holds (spec 04 §3): of their own vault and, as a guardian, of each child's (the roots arrive as locks to the identity, opened by `restore`). One that
  * they agreed to go on without is none (spec 02 §2 "A root nobody has"), nor is that of a child of whom they were told that nothing can be read here. Of a version that only a relay brought, a root can still be on its way: the new profile waits for it once it is open, as a restored one does.
  */
-async function rootGaps(c: Ctx, snap: Snapshot): Promise<(VaultRoot & { vaultId: string; child?: string })[]> {
+async function rootGaps(c: Ctx, snap: Snapshot): Promise<RootGap[]> {
   const record = snap.records.find((r) => r.eventId === c.p.imported) ?? snap.records[snap.records.length - 1]!;
   const guardian = recordRole(record, c.row.person) === 'guardian';
-  const children = new Map(record.children.map((x) => [x.pubkey, x.name])), gaps: Awaited<ReturnType<typeof rootGaps>> = [];
+  const children = new Map(record.children.map((x) => [x.pubkey, x.name])), gaps: RootGap[] = [];
   for (const v of record.vaults) {
     const child = children.get(v.pubkey);
     if (v.pubkey !== c.row.person && !(guardian && child !== undefined) || hasRoot(c.p.keys, v.pubkey, v.rootFp) || c.p.unseen?.includes(v.pubkey)) continue;
@@ -748,6 +754,30 @@ async function rootGaps(c: Ctx, snap: Snapshot): Promise<(VaultRoot & { vaultId:
 
 /** NIP-59 gift wrap: how a message to a person lies in the store. */
 const KIND_GIFT_WRAP = 1059;
+
+/**
+ * The current roots of the children's vaults that only the vaults' configuration names, that aren't here, and that nobody who counts has shown to have (spec 04 §6 "A root nobody stands behind"): no device in use, apart
+ * from those this sign-in removes (`leaving`), named it, and no guardian's wrote under it. Where one did, that one has it, and it can still come. A child's device never has a root, only the keys somebody made for it.
+ */
+async function childrensNobodys(c: Ctx, snap: Snapshot, leaving: readonly string[]): Promise<RootGap[]> {
+  const f = F(c), record = snap.records.at(-1)!, { ledger } = snap, guardians = new Set(record.guardians.map((g) => g.pubkey)), gaps: RootGap[] = [];
+  if (!guardians.has(c.row.person)) return gaps;
+  for (const { pubkey: owner, name: child } of record.children) {
+    const entry = record.vaults.find((v) => v.pubkey === owner), root = entry && currentRootOf(snap, entry);
+    if (!entry || root === undefined || root === entry.rootFp || hasRoot(c.p.keys, owner, root) || c.p.unseen?.includes(owner) || await f.holdsRoot(entry.vaultId, root)) continue;
+    const tiers = new Set(Object.values(entry.tiers)), counts = (d: string): boolean => !leaving.includes(d) && guardians.has(ledger.devices.get(d)?.person ?? '') && !removedHere(ledger, d);
+    const wroteUnder = async (fp: string): Promise<boolean> => {
+      const { events, parked } = await c.store!.readAll();
+      return [...events, ...parked].some((row) => {
+        const event = counts(row.author) ? verifySignedEvent(parseWire(row.wire)) : null, tags = event && readFactTags(event);
+        return tags !== null && tiers.has(tags.tierId) && readFactHeader(event!.content).epochId.endsWith(`-${fp.slice(0, 8)}`);
+      });
+    };
+    const on = await groundOf(f, snap, entry, { replaced: leaving, wroteUnder });
+    if (on !== null && on !== 'wait') gaps.push({ owner, root, vaultId: entry.vaultId, child });
+  }
+  return gaps;
+}
 
 const hasRoot = (roots: readonly VaultRoot[] | undefined, owner: string, root: string): boolean => roots?.some((r) => r.owner === owner && r.root === root) === true;
 
@@ -978,7 +1008,7 @@ async function readFirst(c: Ctx): Promise<string[]> {
       if (relays.every((x) => c.opts.acceptUnread?.includes(x))) { await move(c, { step: 'recovering', without: [...new Set([...without, ...relays])] }); continue; }
       const at = F(c).snapshot()!, mine = [c.p.oldDevice, ...(c.p.restoreFrom !== undefined ? [c.p.restoreFrom] : [])], here = new Set((await c.ports.db.profiles()).map((p) => p.device));
       // A root that isn't here may be on that relay, and it isn't asked about before the person has agreed to do without it.
-      if ((await rootGaps(c, at)).length > 0 || mine.length > 1 || otherLiveDevices(at, person, [...mine, c.device.pubkey]).length > 0 || childDevicesBoundBy(at, mine, here).length > 0 || await nobodysRoot(hostOf(c), at, [...mine, ...(c.p.gone ?? [])]) !== null) return halt({ ok: false, reason: 'relays', step: c.p.step, relays, ...(found?.kind === 'relays' && found.part ? { part: true as const } : {}) });
+      if ((await rootGaps(c, at)).length > 0 || (await childrensNobodys(c, at, [...mine, ...(c.p.gone ?? [])])).length > 0 || mine.length > 1 || otherLiveDevices(at, person, [...mine, c.device.pubkey]).length > 0 || childDevicesBoundBy(at, mine, here).length > 0 || await nobodysRoot(hostOf(c), at, [...mine, ...(c.p.gone ?? [])]) !== null) return halt({ ok: false, reason: 'relays', step: c.p.step, relays, ...(found?.kind === 'relays' && found.part ? { part: true as const } : {}) });
     }
     const through = reading.now()?.through ?? [];
     c.blind = through.length === 0;
@@ -1037,7 +1067,7 @@ async function stepRecovering(c: Ctx): Promise<void> {
   // spec 02 §2 "A child's device that can't be seen yet": said once of each child, before the questions about those that can be seen.
   const toldOf = new Set([...(said?.unseen ?? []), ...(c.p.unseen ?? [])]), dark = open ? unreadChildren(before, leaving).filter((k) => !toldOf.has(k.pubkey)) : [];
   // Nothing is asked about a root where only the copy went wrong, here and below: that is put right, and the next try goes on from there.
-  const copyMended = async (): Promise<boolean> => { const gaps = await rootGaps(c, before!); return gaps.length > 0 && rootsFromMessages(c, gaps); };
+  const copyMended = async (): Promise<boolean> => { const gaps = [...await rootGaps(c, before!), ...await childrensNobodys(c, before!, leaving)]; return gaps.length > 0 && rootsFromMessages(c, gaps); };
   if (dark.length > 0 && await copyMended()) return refused(c, 'missing-root');
   if (dark.some((k) => !c.opts.acceptUnseen?.includes(k.pubkey))) return halt({ ok: false, reason: 'unseen', step: c.p.step, children: dark.map((k) => k.pubkey), names: dark.map((k) => k.name) });
   if (toldOf.size + dark.length > (c.p.unseen?.length ?? 0)) await move(c, { step: 'recovering', unseen: [...toldOf, ...dark.map((k) => k.pubkey)] });
@@ -1080,12 +1110,13 @@ async function stepRecovering(c: Ctx): Promise<void> {
     if (warn || JSON.stringify([now.stay, now.hidden, gone, kidsGone]) !== JSON.stringify([c.p.stay ?? [], c.p.hidden ?? 0, c.p.added ?? [], c.p.kidsGone ?? []])) await move(c, { step: 'recovering', stay: now.stay, hidden: now.hidden, ...(gone.length > 0 ? { added: gone } : {}), ...(kidsGone.length > 0 ? { kidsGone } : {}), ...told([...fresh, ...tell]), ...(warn ? { removedSaid: true as const } : {}) });
     // spec 02 §2 "A root nobody has": by now it is known which of the person's devices go, so none that may have that root is left. Asked as a restore asks it, and before the first signature.
     if (await copyMended()) return refused(c, 'missing-root');
-    // A child's that the record names is asked about in the same question. One of their own vault with no older root here isn't: nothing could be signed under any.
+    // A child's is asked about in the same question: one that the record names, or its vault's current one that nobody has. One of their own vault with no older root here isn't: nothing could be signed under any.
     const none = await nobodysRoot(hostOf(c), before, leaving), roots = [
       ...(none !== null && !hasRoot(c.p.keys, person, none.root) ? [{ owner: person, root: none.root }] : []),
-      ...(await rootGaps(c, before)).filter((g) => g.owner !== person).map(({ owner, root, child }) => ({ owner, root, ...(child === undefined ? {} : { child }) }))];
-    if (roots.length > 0 && lookedFor(c, before)) {
-      if (!roots.every((r) => hasRoot(c.opts.acceptKeys, r.owner, r.root))) return halt({ ok: false, reason: 'keys', step: c.p.step, roots });
+      ...[...await rootGaps(c, before), ...await childrensNobodys(c, before, leaving)].filter((g) => g.owner !== person).map(({ owner, root, child }) => ({ owner, root, ...(child === undefined ? {} : { child }) }))];
+    if (roots.length > 0) {
+      if (!lookedFor(c, before)) return refused(c, 'missing-root');
+      if (!roots.every((r) => hasRoot(c.opts.acceptKeys, r.owner, r.root))) return halt({ ok: false, reason: 'keys', step: c.p.step, roots, ...(relays ? {} : { noSync: true as const }) });
       await move(c, { step: 'recovering', keys: [...(c.p.keys ?? []), ...roots.map(({ owner, root }) => ({ owner, root }))] });
     }
     // The old profile goes only where every other root is here (spec 15 §4), and from the first signature on there is no way back to it.
