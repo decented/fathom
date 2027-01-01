@@ -27,6 +27,7 @@
   import DevicesStatus from './DevicesStatus.svelte';
   import StillReads from './StillReads.svelte';
   import { personal } from './personal-words';
+  import { liveClock } from '../plan/clock.svelte';
   import { localSettingsState } from './local-state.svelte';
   import RemovedDeviceStatus from './RemovedDeviceStatus.svelte';
 
@@ -83,7 +84,8 @@
   };
   const removedHere = $derived(familyHost.devicesRemoved);
   // Removed without new keys, as after a restore or a new sign-in (04 §6): this device makes them by itself. Until it has begun, the row says that the removed device can still read.
-  const stillReads = $derived(live.value && profile && profile.role !== 'child' ? rootsOwed(live.value, profile.person, profile.device)?.devices.map((d) => d.device) ?? [] : []);
+  const stillReads = $derived(live.value && profile && profile.role !== 'child' ? rootsOwed(live.value, profile.person, profile.device)?.devices ?? [] : []);
+  const clock = liveClock();
   // That removal is taken up without a press, so what the screen knows of it is read again when it shows.
   const underWay = $derived(shell.snap.sessionState?.scheduler.waiting.some((w) => w.what === DEVICE_REMOVAL_FLOW) === true);
   $effect(() => { if (underWay && removing === null) void familyHost.refresh(); });
@@ -203,6 +205,7 @@
         <ul class="plain rows">
           {#each rows as d (d.device)}
             {@const row = byDevice.get(d.device)}
+            {@const owes = removing !== d.device ? stillReads.find((one) => one.device === d.device) : undefined}
             {@const unconfirmed = d.isThis ? null : waitsForListing(live.value, person.pubkey, d.device)}
             <li>
               <span class="row-main">
@@ -227,7 +230,7 @@
                   unsigned={live.value.ledger.identityCuts(d.device, person.pubkey).length === 0} here={unfinished.includes(d.device)}
                   finish={finishable(d.device) ? 'here' : person.pubkey === profile.person ? 'elsewhere' : null} />
               {/if}
-              {#if stillReads.includes(d.device) && removing !== d.device}<StillReads snapshot={live.value} person={person.pubkey} me={profile.device} device={labelOf(d.device)} />{:else if d.status === 'removed' && reading.has(d.device)}<p class="help row-note" role="status">{t(personal('devices.stillReads.until', 'solo.devices.stillReads.until'), { device: d.label ?? t('devices.unnamed') })}</p>{/if}
+              {#if owes}<StillReads snapshot={live.value} person={person.pubkey} me={profile.device} device={labelOf(d.device)} since={owes.at} now={clock.value.nowSec} removable={removing === null && removable.includes(d.device)} />{:else if d.status === 'removed' && reading.has(d.device)}<p class="help row-note" role="status">{t(personal('devices.stillReads.until', 'solo.devices.stillReads.until'), { device: d.label ?? t('devices.unnamed') })}</p>{/if}
               {#if !d.isThis && countsAgain(live.value, d.device) && !familyHost.deviceRemoval?.stay.some((one) => one.device === d.device)}<p class="problem row-note">{t('devices.countsAgain')}</p>{/if}
               {#if unconfirmed !== null}<p class="help row-note">{unconfirmed.pubkey === profile.person ? t('devices.unconfirmedYou') : t('devices.unconfirmed', { name: unconfirmed.name })}</p>{/if}
               {#if removing === d.device && familyHost.deviceRemoval}

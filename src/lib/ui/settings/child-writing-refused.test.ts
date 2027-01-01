@@ -7,7 +7,7 @@ import { snapshotOf } from '../../../../test/fixtures/views';
 const s = scenario(); s.standardFamily(); for (const n of [1, 2, 3]) s.fact('samPhone', 'sam', 'own', { type: 'entry', item: n.toString(16).padStart(32, '0'), op: 'create', set: { date: '2026-01-01', mode: 'write', text: 'x' } });
 const snapshot = snapshotOf(s), { mum } = s.fx.people, { mumPhone, samPhone } = s.fx.devices;
 const mocks = vi.hoisted(() => ({ waiting: undefined as unknown, snap: null as unknown, person: '', device: '' }));
-vi.mock('../shell/shell.svelte', () => ({ shell: { db: null, snap: { get profile() { return { id: 'p', person: mocks.person, device: mocks.device, role: 'guardian' }; }, profiles: [], session: null, sessionState: { signer: 'ok', signerLink: 'nip46', scheduler: { waiting: [] } } } } }));
+vi.mock('../shell/shell.svelte', () => ({ shell: { db: null, after: () => () => undefined, snap: { get profile() { return { id: 'p', person: mocks.person, device: mocks.device, role: 'guardian' }; }, profiles: [], session: null, sessionState: { signer: 'ok', signerLink: 'nip46', scheduler: { waiting: [] } } } } }));
 vi.mock('../log/live.svelte', () => ({ liveSnapshot: () => ({ get value() { return mocks.snap; } }) }));
 vi.mock('./family-host.svelte', () => ({
   cutId: (device: string) => `cut-${device}`,

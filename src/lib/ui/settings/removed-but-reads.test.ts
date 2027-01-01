@@ -1,9 +1,10 @@
 import { render } from 'svelte/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { scenario } from '../../../../test/fixtures/scenario';
+import { listDevices, scenario } from '../../../../test/fixtures/scenario';
 import { currentCut, successorConfig } from '../../app/device-removal';
+import { familyFact } from '../../app/records';
 import { rotationConfig } from '../../app/tier-rotation';
-import { newDeviceKey, rootFingerprint, type Snapshot } from '../../core';
+import { newDeviceKey, parseFamilyRecord, rootFingerprint, type Snapshot } from '../../core';
 import { buildLedger } from '../../core/model/ledger';
 import { buildModel } from '../../core/model/model';
 import { insecureSeededRng } from '../../core/ports';
@@ -12,7 +13,7 @@ import { insecureSeededRng } from '../../core/ports';
 // flows of this session stood in for.
 
 const mocks = vi.hoisted(() => ({ snap: null as unknown, me: { person: '', device: '' }, done: [] as string[], cutDone: [] as string[], keysWaiting: null as string | null }));
-vi.mock('../shell/shell.svelte', () => ({ shell: { db: null, snap: { get profile() { return { id: 'p', ...mocks.me, role: 'guardian' }; }, profiles: [], session: null, sessionState: { signer: 'ok', signerLink: 'nip46', scheduler: { waiting: [] } } } } }));
+vi.mock('../shell/shell.svelte', () => ({ shell: { db: null, after: () => () => undefined, snap: { get profile() { return { id: 'p', ...mocks.me, role: 'guardian' }; }, profiles: [], session: null, sessionState: { signer: 'ok', signerLink: 'nip46', scheduler: { waiting: [] } } } } }));
 vi.mock('../log/live.svelte', () => ({ liveSnapshot: () => ({ get value() { return mocks.snap; } }) }));
 vi.mock('./local-state.svelte', () => ({ localSettingsState: () => ({ get status() { return { kind: 'loading' }; } }) }));
 vi.mock('./family-host.svelte', () => ({
@@ -82,6 +83,10 @@ describe('a parent\'s own removed device', () => {
       s.fact(laptop, who, who === 'dad' ? 'private' : 'keepers', successorConfig(view(s), entryOf(s, who), fps[i]!, 2, '2026-01-01T00:00:00.000Z').req.content as never);
     }
     for (const on of [fresh.pubkey, laptop.pubkey]) { expect(row(s, 'dad', on, phone)).toMatch(/^Device Web browser Removed/); expect(row(s, 'dad', on, phone)).not.toContain('can still read'); }
+  });
+  it('has the button to have the new keys made now in its own row, once they have been waited for for hours', () => {
+    const { s, phone } = removed('identity'); listDevices(s, 'dad', fresh, laptop); s.fx.records.push(parseFamilyRecord(s.fx.recordEvents.at(-1)!)!); s.fact('mumPhone', 'mum', 'family', familyFact(s.fx.recordEvents.at(-1)!).content); const now = row(s, 'dad', fresh.pubkey, phone); expect(now).toContain('You can press “Remove this device” below to use them now.');
+    expect(render(DevicesSection, { props: {} }).body.split('<li').find((li) => li.includes('to use them now'))).toMatch(/<button type="button" class="danger">[^<]*Remove this device/);
   });
   it('has no row on the other parent\'s phone', () => {
     const { s, phone } = removed('identity'); expect(row(s, 'mum', s.fx.devices.mumPhone.pubkey, phone)).toBeNull();

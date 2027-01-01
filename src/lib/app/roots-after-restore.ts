@@ -27,7 +27,7 @@ const THEIRS_FIRST_SEC = 3600;
 
 export interface OwedRoots {
   /** The devices removed, the last one first. */
-  devices: { device: string; cut: string }[];
+  devices: { device: string; cut: string; /** When its removal was first made, by the date it has: only for what is said. */ at: number }[];
   vaults: VaultEntry[];
   /** When the last removal of them was made, where only another device of the person that is in use made them. */
   theirs: number | null;
@@ -96,7 +96,7 @@ function owedTo(snap: Snapshot, person: string, me: string | null): OwedRoots | 
   });
   if (vaults.length === 0) return null;
   const devices = [...owed].sort((a, b) => (BigInt(a.first?.l ?? 0) < BigInt(b.first?.l ?? 0) ? 1 : -1));
-  return { devices: devices.map(({ device, cut }) => ({ device, cut })), vaults, theirs: devices.every((r) => r.theirs) ? Math.max(...devices.map((r) => r.at)) : null };
+  return { devices: devices.map(({ device, cut, at }) => ({ device, cut, at })), vaults, theirs: devices.every((r) => r.theirs) ? Math.max(...devices.map((r) => r.at)) : null };
 }
 
 /** Writes such a removal down as one that is under way, with new roots owed to these vaults: `runRemoveDevice` goes on from there. `sentFirst`: each is named only once the servers have taken its locks. */

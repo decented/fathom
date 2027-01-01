@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({ link: 'nip46' as 'nip46' | 'nip55', rows: [] a
 
 vi.mock('../shell/shell.svelte', () => ({
   shell: {
-    db: null,
+    db: null, after: () => () => undefined,
     snap: {
       profile: { id: 'p', person: 'person', device: 'dev-this', role: 'guardian' },
       profiles: [],
